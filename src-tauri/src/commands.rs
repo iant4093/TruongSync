@@ -2091,6 +2091,11 @@ pub fn save_cloud_profile(
         return Err("Local folder root must be an absolute path.".into());
     }
     profile.remote_name = validate_rclone_remote_name(&profile.remote_name).map_err(map_err)?;
+    profile.direction = if profile.direction == "push_only" {
+        "push_only".into()
+    } else {
+        "two_way_additive".into()
+    };
     validate_schedule(&profile.schedule_mode, &profile.schedule_value)?;
     profile.stale_after_days = profile.stale_after_days.max(1);
     let saved = state.db.upsert_cloud_profile(&profile).map_err(map_err)?;

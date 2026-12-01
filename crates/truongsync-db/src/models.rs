@@ -191,6 +191,10 @@ pub struct ImportPreset {
     pub is_default: bool,
 }
 
+fn default_cloud_direction() -> String {
+    "two_way_additive".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudProfile {
     pub id: String,
@@ -198,6 +202,9 @@ pub struct CloudProfile {
     pub local_root: String,
     pub remote_name: String,
     pub remote_path: String,
+    /// `two_way_additive` | `push_only`
+    #[serde(default = "default_cloud_direction")]
+    pub direction: String,
     pub enabled: bool,
     /// `manual` | `startup` | `interval` | `daily`
     pub schedule_mode: String,

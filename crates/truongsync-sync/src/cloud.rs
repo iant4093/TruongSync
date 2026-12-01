@@ -995,6 +995,7 @@ fn verify_cloud_inner(
         }
     }
 
+    let two_way = profile.direction != "push_only";
     let mut missing_on_remote = Vec::new();
     let mut missing_on_local = Vec::new();
     let mut tombstoned_local = Vec::new();
@@ -1013,15 +1014,21 @@ fn verify_cloud_inner(
         }
         let loc = local_map.get(rel);
         let rem = remote_map.get(rel);
+        let lower = rel.to_lowercase();
+        let loc_bucket_len = local_lower_groups.get(&lower).map_or(0, Vec::len);
+        let rem_bucket_len = remote_lower_groups.get(&lower).map_or(0, Vec::len);
 
-        // Quarantine duplicate Google Drive paths and local exact normalization collisions
-        if dup_remote_set.contains(rel) || local_exact_dups.contains(rel) {
+        // Quarantine duplicate Google Drive paths and local exact normalization collisions.
+        // In upload-only mode, ignore remote-only duplicates that have no matching local file.
+        let relevant_dup_remote =
+            dup_remote_set.contains(rel) && (two_way || restore_mode || loc.is_some());
+        if relevant_dup_remote || local_exact_dups.contains(rel) {
             conflicts.push(SyncDiffItem {
                 rel_path: rel.clone(),
                 direction: "conflict".into(),
                 local_bytes: loc.map(|l| l.size),
                 remote_bytes: rem.map(|r| r.size),
-                note: Some(if dup_remote_set.contains(rel) {
+                note: Some(if relevant_dup_remote {
                     "Duplicate files share this exact path on Google Drive; quarantined for safety"
                         .into()
                 } else {
@@ -1032,11 +1039,11 @@ fn verify_cloud_inner(
             continue;
         }
 
-        // Quarantine same-side case-variant collisions (e.g., both IMG.JPG and img.jpg on Drive or PC)
-        let lower = rel.to_lowercase();
-        let loc_bucket_len = local_lower_groups.get(&lower).map_or(0, Vec::len);
-        let rem_bucket_len = remote_lower_groups.get(&lower).map_or(0, Vec::len);
-        if loc_bucket_len > 1 || rem_bucket_len > 1 {
+        // Quarantine same-side case-variant collisions (e.g., both IMG.JPG and img.jpg on Drive or PC).
+        // In upload-only mode, ignore remote-only case collisions that don't overlap any local file.
+        let relevant_rem_case =
+            rem_bucket_len > 1 && (two_way || restore_mode || loc_bucket_len > 0);
+        if loc_bucket_len > 1 || relevant_rem_case {
             conflicts.push(SyncDiffItem {
                 rel_path: rel.clone(),
                 direction: "conflict".into(),
@@ -1126,7 +1133,7 @@ fn verify_cloud_inner(
                 }
 
                 let was_synced = manifest.contains_key(rel);
-                if was_synced {
+                if was_synced && !restore_mode {
                     new_tombstones.push(rel.clone());
                     tombstoned_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
@@ -1137,11 +1144,15 @@ fn verify_cloud_inner(
                             "Deleted locally; preserved on Drive (use Restore to pull back)".into(),
                         ),
                     });
-                } else {
+                } else if two_way || restore_mode {
                     pending_bytes = pending_bytes.saturating_add(r.size);
                     missing_on_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
-                        direction: "download".into(),
+                        direction: if was_synced {
+                            "tombstone_restore".into()
+                        } else {
+                            "download".into()
+                        },
                         local_bytes: None,
                         remote_bytes: Some(r.size),
                         note: None,
@@ -1244,7 +1255,9 @@ fn verify_cloud_inner(
         let _ = db.mark_intentional_updates_applied(&auto_applied_update_ids, "cloud", &profile.id);
     }
 
-    let status = if !conflicts.is_empty() || !duplicate_remote_paths.is_empty() {
+    let status = if !conflicts.is_empty()
+        || ((two_way || restore_mode) && !duplicate_remote_paths.is_empty())
+    {
         "needs_review"
     } else if missing_on_remote.is_empty()
         && missing_on_local.is_empty()
@@ -1408,7 +1421,16 @@ where
     }
     ensure_local_root_for_sync(local_root, restore_mode)?;
 
-    on_progress("Auditing Local ↔ Google Drive…", 0, 100);
+    let two_way = profile.direction != "push_only";
+    on_progress(
+        if two_way || restore_mode {
+            "Auditing Local ↔ Google Drive…"
+        } else {
+            "Auditing Local → Google Drive…"
+        },
+        0,
+        100,
+    );
     let ctx = verify_cloud_inner(
         profile,
         db,
@@ -1642,8 +1664,10 @@ where
             .iter()
             .chain(report.tombstoned_local.iter())
             .collect()
-    } else {
+    } else if two_way {
         report.missing_on_local.iter().collect()
+    } else {
+        Vec::new()
     };
 
     let mut downloaded_count = 0usize;
@@ -1999,7 +2023,9 @@ where
 
     let final_status = if total_failures > 0 {
         "partial"
-    } else if !report.conflicts.is_empty() || !report.duplicate_remote_paths.is_empty() {
+    } else if !report.conflicts.is_empty()
+        || ((two_way || restore_mode) && !report.duplicate_remote_paths.is_empty())
+    {
         "needs_review"
     } else if remaining_uploads > 0 || remaining_downloads > 0 {
         "behind"

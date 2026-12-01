@@ -256,6 +256,7 @@ export interface CloudProfile {
   local_root: string;
   remote_name: string;
   remote_path: string;
+  direction: string;
   enabled: boolean;
   schedule_mode: string;
   schedule_value: string;

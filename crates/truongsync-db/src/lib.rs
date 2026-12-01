@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_backfill_targets.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_cloud_direction.sql");
 
 #[derive(Clone)]
 pub struct DbHandle {
@@ -82,7 +83,11 @@ impl DbHandle {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
         )?;
-        let migrations: &[(i64, &str)] = &[(1, MIGRATION_0001), (2, MIGRATION_0002)];
+        let migrations: &[(i64, &str)] = &[
+            (1, MIGRATION_0001),
+            (2, MIGRATION_0002),
+            (3, MIGRATION_0003),
+        ];
         for (ver, sql) in migrations {
             let applied: Option<i64> = tx
                 .query_row(
@@ -319,7 +324,7 @@ impl DbHandle {
     pub fn list_cloud_profiles(&self) -> Result<Vec<CloudProfile>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, name, local_root, remote_name, remote_path, enabled, schedule_mode,
+            "SELECT id, name, local_root, remote_name, remote_path, direction, enabled, schedule_mode,
                     schedule_value, schedule_action, last_sync_at, last_verify_at, last_status,
                     last_error, pending_upload_count, pending_download_count, pending_bytes, stale_after_days
              FROM cloud_profiles ORDER BY name ASC",
@@ -331,18 +336,19 @@ impl DbHandle {
                 local_root: r.get(2)?,
                 remote_name: r.get(3)?,
                 remote_path: r.get(4)?,
-                enabled: r.get::<_, i64>(5)? != 0,
-                schedule_mode: r.get(6)?,
-                schedule_value: r.get(7)?,
-                schedule_action: r.get(8)?,
-                last_sync_at: r.get(9)?,
-                last_verify_at: r.get(10)?,
-                last_status: r.get(11)?,
-                last_error: r.get(12)?,
-                pending_upload_count: r.get(13)?,
-                pending_download_count: r.get(14)?,
-                pending_bytes: r.get(15)?,
-                stale_after_days: r.get(16)?,
+                direction: r.get(5)?,
+                enabled: r.get::<_, i64>(6)? != 0,
+                schedule_mode: r.get(7)?,
+                schedule_value: r.get(8)?,
+                schedule_action: r.get(9)?,
+                last_sync_at: r.get(10)?,
+                last_verify_at: r.get(11)?,
+                last_status: r.get(12)?,
+                last_error: r.get(13)?,
+                pending_upload_count: r.get(14)?,
+                pending_download_count: r.get(15)?,
+                pending_bytes: r.get(16)?,
+                stale_after_days: r.get(17)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -352,7 +358,7 @@ impl DbHandle {
         let conn = self.conn.lock();
         let row = conn
             .query_row(
-                "SELECT id, name, local_root, remote_name, remote_path, enabled, schedule_mode,
+                "SELECT id, name, local_root, remote_name, remote_path, direction, enabled, schedule_mode,
                         schedule_value, schedule_action, last_sync_at, last_verify_at, last_status,
                         last_error, pending_upload_count, pending_download_count, pending_bytes, stale_after_days
                  FROM cloud_profiles WHERE id = ?1",
@@ -364,18 +370,19 @@ impl DbHandle {
                         local_root: r.get(2)?,
                         remote_name: r.get(3)?,
                         remote_path: r.get(4)?,
-                        enabled: r.get::<_, i64>(5)? != 0,
-                        schedule_mode: r.get(6)?,
-                        schedule_value: r.get(7)?,
-                        schedule_action: r.get(8)?,
-                        last_sync_at: r.get(9)?,
-                        last_verify_at: r.get(10)?,
-                        last_status: r.get(11)?,
-                        last_error: r.get(12)?,
-                        pending_upload_count: r.get(13)?,
-                        pending_download_count: r.get(14)?,
-                        pending_bytes: r.get(15)?,
-                        stale_after_days: r.get(16)?,
+                        direction: r.get(5)?,
+                        enabled: r.get::<_, i64>(6)? != 0,
+                        schedule_mode: r.get(7)?,
+                        schedule_value: r.get(8)?,
+                        schedule_action: r.get(9)?,
+                        last_sync_at: r.get(10)?,
+                        last_verify_at: r.get(11)?,
+                        last_status: r.get(12)?,
+                        last_error: r.get(13)?,
+                        pending_upload_count: r.get(14)?,
+                        pending_download_count: r.get(15)?,
+                        pending_bytes: r.get(16)?,
+                        stale_after_days: r.get(17)?,
                     })
                 },
             )
@@ -391,34 +398,44 @@ impl DbHandle {
         } else {
             p.id.clone()
         };
-        let existing_target: Option<(String, String, String)> = tx
+        let direction = if p.direction == "push_only" {
+            "push_only"
+        } else {
+            "two_way_additive"
+        };
+        let existing_target: Option<(String, String, String, String)> = tx
             .query_row(
-                "SELECT local_root, remote_name, remote_path FROM cloud_profiles WHERE id = ?1",
+                "SELECT local_root, remote_name, remote_path, direction FROM cloud_profiles WHERE id = ?1",
                 params![&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let target_changed = existing_target.is_some_and(|(lr, rn, rp)| {
-            lr != p.local_root || rn != p.remote_name || rp != p.remote_path
+        let target_changed = existing_target.as_ref().is_some_and(|(lr, rn, rp, _)| {
+            *lr != p.local_root || *rn != p.remote_name || *rp != p.remote_path
         });
+        let direction_changed = existing_target
+            .as_ref()
+            .is_some_and(|(_, _, _, dir)| dir != direction);
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO cloud_profiles (
-                id, name, local_root, remote_name, remote_path, enabled, schedule_mode,
+                id, name, local_root, remote_name, remote_path, direction, enabled, schedule_mode,
                 schedule_value, schedule_action, last_sync_at, last_verify_at, last_status,
                 last_error, pending_upload_count, pending_download_count, pending_bytes, stale_after_days, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, local_root=excluded.local_root, remote_name=excluded.remote_name,
-                remote_path=excluded.remote_path, enabled=excluded.enabled, schedule_mode=excluded.schedule_mode,
-                schedule_value=excluded.schedule_value, schedule_action=excluded.schedule_action,
-                stale_after_days=excluded.stale_after_days, updated_at=excluded.updated_at",
+                remote_path=excluded.remote_path, direction=excluded.direction, enabled=excluded.enabled,
+                schedule_mode=excluded.schedule_mode, schedule_value=excluded.schedule_value,
+                schedule_action=excluded.schedule_action, stale_after_days=excluded.stale_after_days,
+                updated_at=excluded.updated_at",
             params![
                 id,
                 p.name,
                 p.local_root,
                 p.remote_name,
                 p.remote_path,
+                direction,
                 p.enabled as i64,
                 p.schedule_mode,
                 p.schedule_value,
@@ -447,6 +464,13 @@ impl DbHandle {
                 "UPDATE cloud_profiles SET
                     last_sync_at = NULL, last_verify_at = NULL, last_status = 'never',
                     last_error = NULL, pending_upload_count = 0, pending_download_count = 0, pending_bytes = 0
+                 WHERE id = ?1",
+                params![&id],
+            )?;
+        } else if direction_changed {
+            tx.execute(
+                "UPDATE cloud_profiles SET
+                    last_verify_at = NULL, pending_upload_count = 0, pending_download_count = 0, pending_bytes = 0
                  WHERE id = ?1",
                 params![&id],
             )?;
@@ -1179,5 +1203,45 @@ mod tests {
         assert!(is_mac_metadata_path("2026/.DS_Store"));
         assert!(is_mac_metadata_path("__MACOSX/foo.jpg"));
         assert!(!is_mac_metadata_path("2026/Hikes/IMG_0001.xmp"));
+
+        // CloudProfile direction roundtrip & direction-change freshness reset
+        let mut cp = CloudProfile {
+            id: "cloud-laptop".into(),
+            name: "Laptop Upload".into(),
+            local_root: "/tmp/photos".into(),
+            remote_name: "rawphotos".into(),
+            remote_path: "Raw Photo Backup".into(),
+            direction: "push_only".into(),
+            enabled: true,
+            schedule_mode: "manual".into(),
+            schedule_value: "6".into(),
+            schedule_action: "sync".into(),
+            last_sync_at: None,
+            last_verify_at: None,
+            last_status: "never".into(),
+            last_error: None,
+            pending_upload_count: 0,
+            pending_download_count: 0,
+            pending_bytes: 0,
+            stale_after_days: 7,
+        };
+        db.upsert_cloud_profile(&cp).unwrap();
+        assert_eq!(
+            db.get_cloud_profile("cloud-laptop")
+                .unwrap()
+                .unwrap()
+                .direction,
+            "push_only"
+        );
+        db.update_cloud_freshness("cloud-laptop", true, true, "behind", None, 2, 5, 1024)
+            .unwrap();
+        cp.direction = "two_way_additive".into();
+        db.upsert_cloud_profile(&cp).unwrap();
+        let reloaded = db.get_cloud_profile("cloud-laptop").unwrap().unwrap();
+        assert_eq!(reloaded.direction, "two_way_additive");
+        assert!(reloaded.last_verify_at.is_none());
+        assert_eq!(reloaded.pending_download_count, 0);
+        // Existing last_sync_at is preserved on direction-only switch (only verify/pending reset)
+        assert!(reloaded.last_sync_at.is_some());
     }
 }

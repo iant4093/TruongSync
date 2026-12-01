@@ -23,6 +23,7 @@ const BLANK_PROFILE: CloudProfile = {
   local_root: '',
   remote_name: 'rawphotos',
   remote_path: 'Raw Photo Backup',
+  direction: 'two_way_additive',
   enabled: true,
   schedule_mode: 'startup',
   schedule_value: '6',
@@ -39,6 +40,7 @@ const BLANK_PROFILE: CloudProfile = {
 
 function cloudVerifyStamp(p: CloudProfile): string {
   return JSON.stringify([
+    p.direction,
     p.last_sync_at,
     p.last_verify_at,
     p.pending_upload_count,
@@ -197,8 +199,11 @@ export const CloudSyncView: React.FC = () => {
       if (freshProfile && !superseded) {
         setReportSyncStamps((prev) => ({ ...prev, [profileId]: cloudVerifyStamp(freshProfile) }));
         setVerifyReports((prev) => ({ ...prev, [profileId]: rep }));
+        const isPushOnly = freshProfile.direction === 'push_only';
         notifySuccess(
-          `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} upload, ↓${rep.missing_on_local.length} download.`,
+          isPushOnly
+            ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} to upload.`
+            : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} upload, ↓${rep.missing_on_local.length} download.`,
         );
       } else {
         setVerifyReports((prev) => {
@@ -229,9 +234,15 @@ export const CloudSyncView: React.FC = () => {
     setProfileBusy(profile.id, 'sync');
     try {
       const res = await api.syncCloud(profile.id, restoreMode);
-      const summary = `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.uploaded_count} uploaded, ↓${res.downloaded_count} downloaded${
-        res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} GPS backfills updated` : ''
-      }`;
+      const isPushOnly = profile.direction === 'push_only';
+      const summary =
+        isPushOnly && !restoreMode
+          ? `Uploaded "${profile.name}": ↑${res.uploaded_count} uploaded${
+              res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} GPS backfills updated` : ''
+            }`
+          : `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.uploaded_count} uploaded, ↓${res.downloaded_count} downloaded${
+              res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} GPS backfills updated` : ''
+            }`;
       if (res.failed_count > 0 || res.conflicts_count > 0) {
         notifyError(
           `${summary} (${res.failed_count} failed, ${res.conflicts_count} conflict(s) skipped safely).`,
@@ -427,7 +438,7 @@ export const CloudSyncView: React.FC = () => {
                 </div>
               </div>
             </div>
-            <div className="grid-2">
+            <div className="grid-3">
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span>rclone Remote Name</span>
                 <input
@@ -445,7 +456,24 @@ export const CloudSyncView: React.FC = () => {
                   onChange={(e) => setEditing({ ...editing, remote_path: e.target.value })}
                 />
               </div>
+              <div className="settings-field" style={{ marginBottom: 0 }}>
+                <span>Sync Direction</span>
+                <Dropdown
+                  label="Sync Direction"
+                  value={editing.direction || 'two_way_additive'}
+                  options={[
+                    ['two_way_additive', '2-Way Additive (Full Library)'],
+                    ['push_only', 'Upload Only (Local → Drive)'],
+                  ]}
+                  onChange={(v) => setEditing({ ...editing, direction: v })}
+                />
+              </div>
             </div>
+            {editing.direction === 'push_only' && (
+              <div className="muted" style={{ fontSize: 12 }}>
+                Upload Only mode pushes new local shoots and GPS updates to Google Drive without downloading your full Drive library — ideal for a travel laptop so you can safely delete local shoots once your main PC has synced them.
+              </div>
+            )}
             <div className="grid-3">
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span>Background Schedule</span>
@@ -478,7 +506,12 @@ export const CloudSyncView: React.FC = () => {
                   label="Action"
                   value={editing.schedule_action}
                   options={[
-                    ['sync', 'Auto-Sync (2-Way Additive)'],
+                    [
+                      'sync',
+                      editing.direction === 'push_only'
+                        ? 'Auto-Upload (Push Only)'
+                        : 'Auto-Sync (2-Way Additive)',
+                    ],
                     ['check', 'Verify Only (Update Freshness)'],
                   ]}
                   onChange={(v) => setEditing({ ...editing, schedule_action: v })}
@@ -547,12 +580,14 @@ export const CloudSyncView: React.FC = () => {
             const report = verifyReports[p.id];
             const busyKind = busyMap[p.id];
             const isBusy = Boolean(busyKind);
+            const isPushOnly = p.direction === 'push_only';
             return (
               <div key={p.id} className="card">
                 <div className="folder-row">
                   <div className="stack" style={{ gap: 4 }}>
                     <div className="row-wrap">
                       <strong style={{ fontSize: 14 }}>{p.name}</strong>
+                      {isPushOnly && <Badge tone="info">Upload Only</Badge>}
                       {!p.enabled && <Badge tone="warn">Paused</Badge>}
                       <FreshnessBadge
                         lastSyncAt={p.last_sync_at}
@@ -568,14 +603,14 @@ export const CloudSyncView: React.FC = () => {
                       </Badge>
                     </div>
                     <div className="mono muted">
-                      {p.local_root} ↔ {p.remote_name}:{p.remote_path}
+                      {p.local_root} {isPushOnly ? '→' : '↔'} {p.remote_name}:{p.remote_path}
                     </div>
                     {(p.pending_upload_count > 0 || p.pending_download_count > 0) && (
                       <div className="row-wrap">
                         {p.pending_upload_count > 0 && (
                           <Badge tone="info">↑ {p.pending_upload_count} to upload</Badge>
                         )}
-                        {p.pending_download_count > 0 && (
+                        {!isPushOnly && p.pending_download_count > 0 && (
                           <Badge tone="info">↓ {p.pending_download_count} on Drive</Badge>
                         )}
                         <Badge>{formatBytes(p.pending_bytes)}</Badge>
@@ -606,7 +641,14 @@ export const CloudSyncView: React.FC = () => {
                       disabled={isBusy}
                       onClick={() => void handleSync(p, false)}
                     >
-                      <CloudUpload size={14} /> {busyKind === 'sync' ? 'Syncing…' : 'Sync Now'}
+                      <CloudUpload size={14} />{' '}
+                      {busyKind === 'sync'
+                        ? isPushOnly
+                          ? 'Uploading…'
+                          : 'Syncing…'
+                        : isPushOnly
+                          ? 'Upload Now'
+                          : 'Sync Now'}
                     </button>
                     <button
                       type="button"
@@ -638,9 +680,13 @@ export const CloudSyncView: React.FC = () => {
                         <Badge tone={report.missing_on_remote.length > 0 ? 'info' : 'muted'}>
                           ↑ {report.missing_on_remote.length} to upload
                         </Badge>
-                        <Badge tone={report.missing_on_local.length > 0 ? 'info' : 'muted'}>
-                          ↓ {report.missing_on_local.length} new on Drive
-                        </Badge>
+                        {isPushOnly ? (
+                          <Badge>Upload Only (Drive downloads skipped)</Badge>
+                        ) : (
+                          <Badge tone={report.missing_on_local.length > 0 ? 'info' : 'muted'}>
+                            ↓ {report.missing_on_local.length} new on Drive
+                          </Badge>
+                        )}
                         {report.backfill_updates.length > 0 && (
                           <Badge tone="ok">{report.backfill_updates.length} GPS backfill updates</Badge>
                         )}
@@ -664,7 +710,7 @@ export const CloudSyncView: React.FC = () => {
                             disabled={isBusy}
                             onClick={() => void handleSync(p, false)}
                           >
-                            <CloudUpload size={13} /> Sync Differences
+                            <CloudUpload size={13} /> {isPushOnly ? 'Upload Differences' : 'Sync Differences'}
                           </button>
                         )}
                         <button

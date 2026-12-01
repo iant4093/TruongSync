@@ -140,6 +140,7 @@ describe('TruongSync formatting & UI components', () => {
             local_root: '/tmp/PhotoDump',
             remote_name: 'rawphotos',
             remote_path: 'Backup',
+            direction: 'two_way_additive',
             enabled: true,
             schedule_mode: 'manual',
             schedule_value: '',
