@@ -2782,5 +2782,69 @@ pub async fn install_native_update(
         return Err(format!("Failed to install update: {e}"));
     }
 
+    state.begin_shutdown();
+    relaunch_after_update(&app);
+}
+
+/// Restarts the app after installing an update without spawning a duplicate macOS Dock icon.
+///
+/// Tauri's built-in `app.restart()` runs `/usr/bin/open -n <bundle>` *before* the old process
+/// exits, causing macOS Dock to create a second tile while the pinned tile is still held by the
+/// exiting PID. On macOS we wait for this PID to exit first, refresh LaunchServices, and open
+/// the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
+fn relaunch_after_update(app: &AppHandle) -> ! {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = tauri::process::current_binary(&app.env()) {
+            if let Some(bundle_root) = macos_app_bundle_root(&exe) {
+                use std::os::unix::process::CommandExt;
+                use std::process::{Command, Stdio};
+
+                let pid = std::process::id().to_string();
+                let script = "pid=\"$1\"; app=\"$2\"; i=0; \
+                              while [ \"$i\" -lt 200 ] && kill -0 \"$pid\" 2>/dev/null; do \
+                                sleep 0.05; i=$((i + 1)); \
+                              done; \
+                              /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
+                              /usr/bin/open \"$app\"";
+                let spawned = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .arg("--")
+                    .arg(&pid)
+                    .arg(&bundle_root)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn();
+                if spawned.is_ok() {
+                    app.cleanup_before_exit();
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+
     app.restart();
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    let macos_dir = exe.parent()?;
+    if macos_dir.components().next_back() != Some(Component::Normal(OsStr::new("MacOS"))) {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.components().next_back() != Some(Component::Normal(OsStr::new("Contents"))) {
+        return None;
+    }
+    let bundle_root = contents_dir.parent()?;
+    if bundle_root.extension() != Some(OsStr::new("app")) {
+        return None;
+    }
+    Some(bundle_root.to_path_buf())
 }
