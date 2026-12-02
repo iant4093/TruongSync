@@ -200,10 +200,13 @@ export const CloudSyncView: React.FC = () => {
         setReportSyncStamps((prev) => ({ ...prev, [profileId]: cloudVerifyStamp(freshProfile) }));
         setVerifyReports((prev) => ({ ...prev, [profileId]: rep }));
         const isPushOnly = freshProfile.direction === 'push_only';
+        const dupCount = rep.cross_path_duplicates?.length ?? 0;
+        const dupSuffix =
+          dupCount > 0 ? `, ${dupCount} duplicate${dupCount === 1 ? '' : 's'} already on Drive (skipped)` : '';
         notifySuccess(
           isPushOnly
-            ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} to upload.`
-            : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} upload, ↓${rep.missing_on_local.length} download.`,
+            ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} to upload${dupSuffix}.`
+            : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} upload, ↓${rep.missing_on_local.length} download${dupSuffix}.`,
         );
       } else {
         setVerifyReports((prev) => {
@@ -243,10 +246,17 @@ export const CloudSyncView: React.FC = () => {
           : `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.uploaded_count} uploaded, ↓${res.downloaded_count} downloaded${
               res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} GPS backfills updated` : ''
             }`;
+      const dupSkipped = res.skipped_duplicates ?? 0;
+      const dupNote =
+        dupSkipped > 0
+          ? `, ${dupSkipped} already on Drive at another path (skipped)`
+          : '';
       if (res.failed_count > 0 || res.conflicts_count > 0) {
         notifyError(
-          `${summary} (${res.failed_count} failed, ${res.conflicts_count} conflict(s) skipped safely).`,
+          `${summary} (${res.failed_count} failed, ${res.conflicts_count} conflict(s) skipped safely${dupNote}).`,
         );
+      } else if (dupSkipped > 0) {
+        notifyInfo(`${summary} (${dupSkipped} duplicate${dupSkipped === 1 ? '' : 's'} already on Drive at another path — skipped).`);
       } else {
         notifySuccess(`${summary}.`);
       }
@@ -329,7 +339,7 @@ export const CloudSyncView: React.FC = () => {
                   ? `Remotes: ${tools.rclone_remotes.join(', ') || 'Configured'}`
                   : 'No Google Drive remote linked'}
             </Badge>
-            <Badge>Policy: 2-Way Additive · Never Deletes</Badge>
+            <Badge>Policy: Additive · Never Deletes · Duplicate Guard</Badge>
           </div>
           <button type="button" className="button button-quiet" onClick={() => void refreshTools()}>
             <RefreshCw size={13} /> Recheck
@@ -696,6 +706,12 @@ export const CloudSyncView: React.FC = () => {
                         {report.conflicts.length > 0 && (
                           <Badge tone="danger">{report.conflicts.length} conflicts</Badge>
                         )}
+                        {(report.cross_path_duplicates?.length ?? 0) > 0 && (
+                          <Badge tone="warn">
+                            {report.cross_path_duplicates.length} duplicate
+                            {report.cross_path_duplicates.length === 1 ? '' : 's'} already on Drive (skipped)
+                          </Badge>
+                        )}
                         {report.duplicate_remote_paths.length > 0 && (
                           <Badge tone="warn">{report.duplicate_remote_paths.length} duplicate Drive paths</Badge>
                         )}
@@ -726,7 +742,8 @@ export const CloudSyncView: React.FC = () => {
                     {(report.missing_on_remote.length > 0 ||
                       report.missing_on_local.length > 0 ||
                       report.backfill_updates.length > 0 ||
-                      report.conflicts.length > 0) && (
+                      report.conflicts.length > 0 ||
+                      (report.cross_path_duplicates?.length ?? 0) > 0) && (
                       <div className="data-table-wrap">
                         <table className="data-table">
                           <thead>
@@ -742,6 +759,7 @@ export const CloudSyncView: React.FC = () => {
                               ...report.backfill_updates,
                               ...report.missing_on_local,
                               ...report.missing_on_remote,
+                              ...(report.cross_path_duplicates ?? []),
                               ...report.conflicts,
                             ]
                               .slice(0, 150)
@@ -752,12 +770,14 @@ export const CloudSyncView: React.FC = () => {
                                       tone={
                                         d.direction === 'conflict'
                                           ? 'danger'
-                                          : d.direction === 'backfill_replace'
-                                            ? 'ok'
-                                            : 'info'
+                                          : d.direction === 'duplicate_elsewhere'
+                                            ? 'warn'
+                                            : d.direction === 'backfill_replace'
+                                              ? 'ok'
+                                              : 'info'
                                       }
                                     >
-                                      {d.direction}
+                                      {d.direction === 'duplicate_elsewhere' ? 'duplicate' : d.direction}
                                     </Badge>
                                   </td>
                                   <td className="mono">{d.rel_path}</td>

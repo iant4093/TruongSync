@@ -584,7 +584,7 @@ async fn run_locked_cloud_sync_background_inner(
                             },
                             (s.uploaded_count + s.downloaded_count + s.backfill_replaced_count)
                                 as i64,
-                            s.skipped_tombstones as i64,
+                            (s.skipped_tombstones + s.skipped_duplicates) as i64,
                             (s.failed_count + s.conflicts_count) as i64,
                             0,
                             serde_json::to_string(&s).ok().as_deref(),
@@ -1640,6 +1640,12 @@ pub async fn run_import_pipeline(
                                         c.conflicts_count
                                     ));
                                 }
+                                if c.skipped_duplicates > 0 {
+                                    suffix.push_str(&format!(
+                                        ", {} duplicate(s) already on Drive skipped",
+                                        c.skipped_duplicates
+                                    ));
+                                }
                                 notes.push(format!(
                                     "Google Drive '{}': ↑{} uploaded, ↓{} downloaded{suffix}.",
                                     profile.name, c.uploaded_count, c.downloaded_count
@@ -2301,7 +2307,7 @@ pub async fn sync_cloud_cmd(
                         "succeeded"
                     },
                     (s.uploaded_count + s.downloaded_count + s.backfill_replaced_count) as i64,
-                    s.skipped_tombstones as i64,
+                    (s.skipped_tombstones + s.skipped_duplicates) as i64,
                     (s.failed_count + s.conflicts_count) as i64,
                     0,
                     serde_json::to_string(&s).ok().as_deref(),

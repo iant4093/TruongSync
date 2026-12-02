@@ -22,7 +22,7 @@ use walkdir::WalkDir;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncDiffItem {
     pub rel_path: String,
-    pub direction: String, // "upload" | "download" | "backfill_replace" | "conflict" | "tombstone_restore"
+    pub direction: String, // "upload" | "download" | "backfill_replace" | "conflict" | "tombstone_restore" | "duplicate_elsewhere"
     pub local_bytes: Option<u64>,
     pub remote_bytes: Option<u64>,
     pub note: Option<String>,
@@ -40,6 +40,8 @@ pub struct CloudVerifyReport {
     pub tombstoned_local: Vec<SyncDiffItem>,
     pub backfill_updates: Vec<SyncDiffItem>,
     pub conflicts: Vec<SyncDiffItem>,
+    #[serde(default)]
+    pub cross_path_duplicates: Vec<SyncDiffItem>,
     pub duplicate_remote_paths: Vec<String>,
     pub ignored_mac_metadata_count: usize,
     pub pending_bytes: u64,
@@ -54,6 +56,8 @@ pub struct CloudSyncResult {
     pub failed_count: usize,
     pub conflicts_count: usize,
     pub skipped_tombstones: usize,
+    #[serde(default)]
+    pub skipped_duplicates: usize,
     pub duration_ms: u64,
     pub notes: Vec<String>,
 }
@@ -753,6 +757,64 @@ struct CloudVerifyContext {
     intentional_by_rel: HashMap<String, (Vec<String>, HashSet<String>, String)>,
 }
 
+/// Fast content index of non-empty remote files keyed by `(size, md5_lowercase)`.
+/// Used as a cross-path duplicate guard so a local file whose exact bytes already exist
+/// elsewhere on Google Drive is flagged and skipped instead of uploaded as a duplicate.
+struct RemoteContentIndex {
+    sizes: HashSet<u64>,
+    by_size_md5: HashMap<(u64, String), Vec<String>>,
+}
+
+impl RemoteContentIndex {
+    fn from_remote_map(remote_map: &HashMap<String, RemoteFileMeta>) -> Self {
+        let mut sizes = HashSet::new();
+        let mut by_size_md5: HashMap<(u64, String), Vec<String>> = HashMap::new();
+        for (rel, meta) in remote_map {
+            if meta.size == 0 {
+                continue;
+            }
+            let Some(md5) = meta.md5.as_deref().filter(|m| !m.is_empty()) else {
+                continue;
+            };
+            sizes.insert(meta.size);
+            by_size_md5
+                .entry((meta.size, md5.to_ascii_lowercase()))
+                .or_default()
+                .push(rel.clone());
+        }
+        for paths in by_size_md5.values_mut() {
+            paths.sort();
+        }
+        Self { sizes, by_size_md5 }
+    }
+
+    fn has_candidate_size(&self, size: u64) -> bool {
+        size > 0 && self.sizes.contains(&size)
+    }
+
+    fn find_matches(&self, size: u64, md5: &str) -> Option<&[String]> {
+        if size == 0 {
+            return None;
+        }
+        self.by_size_md5
+            .get(&(size, md5.to_ascii_lowercase()))
+            .map(Vec::as_slice)
+    }
+}
+
+fn format_cross_path_duplicate_note(matches: &[String]) -> String {
+    match matches {
+        [] => "Identical file already exists elsewhere on Drive; upload skipped".into(),
+        [first] => format!(
+            "Already on Drive at '{first}' (identical size & MD5); upload skipped to prevent duplicate"
+        ),
+        [first, rest @ ..] => format!(
+            "Already on Drive at '{first}' (+{} more) (identical size & MD5); upload skipped to prevent duplicate",
+            rest.len()
+        ),
+    }
+}
+
 /// Runs a read-only audit comparing Local ↔ Google Drive.
 pub fn verify_cloud_profile(
     profile: &CloudProfile,
@@ -881,8 +943,12 @@ fn verify_cloud_inner(
     let mut sorted_keys: Vec<&String> = all_keys.into_iter().collect();
     sorted_keys.sort();
 
-    // Pre-compute needed local MD5s (for deep_md5 or GPS backfill candidates) in parallel with
-    // per-thread reused 1 MiB buffers instead of hashing sequentially one file at a time.
+    // Index non-empty remote files by (size, md5) so upload candidates whose exact bytes already
+    // exist at another path on Google Drive are caught without extra hashing for new files.
+    let remote_content_index = RemoteContentIndex::from_remote_map(&remote_map);
+
+    // Pre-compute needed local MD5s (deep_md5, GPS backfill, or cross-path duplicate candidates)
+    // in parallel with per-thread reused 1 MiB buffers instead of hashing sequentially.
     let mut md5_targets: HashSet<&Path> = HashSet::new();
     for &rel in &sorted_keys {
         if dup_remote_set.contains(rel) || local_exact_dups.contains(rel) {
@@ -908,12 +974,16 @@ fn verify_cloud_inner(
                     md5_targets.insert(l.abs_path.as_path());
                 }
             }
-            (Some(l), None) if deep_md5 => {
+            (Some(l), None) => {
                 if let Some(rem_variant) = remote_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    let r = &remote_map[rem_variant];
-                    if l.size == r.size && r.md5.is_some() {
-                        md5_targets.insert(l.abs_path.as_path());
+                    if deep_md5 {
+                        let r = &remote_map[rem_variant];
+                        if l.size == r.size && r.md5.is_some() {
+                            md5_targets.insert(l.abs_path.as_path());
+                        }
                     }
+                } else if remote_content_index.has_candidate_size(l.size) {
+                    md5_targets.insert(l.abs_path.as_path());
                 }
             }
             (None, Some(r)) if deep_md5 => {
@@ -1001,6 +1071,7 @@ fn verify_cloud_inner(
     let mut tombstoned_local = Vec::new();
     let mut backfill_updates = Vec::new();
     let mut conflicts = Vec::new();
+    let mut cross_path_duplicates = Vec::new();
     let mut up_to_date_count = 0usize;
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
@@ -1089,6 +1160,36 @@ fn verify_cloud_inner(
                         }
                     }
                     continue;
+                }
+                // Cross-path duplicate guard: if exact size + MD5 already exists elsewhere on Drive,
+                // skip uploading to prevent duplicating a shoot placed under a different folder path.
+                if remote_content_index.has_candidate_size(l.size) {
+                    match lookup_local_md5(&l.abs_path) {
+                        Ok(lm) => {
+                            if let Some(matches) = remote_content_index.find_matches(l.size, &lm) {
+                                cross_path_duplicates.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "duplicate_elsewhere".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(l.size),
+                                    note: Some(format_cross_path_duplicate_note(matches)),
+                                });
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            conflicts.push(SyncDiffItem {
+                                rel_path: rel.clone(),
+                                direction: "conflict".into(),
+                                local_bytes: Some(l.size),
+                                remote_bytes: None,
+                                note: Some(format!(
+                                    "Failed reading local file for duplicate check: {e}"
+                                )),
+                            });
+                            continue;
+                        }
+                    }
                 }
                 pending_bytes = pending_bytes.saturating_add(l.size);
                 missing_on_remote.push(SyncDiffItem {
@@ -1256,6 +1357,7 @@ fn verify_cloud_inner(
     }
 
     let status = if !conflicts.is_empty()
+        || !cross_path_duplicates.is_empty()
         || ((two_way || restore_mode) && !duplicate_remote_paths.is_empty())
     {
         "needs_review"
@@ -1292,6 +1394,7 @@ fn verify_cloud_inner(
         tombstoned_local,
         backfill_updates,
         conflicts,
+        cross_path_duplicates,
         duplicate_remote_paths,
         ignored_mac_metadata_count: local_mac + remote_mac,
         pending_bytes,
@@ -2024,6 +2127,7 @@ where
     let final_status = if total_failures > 0 {
         "partial"
     } else if !report.conflicts.is_empty()
+        || !report.cross_path_duplicates.is_empty()
         || ((two_way || restore_mode) && !report.duplicate_remote_paths.is_empty())
     {
         "needs_review"
@@ -2068,7 +2172,87 @@ where
         } else {
             report.tombstoned_local.len()
         },
+        skipped_duplicates: if restore_mode {
+            0
+        } else {
+            report.cross_path_duplicates.len()
+        },
         duration_ms: started.elapsed().as_millis() as u64,
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote_meta(raw_path: &str, size: u64, md5: Option<&str>) -> RemoteFileMeta {
+        RemoteFileMeta {
+            raw_path: raw_path.to_string(),
+            size,
+            md5: md5.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn content_index_matches_size_and_md5_case_insensitively() {
+        let mut remote = HashMap::new();
+        remote.insert(
+            "2026/Hikes/Bald Mountain 11-01/RAW/IMG_0001.CR3".into(),
+            remote_meta(
+                "2026/Hikes/Bald Mountain 11-01/RAW/IMG_0001.CR3",
+                42_000,
+                Some("aabbccdd11223344556677889900aabb"),
+            ),
+        );
+        remote.insert(
+            "2025/Hikes/Archive/IMG_0001.CR3".into(),
+            remote_meta(
+                "2025/Hikes/Archive/IMG_0001.CR3",
+                42_000,
+                Some("AABBCCDD11223344556677889900AABB"),
+            ),
+        );
+        remote.insert(
+            "2026/Empty/placeholder.txt".into(),
+            remote_meta(
+                "2026/Empty/placeholder.txt",
+                0,
+                Some("d41d8cd98f00b204e9800998ecf8427e"),
+            ),
+        );
+
+        let idx = RemoteContentIndex::from_remote_map(&remote);
+        assert!(idx.has_candidate_size(42_000));
+        assert!(!idx.has_candidate_size(99_999));
+        // Zero-byte files are never flagged as cross-path duplicates.
+        assert!(!idx.has_candidate_size(0));
+        assert!(idx
+            .find_matches(0, "d41d8cd98f00b204e9800998ecf8427e")
+            .is_none());
+
+        // Same size + different MD5 does not match.
+        assert!(idx
+            .find_matches(42_000, "00000000000000000000000000000000")
+            .is_none());
+
+        // Exact size + MD5 returns deterministically sorted remote paths.
+        let matches = idx
+            .find_matches(42_000, "AABBCCDD11223344556677889900AABB")
+            .expect("should match identical remote file");
+        assert_eq!(
+            matches,
+            &[
+                "2025/Hikes/Archive/IMG_0001.CR3".to_string(),
+                "2026/Hikes/Bald Mountain 11-01/RAW/IMG_0001.CR3".to_string(),
+            ]
+        );
+        let note = format_cross_path_duplicate_note(matches);
+        assert!(note.contains("2025/Hikes/Archive/IMG_0001.CR3"));
+        assert!(note.contains("+1 more"));
+
+        let single_note = format_cross_path_duplicate_note(&matches[1..]);
+        assert!(single_note.contains("2026/Hikes/Bald Mountain 11-01/RAW/IMG_0001.CR3"));
+        assert!(!single_note.contains("+"));
+    }
 }

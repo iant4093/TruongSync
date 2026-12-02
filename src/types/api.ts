@@ -313,6 +313,7 @@ export interface CloudVerifyReport {
   tombstoned_local: SyncDiffItem[];
   backfill_updates: SyncDiffItem[];
   conflicts: SyncDiffItem[];
+  cross_path_duplicates: SyncDiffItem[];
   duplicate_remote_paths: string[];
   ignored_mac_metadata_count: number;
   pending_bytes: number;
@@ -326,6 +327,7 @@ export interface CloudSyncResult {
   failed_count: number;
   conflicts_count: number;
   skipped_tombstones: number;
+  skipped_duplicates: number;
   duration_ms: number;
   notes: string[];
 }

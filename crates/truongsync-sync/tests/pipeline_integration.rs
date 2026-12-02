@@ -531,3 +531,162 @@ fn round2_external_sync_immutability_disconnected_guard_and_backfill() {
         b"post-geotag-bytes-with-gps"
     );
 }
+
+#[test]
+fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
+    use truongsync_db::models::CloudProfile;
+    use truongsync_sync::cloud::{
+        resolve_rclone_binary, sync_cloud_profile, verify_cloud_profile_cancellable,
+    };
+
+    // Use system/bundled rclone if available on this host; skip gracefully if rclone isn't installed in bare CI.
+    let rclone_override = resolve_rclone_binary(None).or_else(|| {
+        let app_bin =
+            std::path::PathBuf::from("/Applications/TruongSync.app/Contents/Resources/rclone/rclone");
+        app_bin.is_file().then_some(app_bin)
+    });
+    let Some(rclone_bin) = rclone_override else {
+        eprintln!("Skipping rclone cross-path duplicate integration test: rclone not installed");
+        return;
+    };
+
+    let dir = tempdir().unwrap();
+    let db = DbHandle::open(&dir.path().join("state.db")).unwrap();
+    let local_root = dir.path().join("MacPhotoDump");
+    let remote_root = dir.path().join("FakeDrive/Raw Photo Backup");
+    std::fs::create_dir_all(local_root.join("Bald Mountain 11-01/RAW")).unwrap();
+    std::fs::create_dir_all(local_root.join("2026/Hikes/New Shoot 12-01/RAW")).unwrap();
+    std::fs::create_dir_all(remote_root.join("2026/Hikes/Bald Mountain 11-01/RAW")).unwrap();
+    std::fs::create_dir_all(remote_root.join("2026/Empty")).unwrap();
+
+    // Remote already holds Bald Mountain IMG_0001 under 2026/Hikes/...
+    let raw_bytes = b"canon-cr3-identical-payload-1234567890";
+    std::fs::write(
+        remote_root.join("2026/Hikes/Bald Mountain 11-01/RAW/IMG_0001.CR3"),
+        raw_bytes,
+    )
+    .unwrap();
+    // Remote also holds an empty 0-byte file (must not trigger false-positive duplicate guard)
+    std::fs::write(remote_root.join("2026/Empty/empty_remote.txt"), b"").unwrap();
+
+    // Local has:
+    // 1. Exact duplicate of IMG_0001 at a flat/different path -> MUST be skipped!
+    std::fs::write(
+        local_root.join("Bald Mountain 11-01/RAW/IMG_0001.CR3"),
+        raw_bytes,
+    )
+    .unwrap();
+    // 2. Different bytes with the EXACT SAME SIZE as IMG_0001 -> MUST be uploaded!
+    let same_size_diff_bytes = b"canon-cr3-different-payload-0987654321";
+    assert_eq!(raw_bytes.len(), same_size_diff_bytes.len());
+    std::fs::write(
+        local_root.join("Bald Mountain 11-01/RAW/IMG_0002.CR3"),
+        same_size_diff_bytes,
+    )
+    .unwrap();
+    // 3. Brand new shoot in the standard hierarchy -> MUST be uploaded!
+    std::fs::write(
+        local_root.join("2026/Hikes/New Shoot 12-01/RAW/IMG_0003.CR3"),
+        b"brand-new-raw-file",
+    )
+    .unwrap();
+    // 4. Empty 0-byte local file -> MUST NOT false-positive against remote 0-byte file!
+    std::fs::write(local_root.join("empty_local.txt"), b"").unwrap();
+
+    // Create a local alias rclone remote pointing at FakeDrive (matches real `rawphotos:Raw Photo Backup`)
+    let fake_drive_root = dir.path().join("FakeDrive");
+    let conf_path = dir.path().join("rclone.conf");
+    std::fs::write(
+        &conf_path,
+        format!(
+            "[fakegdrive]\ntype = alias\nremote = {}\n",
+            fake_drive_root.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut profile = CloudProfile {
+        id: "cloud-dup-test".into(),
+        name: "MacBook Push Only".into(),
+        local_root: local_root.to_string_lossy().to_string(),
+        remote_name: "fakegdrive".into(),
+        remote_path: "Raw Photo Backup".into(),
+        direction: "push_only".into(),
+        enabled: true,
+        schedule_mode: "manual".into(),
+        schedule_value: "".into(),
+        schedule_action: "sync".into(),
+        last_sync_at: None,
+        last_verify_at: None,
+        last_status: "never".into(),
+        last_error: None,
+        pending_upload_count: 0,
+        pending_download_count: 0,
+        pending_bytes: 0,
+        stale_after_days: 7,
+    };
+    profile.id = db.upsert_cloud_profile(&profile).unwrap();
+
+    let settings = AppSettings {
+        rclone_path_override: Some(rclone_bin.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+
+    // Verify phase must flag IMG_0001 as a cross-path duplicate and queue only the 3 unique files
+    let report = verify_cloud_profile_cancellable(
+        &profile,
+        &db,
+        settings.rclone_path_override.as_deref(),
+        &conf_path,
+        false,
+        &cancel,
+    )
+    .unwrap();
+
+    assert_eq!(report.cross_path_duplicates.len(), 1);
+    assert_eq!(
+        report.cross_path_duplicates[0].rel_path,
+        "Bald Mountain 11-01/RAW/IMG_0001.CR3"
+    );
+    assert_eq!(
+        report.cross_path_duplicates[0].direction,
+        "duplicate_elsewhere"
+    );
+    assert!(report.cross_path_duplicates[0]
+        .note
+        .as_deref()
+        .unwrap_or("")
+        .contains("2026/Hikes/Bald Mountain 11-01/RAW/IMG_0001.CR3"));
+    assert_eq!(report.missing_on_remote.len(), 3);
+    assert!(report
+        .missing_on_remote
+        .iter()
+        .all(|i| i.rel_path != "Bald Mountain 11-01/RAW/IMG_0001.CR3"));
+
+    // Sync phase must upload only the 3 unique files and skip the cross-path duplicate!
+    let res = sync_cloud_profile(
+        &profile,
+        &db,
+        &settings,
+        &conf_path,
+        false,
+        &cancel,
+        |_, _, _| {},
+    )
+    .unwrap();
+
+    assert_eq!(res.uploaded_count, 3);
+    assert_eq!(res.skipped_duplicates, 1);
+    assert_eq!(res.failed_count, 0);
+    assert!(!remote_root
+        .join("Bald Mountain 11-01/RAW/IMG_0001.CR3")
+        .exists());
+    assert!(remote_root
+        .join("Bald Mountain 11-01/RAW/IMG_0002.CR3")
+        .exists());
+    assert!(remote_root
+        .join("2026/Hikes/New Shoot 12-01/RAW/IMG_0003.CR3")
+        .exists());
+    assert!(remote_root.join("empty_local.txt").exists());
+}
