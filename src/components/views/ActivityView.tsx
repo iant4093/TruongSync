@@ -6,6 +6,44 @@ import { useSyncStore } from '../../store/useSyncStore';
 import type { JobItemRecord } from '../../types/api';
 import { Badge, EmptyState, SectionTitle, SegmentedControl, ViewHeader } from '../ui';
 
+function jobKindLabel(kind: string): string {
+  switch (kind) {
+    case 'pipeline':
+      return 'SD Import';
+    case 'geotag':
+      return 'GPS Tagging';
+    case 'cloud':
+    case 'cloud_sync':
+      return 'Google Drive';
+    case 'cloud_restore':
+      return 'Drive Restore';
+    case 'external':
+    case 'external_sync':
+      return 'External Drive';
+    case 'external_restore':
+      return 'Drive Restore';
+    default:
+      return kind.replace(/_/g, ' ');
+  }
+}
+
+function jobStatusLabel(status: string): string {
+  switch (status) {
+    case 'succeeded':
+      return 'Completed';
+    case 'partial':
+      return 'Completed with issues';
+    case 'failed':
+      return 'Failed';
+    case 'cancelled':
+      return 'Cancelled';
+    case 'running':
+      return 'Running';
+    default:
+      return status;
+  }
+}
+
 export const ActivityView: React.FC = () => {
   const jobs = useSyncStore((s) => s.jobs);
   const activeJobs = useSyncStore((s) => s.activeJobs);
@@ -26,8 +64,8 @@ export const ActivityView: React.FC = () => {
   return (
     <div className="view-content">
       <ViewHeader
-        title="Activity & Job History"
-        subtitle="Live transfer progress, throughput, and persistent SQLite audit log across all imports, geotag batches, cloud syncs, and external backups."
+        title="Activity & History"
+        subtitle="Live transfer progress and history of all your imports, GPS tagging runs, Google Drive syncs, and external drive backups."
         actions={
           <button type="button" className="button" onClick={() => void refreshJobs()}>
             <RefreshCw size={14} /> Refresh
@@ -92,8 +130,8 @@ export const ActivityView: React.FC = () => {
       {filtered.length === 0 ? (
         <EmptyState
           icon={<Activity size={26} strokeWidth={1.4} />}
-          title="No job history yet"
-          description="Completed imports, geotagging batches, Google Drive syncs, and external drive backups will appear here."
+          title="No activity yet"
+          description="Your completed imports, GPS tagging runs, Google Drive syncs, and external drive backups will show up here."
         />
       ) : (
         <div className="card">
@@ -127,8 +165,8 @@ export const ActivityView: React.FC = () => {
                 <div className="stack" style={{ gap: 3 }}>
                   <div className="row-wrap">
                     <strong>{j.title}</strong>
-                    <Badge tone={tone}>{j.status}</Badge>
-                    <Badge>{j.kind}</Badge>
+                    <Badge tone={tone}>{jobStatusLabel(j.status)}</Badge>
+                    <Badge>{jobKindLabel(j.kind)}</Badge>
                   </div>
                   <div className="muted tabular">
                     {formatRelativeAge(j.started_at).label} · {j.files_done} done
@@ -137,7 +175,7 @@ export const ActivityView: React.FC = () => {
                     {j.bytes_done > 0 ? ` · ${formatBytes(j.bytes_done)}` : ''}
                   </div>
                 </div>
-                <span className="muted">Inspect →</span>
+                <span className="muted">Details →</span>
               </div>
             );
           })}
@@ -202,11 +240,11 @@ export const JobInspectorDrawer: React.FC = () => {
       {selectedJob && (
         <div className="inspector-drawer">
           <div className="inspector-heading">
-            <span>Job Details</span>
+            <span>Run Details</span>
             <button
               type="button"
               className="icon-button"
-              aria-label="Close job inspector"
+              aria-label="Close run details"
               onClick={() => setInspectorJobId(null)}
             >
               <X size={14} />
@@ -225,9 +263,9 @@ export const JobInspectorDrawer: React.FC = () => {
                         : 'warn'
                   }
                 >
-                  {selectedJob.status}
+                  {jobStatusLabel(selectedJob.status)}
                 </Badge>
-                <Badge>{selectedJob.kind}</Badge>
+                <Badge>{jobKindLabel(selectedJob.kind)}</Badge>
               </div>
             </div>
             <div className="stack muted tabular">
@@ -248,7 +286,7 @@ export const JobInspectorDrawer: React.FC = () => {
             )}
             {items.length > 0 && (
               <div>
-                <SectionTitle>Recorded Items ({items.length})</SectionTitle>
+                <SectionTitle>File Log ({items.length})</SectionTitle>
                 <div className="stack">
                   {items.map((it) => (
                     <div key={it.id} className="panel" style={{ padding: 8, fontSize: 11 }}>

@@ -40,6 +40,23 @@ class MapErrorBoundary extends React.Component<
   }
 }
 
+function matchStatusLabel(status: string): string {
+  switch (status) {
+    case 'matched':
+      return 'Matched';
+    case 'already_tagged':
+      return 'Already tagged';
+    case 'out_of_range':
+      return 'Outside track';
+    case 'no_timestamp':
+      return 'No photo time';
+    case 'skipped_video':
+      return 'Video skipped';
+    default:
+      return status.replace(/_/g, ' ');
+  }
+}
+
 export const GeotagView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
   const tools = useSyncStore((s) => s.tools);
@@ -164,9 +181,9 @@ export const GeotagView: React.FC = () => {
       return;
     }
     const ok = await confirmAction(
-      `Write GPS EXIF to ${plan.matched_count} photo(s)?`,
-      `Write GPS to ${plan.matched_count} Photos`,
-      `Applies to RAW and JPEG photos only (${plan.skipped_video_count} videos and ${plan.out_of_range_count} out-of-range photos will not be touched).`,
+      `Add GPS locations to ${plan.matched_count} photo(s)?`,
+      `Save GPS to ${plan.matched_count} Photos`,
+      `Updates RAW and JPEG photos only (${plan.skipped_video_count} videos and ${plan.out_of_range_count} unmatched photos will not be modified).`,
     );
     if (!ok) return;
     previewSeqRef.current += 1;
@@ -212,15 +229,15 @@ export const GeotagView: React.FC = () => {
   return (
     <div className="view-content">
       <ViewHeader
-        title="EXIF GPS Geotagging"
-        subtitle="Embed GPS coordinates from universal .gpx files directly into RAW & JPEG EXIF. Videos and out-of-range frames are strictly skipped."
+        title="GPS Photo Tagging"
+        subtitle="Add GPS locations from a .gpx track file directly into your RAW and JPEG photos. Videos and unmatched photos are never modified."
         actions={
           <Badge tone={!toolsReady ? 'muted' : tools?.exiftool.available ? 'ok' : 'danger'}>
-            ExifTool:{' '}
+            GPS Engine:{' '}
             {!toolsReady
               ? 'Checking…'
               : tools?.exiftool.available
-                ? `${tools.exiftool.bundled ? 'Bundled · ' : ''}v${tools.exiftool.version}`
+                ? `Ready (${tools.exiftool.bundled ? 'Built-in' : `v${tools.exiftool.version}`})`
                 : 'Not found'}
           </Badge>
         }
@@ -228,7 +245,7 @@ export const GeotagView: React.FC = () => {
 
       {toolsReady && !tools?.exiftool.available && (
         <div className="error-banner">
-          ExifTool was not detected. Install it (e.g. <code>brew install exiftool</code> on macOS) or configure its path in Settings to write GPS into RAW &amp; JPEG EXIF.
+          ExifTool was not found. Install it (e.g. <code>brew install exiftool</code> on macOS) or set its path in Settings to save GPS locations into photos.
         </div>
       )}
 
@@ -236,12 +253,12 @@ export const GeotagView: React.FC = () => {
         <div className="card-body stack-md">
           <div className="grid-2">
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Target Shoot Folder (Backfill or New)</span>
+              <span>Shoot Folder</span>
               <div className="row">
                 <input
                   className="text-input mono"
                   value={targetFolder}
-                  placeholder="Choose any existing shoot folder…"
+                  placeholder="Choose any shoot folder…"
                   onChange={(e) => {
                     folderScanSeqRef.current += 1;
                     previewSeqRef.current += 1;
@@ -262,7 +279,7 @@ export const GeotagView: React.FC = () => {
             </div>
 
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Universal .gpx Track File(s)</span>
+              <span>GPS Track File(s) (.gpx)</span>
               <div className="row">
                 <button
                   type="button"
@@ -270,13 +287,13 @@ export const GeotagView: React.FC = () => {
                   style={{ flex: 1 }}
                   disabled={writing}
                   onClick={async () => {
-                    const files = await pickFiles('Select GPX File(s)', ['gpx'], true);
+                    const files = await pickFiles('Select GPS Track File(s)', ['gpx'], true);
                     if (files.length > 0) {
                       setGpxFiles((prev) => Array.from(new Set([...prev, ...files])));
                     }
                   }}
                 >
-                  <MapPin size={14} /> {gpxFiles.length > 0 ? `${gpxFiles.length} GPX selected` : 'Select .gpx files…'}
+                  <MapPin size={14} /> {gpxFiles.length > 0 ? `${gpxFiles.length} track${gpxFiles.length === 1 ? '' : 's'} selected` : 'Select .gpx files…'}
                 </button>
                 {gpxFiles.length > 0 && (
                   <button
@@ -295,7 +312,7 @@ export const GeotagView: React.FC = () => {
           {suggestions.length > 0 && (
             <div className="row-wrap">
               <span className="muted row">
-                <Sparkles size={13} /> Matched from watched GPX folder:
+                <Sparkles size={13} /> Found matching tracks in your GPS folder:
               </span>
               {suggestions.map((m) => {
                 const selected = gpxFiles.includes(m.path);
@@ -337,7 +354,7 @@ export const GeotagView: React.FC = () => {
 
           <div className="grid-2">
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Camera Clock Offset (seconds, +/-)</span>
+              <span>Camera Clock Adjustment (seconds)</span>
               <input
                 type="text"
                 inputMode="numeric"
@@ -346,14 +363,18 @@ export const GeotagView: React.FC = () => {
                 value={clockOffsetText}
                 onChange={(e) => setClockOffsetText(e.target.value)}
               />
-              {!clockOffsetValid && (
+              {!clockOffsetValid ? (
                 <span style={{ color: 'var(--danger-text)', fontSize: 11, marginTop: 3 }}>
                   Enter a whole number between -86400 and 86400 seconds.
+                </span>
+              ) : (
+                <span className="muted" style={{ fontSize: 11, marginTop: 3 }}>
+                  Leave at 0 unless your camera clock was fast or slow.
                 </span>
               )}
             </div>
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Max Interpolation Gap (minutes)</span>
+              <span>Max Time Gap From Track (minutes)</span>
               <input
                 type="text"
                 inputMode="numeric"
@@ -365,29 +386,33 @@ export const GeotagView: React.FC = () => {
                   setMaxGapText(e.target.value);
                 }}
               />
-              {!maxGapValid && (
+              {!maxGapValid ? (
                 <span style={{ color: 'var(--danger-text)', fontSize: 11, marginTop: 3 }}>
                   Enter a whole number between 1 and 1440 minutes.
+                </span>
+              ) : (
+                <span className="muted" style={{ fontSize: 11, marginTop: 3 }}>
+                  Photos taken farther than this from a GPS point are skipped.
                 </span>
               )}
             </div>
           </div>
 
           <ToggleRow
-            label="Track for safe Google Drive & External Drive backfill update"
-            description="Records pre-tag & post-tag MD5 so the next sync safely replaces un-geotagged backups without tripping --immutable conflicts."
+            label="Update existing Google Drive & external drive backups"
+            description="Lets your next sync safely update already-backed-up copies of these photos with their new GPS locations."
             checked={recordBackfill}
             onChange={setRecordBackfill}
           />
           <ToggleRow
-            label="Overwrite existing GPS coordinates"
-            description="Off by default so already-geotagged photos are preserved."
+            label="Replace existing GPS locations"
+            description="Off by default so photos that already have GPS coordinates are left untouched."
             checked={overwriteExisting}
             onChange={setOverwriteExisting}
           />
 
           <div className="row-between">
-            <Badge>Photos only (RAW + JPEG) · Videos &amp; out-of-range skipped</Badge>
+            <Badge>Photos only (RAW + JPEG) · Videos &amp; unmatched photos skipped</Badge>
             <button
               type="button"
               className="button button-primary"
@@ -401,7 +426,7 @@ export const GeotagView: React.FC = () => {
               }
               onClick={() => void handlePreview()}
             >
-              <Play size={14} /> {loading ? 'Matching…' : 'Match & Preview on Map'}
+              <Play size={14} /> {loading ? 'Matching…' : 'Preview Matches on Map'}
             </button>
           </div>
         </div>
@@ -420,13 +445,13 @@ export const GeotagView: React.FC = () => {
         >
           <div>
             <strong>
-              {result.cancelled ? 'Geotagging cancelled' : 'Geotagging complete'}:{' '}
+              {result.cancelled ? 'GPS tagging cancelled' : 'GPS tagging complete'}:{' '}
               {result.tagged_count} photos tagged, {result.skipped_count} skipped,{' '}
               {result.failed_count} failed.
             </strong>
             {recordBackfill && result.tagged_count > 0 && (
               <div style={{ marginTop: 4 }}>
-                Safe backfill hashes saved — run Google Drive or External Drive sync whenever ready to propagate the updated GPS EXIF.
+                Ready for backup — run Google Drive or External Drive sync whenever you want to update your backed-up copies with the new GPS locations.
               </div>
             )}
           </div>
@@ -439,8 +464,8 @@ export const GeotagView: React.FC = () => {
           {isPlanStale && (
             <div className="offline-notice">
               <span>
-                Target folder, GPX files, clock offset, or matching options changed since this preview. Click{' '}
-                <strong>Match &amp; Preview on Map</strong> to refresh before writing EXIF.
+                Your folder, GPS tracks, or options changed since this preview. Click{' '}
+                <strong>Preview Matches on Map</strong> to refresh before saving.
               </span>
             </div>
           )}
@@ -482,7 +507,7 @@ export const GeotagView: React.FC = () => {
               onClick={() => void handleWrite()}
             >
               <MapPin size={14} />
-              {writing ? 'Writing EXIF…' : `Write GPS to ${plan.matched_count} Photos`}
+              {writing ? 'Saving GPS…' : `Save GPS to ${plan.matched_count} Photos`}
             </button>
           </div>
 
@@ -520,7 +545,7 @@ export const GeotagView: React.FC = () => {
                               : 'muted'
                         }
                       >
-                        {item.status.replace(/_/g, ' ')}
+                        {matchStatusLabel(item.status)}
                       </Badge>
                     </td>
                     <td className="mono tabular">
@@ -541,8 +566,8 @@ export const GeotagView: React.FC = () => {
         <div style={{ marginTop: 16 }}>
           <EmptyState
             icon={<MapPin size={26} strokeWidth={1.4} />}
-            title="Select a shoot folder and .gpx track to preview matches"
-            description="Every matched RAW and JPEG pair will be plotted on the map before a single byte of EXIF is written."
+            title="Choose a shoot folder and a .gpx track to preview matches"
+            description="Every matched photo is shown on the map first so you can review everything before any GPS data is saved."
           />
         </div>
       )}

@@ -621,7 +621,7 @@ export const ImportView: React.FC = () => {
     <div className="view-content">
       <ViewHeader
         title="SD Card Import"
-        subtitle="Fast multithreaded verified move into your universal folder structure, with optional GPX geotagging and post-import cloud/external sync."
+        subtitle="Move or copy photos from your SD card into organized shoot folders, with optional GPS tagging and automatic backups."
         actions={
           <>
             <button type="button" className="button" onClick={() => void refreshVolumes()}>
@@ -646,12 +646,12 @@ export const ImportView: React.FC = () => {
       <QuickSetupCard onRootPicked={(dir) => setDestRoot(dir)} />
 
       {/* Detected Cards / Drives */}
-      <SectionTitle>Detected Cards &amp; Removable Volumes</SectionTitle>
+      <SectionTitle>Memory Cards &amp; Connected Drives</SectionTitle>
       {volumes.length === 0 ? (
         <EmptyState
           icon={<Usb size={28} strokeWidth={1.4} />}
           title="No SD card or external drive detected"
-          description="Insert an SD card (TruongSync will auto-open automatically) or click Browse Folder to test with any local directory."
+          description="Plug in a camera SD card (TruongSync opens automatically) or click Browse Folder to import from any folder on your computer."
           actions={
             <button
               type="button"
@@ -681,13 +681,13 @@ export const ImportView: React.FC = () => {
                 <div className="row-between">
                   <strong style={{ fontSize: 13 }}>{v.label}</strong>
                   <div className="row" style={{ gap: 4 }}>
-                    {v.has_dcim && <Badge tone="ok">DCIM</Badge>}
+                    {v.has_dcim && <Badge tone="ok">Camera Card</Badge>}
                     {!v.writable && <Badge tone="danger">Read-only</Badge>}
                   </div>
                 </div>
                 <div className="mono muted">{v.mount_path}</div>
                 <div className="row-between muted tabular">
-                  <span>{v.bus_protocol || 'Volume'}</span>
+                  <span>{v.bus_protocol || 'Drive'}</span>
                   <span>{formatBytes(v.free_bytes)} free</span>
                 </div>
               </button>
@@ -700,7 +700,7 @@ export const ImportView: React.FC = () => {
         <div className="card" style={{ marginTop: 14 }}>
           <div className="card-body row">
             <RefreshCw size={14} />
-            <span>Scanning media and reading EXIF capture timestamps…</span>
+            <span>Scanning card and reading photo dates…</span>
           </div>
         </div>
       )}
@@ -708,20 +708,20 @@ export const ImportView: React.FC = () => {
       {scan && !scanning && (
         <>
           {/* Summary + Pre-Flight Checks */}
-          <SectionTitle>Source Summary &amp; Pre-Flight Checks</SectionTitle>
+          <SectionTitle>Card Summary &amp; Readiness</SectionTitle>
           <div className="stack-md">
             <div className="card">
               <div className="card-body row-between">
                 <div className="row-wrap">
                   <Badge tone="info">{scan.raw_count} RAW</Badge>
                   <Badge tone="info">{scan.jpeg_count} JPEG</Badge>
-                  <Badge tone="info">{scan.video_count} VID</Badge>
+                  <Badge tone="info">{scan.video_count} Videos</Badge>
                   <Badge>{formatBytes(scan.total_bytes)}</Badge>
                   {scan.date_groups.length > 1 && (
-                    <Badge tone="warn">{scan.date_groups.length} shoot dates detected</Badge>
+                    <Badge tone="warn">{scan.date_groups.length} shoot dates found</Badge>
                   )}
                   {scan.ignored_mac_metadata_count > 0 && (
-                    <Badge>{scan.ignored_mac_metadata_count} macOS metadata skipped</Badge>
+                    <Badge>{scan.ignored_mac_metadata_count} hidden macOS files ignored</Badge>
                   )}
                 </div>
                 <span className="mono muted">{scan.source_root}</span>
@@ -746,16 +746,16 @@ export const ImportView: React.FC = () => {
                   <CheckCircle2 size={16} color="var(--ok)" />
                 )}
                 <Badge tone={preflight.space_ok ? 'ok' : 'danger'}>
-                  Disk Space: {preflight.dest_free_bytes != null ? `${formatBytes(preflight.dest_free_bytes)} free` : 'Set destination'}
+                  Free Space: {preflight.dest_free_bytes != null ? `${formatBytes(preflight.dest_free_bytes)} available` : 'Choose destination'}
                 </Badge>
                 <Badge tone={preflight.source_readable ? 'ok' : 'danger'}>
-                  Card: {preflight.source_readable ? 'Readable' : 'Unreadable'}
+                  Card: {preflight.source_readable ? 'Ready' : 'Unreadable'}
                 </Badge>
                 <Badge tone={preflight.source_writable || transferMode === 'copy' ? 'ok' : 'danger'}>
-                  {preflight.source_writable ? 'Writable' : 'Write-Protected'}
+                  {preflight.source_writable ? 'Writable' : 'Locked (Read-Only)'}
                 </Badge>
                 <Badge tone={preflight.zero_byte_files.length === 0 ? 'ok' : 'warn'}>
-                  Health: {preflight.zero_byte_files.length === 0 ? '0 corrupt/0-byte' : `${preflight.zero_byte_files.length} 0-byte`}
+                  {preflight.zero_byte_files.length === 0 ? 'Files look healthy' : `${preflight.zero_byte_files.length} empty file(s)`}
                 </Badge>
                 {preflight.blockers.map((b, i) => (
                   <div key={i} style={{ flexBasis: '100%', color: 'var(--danger-text)' }}>
@@ -772,24 +772,24 @@ export const ImportView: React.FC = () => {
           </div>
 
           {/* Destination & Naming */}
-          <SectionTitle>Destination &amp; Folder Structure</SectionTitle>
+          <SectionTitle>Where to Save</SectionTitle>
           <div className="card">
             <div className="card-body stack-md">
               <div className="grid-2">
                 <div className="settings-field" style={{ marginBottom: 0 }}>
-                  <span>Library Root Folder</span>
+                  <span>Destination Photos Folder</span>
                   <div className="row">
                     <input
                       className="text-input mono"
                       value={destRoot}
-                      placeholder="/Volumes/Photos/Photo Dump  or  F:\All Photos\Photo Dump"
+                      placeholder="~/Documents/Photography/Photo Dump  or  F:\All Photos\Photo Dump"
                       onChange={(e) => setDestRoot(e.target.value)}
                     />
                     <button
                       type="button"
                       className="button"
                       onClick={async () => {
-                        const d = await pickDirectory('Choose Destination Library Root');
+                        const d = await pickDirectory('Choose Destination Photos Folder');
                         if (d) {
                           setDestRoot(d);
                           if (settings && !settings.default_import_root.trim()) {
@@ -806,7 +806,7 @@ export const ImportView: React.FC = () => {
                   </div>
                 </div>
                 <div className="settings-field" style={{ marginBottom: 0 }}>
-                  <span>Folder Template</span>
+                  <span>Folder Naming Pattern</span>
                   <input
                     className="text-input mono"
                     value={folderTemplate}
@@ -977,29 +977,29 @@ export const ImportView: React.FC = () => {
           </div>
 
           {/* Pipeline Options */}
-          <SectionTitle>Pipeline Steps</SectionTitle>
+          <SectionTitle>Transfer &amp; After-Import Actions</SectionTitle>
           <div className="card">
             <div className="card-body stack-md">
               <div className="row-between">
                 <div>
-                  <div style={{ fontWeight: 500 }}>Transfer Mode</div>
+                  <div style={{ fontWeight: 500 }}>Move or Copy Files</div>
                   <div className="muted">
-                    Move verifies each written file before deleting from the SD card.
+                    Move checks every copied file before removing it from your SD card.
                   </div>
                 </div>
                 <SegmentedControl
                   value={transferMode}
                   options={[
                     ['move', 'Move (Clear SD)'],
-                    ['copy', 'Copy (Keep SD)'],
+                    ['copy', 'Copy (Keep on SD)'],
                   ]}
                   onChange={setTransferMode}
                 />
               </div>
 
               <ToggleRow
-                label="Geotag photos with GPX track before syncing (RAW + JPEG only)"
-                description="Embeds GPS coordinates directly into photo EXIF; videos and out-of-range frames are skipped."
+                label="Add GPS locations from a track file (.gpx) before backing up"
+                description="Tags RAW and JPEG photos with GPS coordinates. Videos and photos outside the track time are skipped."
                 checked={geotagEnabled}
                 onChange={setGeotagEnabled}
               />
@@ -1009,13 +1009,13 @@ export const ImportView: React.FC = () => {
                   <div className="row-between" style={{ marginBottom: 8 }}>
                     <span className="row">
                       <MapPin size={14} />
-                      <strong>GPX Tracks ({gpxFiles.length} attached)</strong>
+                      <strong>GPS Tracks ({gpxFiles.length} attached)</strong>
                     </span>
                     <button
                       type="button"
                       className="button"
                       onClick={async () => {
-                        const files = await pickFiles('Select GPX Track(s)', ['gpx'], true);
+                        const files = await pickFiles('Select GPS Track File(s)', ['gpx'], true);
                         if (files.length > 0) {
                           setGpxFiles((prev) => Array.from(new Set([...prev, ...files])));
                         }
@@ -1026,7 +1026,7 @@ export const ImportView: React.FC = () => {
                   </div>
                   {gpxSuggestions.length > 0 && (
                     <div className="row-wrap" style={{ marginBottom: 8 }}>
-                      <span className="muted">Auto-matched from watched GPX folder:</span>
+                      <span className="muted">Found matching tracks in your GPS folder:</span>
                       {gpxSuggestions.map((m) => {
                         const attached = gpxFiles.includes(m.path);
                         return (
@@ -1064,7 +1064,7 @@ export const ImportView: React.FC = () => {
                     </div>
                   )}
                   <div className="row-wrap">
-                    <span className="muted">Camera clock offset (seconds):</span>
+                    <span className="muted">Camera clock adjustment (seconds — leave 0 if accurate):</span>
                     <input
                       type="text"
                       inputMode="numeric"
@@ -1085,7 +1085,7 @@ export const ImportView: React.FC = () => {
               {cloudProfiles.length > 0 && (
                 <div>
                   <div style={{ fontWeight: 500, marginBottom: 6 }}>
-                    Auto-sync to Google Drive after successful import
+                    Back up to Google Drive after import
                   </div>
                   <div className="row-wrap">
                     {cloudProfiles.map((cp) => {
@@ -1112,7 +1112,7 @@ export const ImportView: React.FC = () => {
               {externalProfiles.length > 0 && (
                 <div>
                   <div style={{ fontWeight: 500, marginBottom: 6 }}>
-                    Auto-sync to External Drive (if connected)
+                    Back up to External Drive (if plugged in)
                   </div>
                   <div className="row-wrap">
                     {externalProfiles.map((ep) => {
@@ -1137,7 +1137,7 @@ export const ImportView: React.FC = () => {
               )}
 
               <ToggleRow
-                label="Safely eject SD card after verified import"
+                label="Eject SD card automatically when done"
                 checked={ejectAfter}
                 onChange={setEjectAfter}
               />
@@ -1184,7 +1184,7 @@ export const ImportView: React.FC = () => {
           {/* Action Bar */}
           <div className="row-between" style={{ marginTop: 18 }}>
             <button type="button" className="button" disabled={running || totalCount === 0} onClick={() => void handlePreviewPlan()}>
-              Preview Plan ({totalCount} files)
+              Preview Destinations ({totalCount} files)
             </button>
             <button
               type="button"
@@ -1203,7 +1203,7 @@ export const ImportView: React.FC = () => {
           {planPreview && (
             <div style={{ marginTop: 16 }}>
               <div className="row-between">
-                <SectionTitle>Dry-Run Plan ({planPreview.length} files)</SectionTitle>
+                <SectionTitle>Import Preview ({planPreview.length} files)</SectionTitle>
                 {planPreview.length > 200 && (
                   <span className="muted">Showing 200 of {planPreview.length} files</span>
                 )}

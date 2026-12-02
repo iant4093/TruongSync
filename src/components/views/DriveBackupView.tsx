@@ -48,6 +48,23 @@ function externalVerifyStamp(p: ExternalProfile): string {
   ]);
 }
 
+function driveActionLabel(direction: string): string {
+  switch (direction) {
+    case 'push':
+      return 'Copy to Drive';
+    case 'pull':
+      return 'Copy from Drive';
+    case 'backfill_replace':
+      return 'GPS Update';
+    case 'tombstone_restore':
+      return 'Restore';
+    case 'conflict':
+      return 'Conflict';
+    default:
+      return direction.replace(/_/g, ' ');
+  }
+}
+
 export const DriveBackupView: React.FC = () => {
   const externalProfiles = useSyncStore((s) => s.externalProfiles);
   const volumes = useSyncStore((s) => s.volumes);
@@ -217,7 +234,7 @@ export const DriveBackupView: React.FC = () => {
       const ok = await confirmAction(
         `Restore missing local files from "${profile.volume_label}"?`,
         'Restore Missing Files',
-        'Pulls every file present on the external drive that is missing locally (bypassing local delete tombstones). No existing local files are deleted or overwritten.',
+        'Copies any files from this external drive that are not currently on this computer — including files you previously removed locally. Existing files will not be overwritten.',
       );
       if (!ok) return;
     }
@@ -270,7 +287,7 @@ export const DriveBackupView: React.FC = () => {
     <div className="view-content">
       <ViewHeader
         title="External Drive Backup"
-        subtitle="Volume-UUID matched 2-way strictly additive sync across macOS and Windows. Pulls travel additions first, pushes your full library second, never deletes."
+        subtitle="Automatically recognizes your external SSD or hard drive across macOS and Windows. Safely backs up new shoots without ever deleting files."
         actions={
           <>
             <button type="button" className="button" onClick={() => void refreshVolumes()}>
@@ -286,10 +303,10 @@ export const DriveBackupView: React.FC = () => {
       {editing && (
         <div className="card" style={{ marginBottom: 18 }}>
           <div className="card-body stack-md">
-            <strong>{editing.id ? 'Edit External Drive Profile' : 'New External Drive Profile'}</strong>
+            <strong>{editing.id ? 'Edit Backup Drive' : 'Add External Backup Drive'}</strong>
             <div className="grid-2">
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Profile Name</span>
+                <span>Name</span>
                 <input
                   className="text-input"
                   value={editing.name}
@@ -297,7 +314,7 @@ export const DriveBackupView: React.FC = () => {
                 />
               </div>
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Local Library Root (e.g., All Photos)</span>
+                <span>Folder on This Computer</span>
                 <div className="row">
                   <input
                     className="text-input mono"
@@ -308,7 +325,7 @@ export const DriveBackupView: React.FC = () => {
                     type="button"
                     className="button"
                     onClick={async () => {
-                      const d = await pickDirectory('Choose Local Library Root');
+                      const d = await pickDirectory('Choose Folder to Back Up');
                       if (d) setEditing((prev) => (prev ? { ...prev, local_root: d } : prev));
                     }}
                   >
@@ -321,7 +338,7 @@ export const DriveBackupView: React.FC = () => {
             {volumes.length > 0 && (
               <div>
                 <div className="muted" style={{ marginBottom: 6 }}>
-                  Pick a currently mounted drive to lock its Volume UUID:
+                  Choose a connected drive (TruongSync remembers this exact drive automatically):
                 </div>
                 <div className="row-wrap">
                   {volumes.map((v) => (
@@ -352,9 +369,9 @@ export const DriveBackupView: React.FC = () => {
             <div className="grid-3">
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span className="row-between">
-                  <span>Drive Label</span>
+                  <span>Drive Name</span>
                   <Badge tone={editing.volume_uuid ? 'ok' : 'warn'}>
-                    {editing.volume_uuid ? 'UUID locked' : 'Label match'}
+                    {editing.volume_uuid ? 'Exact drive matched' : 'Name match only'}
                   </Badge>
                 </span>
                 <input
@@ -370,7 +387,7 @@ export const DriveBackupView: React.FC = () => {
                 />
               </div>
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Relative Folder on Drive</span>
+                <span>Folder Path on External Drive</span>
                 <input
                   className="text-input mono"
                   value={editing.relative_dest_path}
@@ -378,13 +395,13 @@ export const DriveBackupView: React.FC = () => {
                 />
               </div>
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Direction</span>
+                <span>Backup Mode</span>
                 <Dropdown
-                  label="Direction"
+                  label="Backup Mode"
                   value={editing.direction}
                   options={[
-                    ['two_way_additive', '2-Way Additive (Never Deletes)'],
-                    ['push_only', 'PC → Drive Only (Never Deletes)'],
+                    ['two_way_additive', 'Two-Way Sync — Never Deletes (Best for Main PC)'],
+                    ['push_only', 'Copy to Drive Only — Never Deletes (Best for Laptop)'],
                   ]}
                   onChange={(v) => setEditing({ ...editing, direction: v })}
                 />
@@ -393,15 +410,15 @@ export const DriveBackupView: React.FC = () => {
 
             <div className="grid-3">
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Schedule</span>
+                <span>When to Run</span>
                 <Dropdown
-                  label="Schedule"
+                  label="When to Run"
                   value={editing.schedule_mode}
                   options={[
-                    ['on_connect', 'When Drive Connects'],
-                    ['manual', 'Manual Only'],
-                    ['interval', 'Every N Hours (if connected)'],
-                    ['daily', 'Daily at Time (if connected)'],
+                    ['on_connect', 'When drive is plugged in'],
+                    ['manual', 'Manual only'],
+                    ['interval', 'Every few hours (while plugged in)'],
+                    ['daily', 'Daily at a set time (while plugged in)'],
                   ]}
                   onChange={(v) =>
                     setEditing({
@@ -418,19 +435,19 @@ export const DriveBackupView: React.FC = () => {
                 />
               </div>
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Scheduled Action</span>
+                <span>When Triggered</span>
                 <Dropdown
                   label="Action"
                   value={editing.schedule_action}
                   options={[
-                    ['check', 'Verify & Notify'],
-                    ['sync', 'Auto-Sync'],
+                    ['check', 'Check & notify me'],
+                    ['sync', 'Back up automatically'],
                   ]}
                   onChange={(v) => setEditing({ ...editing, schedule_action: v })}
                 />
               </div>
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Freshness Warning (Days)</span>
+                <span>Warn If Not Backed Up For (Days)</span>
                 <input
                   type="text"
                   inputMode="numeric"
@@ -445,7 +462,7 @@ export const DriveBackupView: React.FC = () => {
               <div className="grid-2">
                 <div className="settings-field" style={{ marginBottom: 0 }}>
                   <span>
-                    {editing.schedule_mode === 'daily' ? 'Daily Run Time (HH:MM, 24h)' : 'Run Interval (Hours)'}
+                    {editing.schedule_mode === 'daily' ? 'Daily Time (24-hour, e.g. 20:00)' : 'Check Every (Hours)'}
                   </span>
                   <input
                     className="text-input mono"
@@ -458,15 +475,15 @@ export const DriveBackupView: React.FC = () => {
             )}
 
             <ToggleRow
-              label="Enable scheduled / auto-connect checks for this drive"
-              description="Turn off to pause automatic triggers while keeping manual Verify and Sync available."
+              label="Run automatically when this drive connects"
+              description="Turn off to pause automatic checks — you can still check or back up manually anytime."
               checked={editing.enabled}
               onChange={(v) => setEditing({ ...editing, enabled: v })}
             />
 
             <ToggleRow
-              label='Write "Last Sync - yyyy-MM-dd HH-mm-ss.txt" marker on backup root'
-              description="Matches Backup-Photos.ps1 so you can see the last backup timestamp directly in Finder/Explorer."
+              label='Save a "Last Sync" date text file on the drive'
+              description="Creates a small timestamp file on the backup drive so you can see the last backup date in Finder or Explorer."
               checked={editing.write_marker_file}
               onChange={(v) => setEditing({ ...editing, write_marker_file: v })}
             />
@@ -476,19 +493,19 @@ export const DriveBackupView: React.FC = () => {
                 Cancel
               </button>
               <button type="button" className="button button-primary" onClick={() => void handleSave()}>
-                Save Drive Profile
+                Save Backup Drive
               </button>
             </div>
           </div>
         </div>
       )}
 
-      <SectionTitle>Registered Backup Drives &amp; Freshness</SectionTitle>
+      <SectionTitle>Saved Backup Drives</SectionTitle>
       {externalProfiles.length === 0 ? (
         <EmptyState
           icon={<HardDrive size={28} strokeWidth={1.4} />}
-          title="No external backup drives registered"
-          description="Plug in your external SSD/HDD and register it by Volume UUID so TruongSync tracks backup freshness and verifies everything is up to date."
+          title="No external backup drives saved yet"
+          description="Plug in your external SSD or hard drive and add it here so TruongSync remembers it and keeps your backups up to date."
           actions={
             <button type="button" className="button button-primary" onClick={openNewProfile}>
               <Plus size={14} /> Add Backup Drive
@@ -518,11 +535,11 @@ export const DriveBackupView: React.FC = () => {
                         staleAfterDays={p.stale_after_days}
                       />
                       <Badge>
-                        {p.direction === 'two_way_additive' ? '2-Way Additive' : 'Push Only'}
+                        {p.direction === 'two_way_additive' ? 'Two-Way Sync' : 'Copy to Drive Only'}
                       </Badge>
                     </div>
                     <div className="mono muted">
-                      {p.local_root} ↔ [{p.volume_label}]/{p.relative_dest_path}
+                      {p.local_root} {p.direction === 'push_only' ? '→' : '↔'} [{p.volume_label}]/{p.relative_dest_path}
                     </div>
                     {(p.pending_push_count > 0 || p.pending_pull_count > 0) && (
                       <div className="row-wrap">
@@ -546,7 +563,7 @@ export const DriveBackupView: React.FC = () => {
                       disabled={!vol || isBusy}
                       onClick={() => void handleVerify(p.id, false)}
                     >
-                      <ShieldCheck size={14} /> {busyKind === 'verify' ? 'Verifying…' : 'Verify'}
+                      <ShieldCheck size={14} /> {busyKind === 'verify' ? 'Checking…' : 'Check Differences'}
                     </button>
                     <button
                       type="button"
@@ -554,7 +571,7 @@ export const DriveBackupView: React.FC = () => {
                       disabled={!vol || isBusy}
                       onClick={() => void handleSync(p, true)}
                     >
-                      <Download size={14} /> Restore…
+                      <Download size={14} /> Restore Missing…
                     </button>
                     <button
                       type="button"
@@ -562,7 +579,12 @@ export const DriveBackupView: React.FC = () => {
                       disabled={!vol || isBusy}
                       onClick={() => void handleSync(p, false)}
                     >
-                      <HardDrive size={14} /> {busyKind === 'sync' ? 'Syncing…' : 'Sync Now'}
+                      <HardDrive size={14} />{' '}
+                      {busyKind === 'sync'
+                        ? 'Syncing…'
+                        : p.direction === 'push_only'
+                          ? 'Back Up Now'
+                          : 'Sync Now'}
                     </button>
                     <button
                       type="button"
@@ -598,10 +620,10 @@ export const DriveBackupView: React.FC = () => {
                           ↓ {rep.to_pull.length} from drive
                         </Badge>
                         {rep.backfill_updates.length > 0 && (
-                          <Badge tone="ok">{rep.backfill_updates.length} GPS backfill updates</Badge>
+                          <Badge tone="ok">{rep.backfill_updates.length} GPS updates</Badge>
                         )}
                         {rep.tombstoned_local.length > 0 && (
-                          <Badge>{rep.tombstoned_local.length} locally deleted (Restore available)</Badge>
+                          <Badge>{rep.tombstoned_local.length} removed locally (can Restore)</Badge>
                         )}
                         {rep.conflicts.length > 0 && (
                           <Badge tone="danger">{rep.conflicts.length} conflicts</Badge>
@@ -618,7 +640,8 @@ export const DriveBackupView: React.FC = () => {
                             disabled={!vol || isBusy}
                             onClick={() => void handleSync(p, false)}
                           >
-                            <HardDrive size={13} /> Sync Differences
+                            <HardDrive size={13} />{' '}
+                            {p.direction === 'push_only' ? 'Back Up Differences' : 'Sync Differences'}
                           </button>
                         )}
                         <button
@@ -627,7 +650,7 @@ export const DriveBackupView: React.FC = () => {
                           disabled={!vol || isBusy}
                           onClick={() => void handleVerify(p.id, true)}
                         >
-                          Deep MD5 Verify
+                          Deep Check (Full Scan)
                         </button>
                       </div>
                     </div>
@@ -665,7 +688,7 @@ export const DriveBackupView: React.FC = () => {
                                             : 'info'
                                       }
                                     >
-                                      {d.direction}
+                                      {driveActionLabel(d.direction)}
                                     </Badge>
                                   </td>
                                   <td className="mono">{d.rel_path}</td>

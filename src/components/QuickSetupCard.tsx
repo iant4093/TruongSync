@@ -102,9 +102,9 @@ export const QuickSetupCard: React.FC<{
                 <FolderOpen size={16} color="var(--text-secondary)" />
               )}
               <div>
-                <div style={{ fontWeight: 500 }}>1. Choose your photo library destination folder</div>
+                <div style={{ fontWeight: 500 }}>1. Choose your main photos folder</div>
                 <div className="muted">
-                  {hasLibraryRoot ? settings.default_import_root : 'Where SD imports sort into Year / Category / Shoot / RAW · JPEG · VID'}
+                  {hasLibraryRoot ? settings.default_import_root : 'Where imported shoots are organized by year, category, and media type (e.g., Photo Dump)'}
                 </div>
               </div>
             </div>
@@ -121,11 +121,11 @@ export const QuickSetupCard: React.FC<{
                 <CloudUpload size={16} color="var(--text-secondary)" />
               )}
               <div>
-                <div style={{ fontWeight: 500 }}>2. Link Google Drive (Sign in or import rclone.conf)</div>
+                <div style={{ fontWeight: 500 }}>2. Connect Google Drive</div>
                 <div className="muted">
                   {hasCloud
-                    ? `${cloudProfiles.length} cloud sync profile(s) configured`
-                    : '2-way strictly additive backup — uploads shoots & pulls on-the-go Drive additions'}
+                    ? `${cloudProfiles.length} Google Drive backup folder${cloudProfiles.length === 1 ? '' : 's'} set up`
+                    : 'Sign in with Google or import an existing rclone.conf to back up shoots automatically'}
                 </div>
               </div>
             </div>
@@ -134,7 +134,7 @@ export const QuickSetupCard: React.FC<{
               className={`button ${!hasCloud && hasLibraryRoot ? 'button-primary' : ''}`}
               onClick={() => setActiveNav('cloud')}
             >
-              {hasCloud ? 'Manage' : 'Set Up Cloud'}
+              {hasCloud ? 'Manage' : 'Set Up Google Drive'}
             </button>
           </div>
 
@@ -146,15 +146,15 @@ export const QuickSetupCard: React.FC<{
                 <HardDrive size={16} color="var(--text-secondary)" />
               )}
               <div>
-                <div style={{ fontWeight: 500 }}>3. Optional: External Backup Drive &amp; Watched GPX Folder</div>
+                <div style={{ fontWeight: 500 }}>3. Optional: Backup Drive &amp; GPS Tracks Folder</div>
                 <div className="muted">
-                  Auto-detect your external SSD by Volume UUID and auto-match .gpx tracks on SD insert
+                  Automatically recognize your external SSD and match GPS (.gpx) tracks when you insert an SD card
                 </div>
               </div>
             </div>
             <div className="row">
               <button type="button" className="button" onClick={() => void pickGpxFolder()}>
-                <MapPin size={13} /> {hasGpxFolder ? 'GPX Set' : 'GPX Folder'}
+                <MapPin size={13} /> {hasGpxFolder ? 'GPS Folder Set' : 'GPS Folder'}
               </button>
               <button type="button" className="button" onClick={() => setActiveNav('backup')}>
                 {hasExternal ? 'Drives Set' : 'Add Drive'}
