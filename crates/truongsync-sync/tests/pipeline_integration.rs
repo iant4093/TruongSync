@@ -541,8 +541,9 @@ fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
 
     // Use system/bundled rclone if available on this host; skip gracefully if rclone isn't installed in bare CI.
     let rclone_override = resolve_rclone_binary(None).or_else(|| {
-        let app_bin =
-            std::path::PathBuf::from("/Applications/TruongSync.app/Contents/Resources/rclone/rclone");
+        let app_bin = std::path::PathBuf::from(
+            "/Applications/TruongSync.app/Contents/Resources/rclone/rclone",
+        );
         app_bin.is_file().then_some(app_bin)
     });
     let Some(rclone_bin) = rclone_override else {
