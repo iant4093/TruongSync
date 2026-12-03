@@ -26,7 +26,15 @@ import type {
 } from '../../types/api';
 import { Dropdown } from '../Dropdown';
 import { QuickSetupCard } from '../QuickSetupCard';
-import { Badge, EmptyState, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
+import {
+  Badge,
+  EjectIcon,
+  EmptyState,
+  SectionTitle,
+  SegmentedControl,
+  ToggleRow,
+  ViewHeader,
+} from '../ui';
 
 function todayIso(): string {
   const d = new Date();
@@ -177,6 +185,7 @@ export const ImportView: React.FC = () => {
   const [selectedExternalIds, setSelectedExternalIds] = useState<string[]>([]);
 
   const [running, setRunning] = useState(false);
+  const [ejectingPath, setEjectingPath] = useState<string | null>(null);
   const [lastSummary, setLastSummary] = useState<PipelineSummary | null>(null);
 
   // Hydrate form fields when preset selection changes OR apply per-field diffs when the
@@ -400,6 +409,33 @@ export const ImportView: React.FC = () => {
     setPlanPreview(null);
     void api.cancelActiveJob('card-scan').catch(() => {});
     notifyInfo('Card scan cancelled.');
+  };
+
+  const handleEjectVolume = async (mountPath: string, label: string) => {
+    if (running || ejectingPath) return;
+    setEjectingPath(mountPath);
+    try {
+      if (scanning && sourceRoot === mountPath) {
+        scanSeqRef.current += 1;
+        setScanning(false);
+        await api.cancelActiveJob('card-scan').catch(() => false);
+      }
+      await api.ejectVolume(mountPath);
+      notifySuccess(`Safely ejected "${label}".`);
+      if (sourceRoot === mountPath) {
+        setSourceRoot('');
+        setScan(null);
+        setPreflight(null);
+        setPlanPreview(null);
+        setGpxFiles([]);
+        setGpxSuggestions([]);
+      }
+      await refreshVolumes();
+    } catch (err) {
+      notifyError(err, `Failed to eject "${label}"`);
+    } finally {
+      setEjectingPath(null);
+    }
   };
 
   const buildAssignments = (): ShootAssignment[] => {
@@ -683,19 +719,47 @@ export const ImportView: React.FC = () => {
         <div className="volume-grid">
           {volumes.map((v) => {
             const active = sourceRoot === v.mount_path;
+            const isEjecting = ejectingPath === v.mount_path;
+            const cardDisabled = running || isEjecting;
             return (
-              <button
+              <div
                 key={v.mount_path}
-                type="button"
-                className={`volume-card ${active ? 'is-selected' : ''}`}
-                disabled={running}
-                onClick={() => void handleScanSource(v.mount_path)}
+                role="button"
+                tabIndex={cardDisabled ? -1 : 0}
+                aria-disabled={cardDisabled}
+                data-context-volume-path={v.mount_path}
+                data-context-volume-label={v.label}
+                className={`volume-card ${active ? 'is-selected' : ''} ${cardDisabled ? 'is-disabled' : ''}`}
+                onClick={() => {
+                  if (!cardDisabled) void handleScanSource(v.mount_path);
+                }}
+                onKeyDown={(e) => {
+                  if (cardDisabled) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    void handleScanSource(v.mount_path);
+                  }
+                }}
               >
                 <div className="row-between">
                   <strong style={{ fontSize: 13 }}>{v.label}</strong>
                   <div className="row" style={{ gap: 4 }}>
                     {v.has_dcim && <Badge tone="ok">Camera Card</Badge>}
                     {!v.writable && <Badge tone="danger">Read-only</Badge>}
+                    <button
+                      type="button"
+                      className="volume-eject-btn"
+                      title={`Safely eject ${v.label}`}
+                      aria-label={`Eject ${v.label}`}
+                      disabled={running || Boolean(ejectingPath)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleEjectVolume(v.mount_path, v.label);
+                      }}
+                    >
+                      <EjectIcon size={11} />
+                      <span>{isEjecting ? 'Ejecting…' : 'Eject'}</span>
+                    </button>
                   </div>
                 </div>
                 <div className="mono muted">{v.mount_path}</div>
@@ -703,7 +767,7 @@ export const ImportView: React.FC = () => {
                   <span>{v.bus_protocol || 'Drive'}</span>
                   <span>{formatBytes(v.free_bytes)} free</span>
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>

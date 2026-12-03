@@ -3,6 +3,7 @@ import { BatteryCharging } from 'lucide-react';
 import { isTauri } from './lib/tauri';
 import { useSyncStore } from './store/useSyncStore';
 import type { NavTab } from './types/api';
+import { ContextMenuHost } from './components/ContextMenuHost';
 import { FeedbackHost } from './components/Feedback';
 import { Sidebar } from './components/Sidebar';
 import { Badge } from './components/ui';
@@ -120,6 +121,7 @@ export const App: React.FC = () => {
         </div>
       </main>
       <JobInspectorDrawer />
+      <ContextMenuHost />
       <FeedbackHost />
     </div>
   );

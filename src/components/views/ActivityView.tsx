@@ -149,6 +149,8 @@ export const ActivityView: React.FC = () => {
                 key={j.id}
                 role="button"
                 tabIndex={0}
+                data-context-job-id={j.id}
+                data-context-job-title={j.title}
                 className="folder-row"
                 style={{
                   cursor: 'pointer',

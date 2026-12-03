@@ -253,4 +253,85 @@ describe('TruongSync formatting & UI components', () => {
     scanSpy.mockRestore();
     cancelSpy.mockRestore();
   });
+
+  it('ejects an SD card from ImportView without triggering a scan', async () => {
+    const scanSpy = vi.spyOn(api, 'scanCard').mockResolvedValue({
+      source_root: 'H:\\',
+      files: [],
+      date_groups: [],
+      raw_count: 0,
+      jpeg_count: 0,
+      video_count: 0,
+      total_bytes: 0,
+      earliest_utc: null,
+      latest_utc: null,
+      ignored_mac_metadata_count: 0,
+      zero_byte_files: [],
+      unreadable_files: [],
+    });
+    const ejectSpy = vi.spyOn(api, 'ejectVolume').mockResolvedValue();
+
+    useSyncStore.setState({
+      settings: BASE_SETTINGS,
+      presets: [BASE_PRESET],
+      volumes: [
+        {
+          mount_path: 'H:\\',
+          label: 'EOS_DIGITAL',
+          volume_uuid: 'Volume{sd-card}',
+          is_removable: true,
+          has_dcim: true,
+          writable: true,
+          total_bytes: 128_000_000_000,
+          free_bytes: 90_000_000_000,
+          bus_protocol: 'SD',
+        },
+      ],
+    });
+
+    render(<ImportView />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Eject EOS_DIGITAL' }));
+    });
+    expect(ejectSpy).toHaveBeenCalledWith('H:\\');
+    expect(scanSpy).not.toHaveBeenCalled();
+
+    scanSpy.mockRestore();
+    ejectSpy.mockRestore();
+  });
+
+  it('replaces the native browser right-click menu with a custom contextual menu', () => {
+    useSyncStore.setState({
+      activeNav: 'import',
+      settings: BASE_SETTINGS,
+      presets: [BASE_PRESET],
+      volumes: [
+        {
+          mount_path: 'H:\\',
+          label: 'EOS_DIGITAL',
+          volume_uuid: 'Volume{sd-card}',
+          is_removable: true,
+          has_dcim: true,
+          writable: true,
+          total_bytes: 128_000_000_000,
+          free_bytes: 90_000_000_000,
+          bus_protocol: 'SD',
+        },
+      ],
+    });
+
+    render(<App />);
+    const card = screen.getByText('EOS_DIGITAL');
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 });
+    act(() => {
+      card.dispatchEvent(ev);
+    });
+    expect(ev.defaultPrevented).toBe(true);
+    expect(screen.getByRole('menu', { name: 'Context menu' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Safely Eject "EOS_DIGITAL"' })).toBeTruthy();
+
+    // Clicking outside closes the custom context menu
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole('menu', { name: 'Context menu' })).toBeNull();
+  });
 });

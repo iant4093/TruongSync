@@ -13,7 +13,15 @@ import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../sto
 import { useSyncStore } from '../../store/useSyncStore';
 import type { ExternalProfile, ExternalVerifyReport } from '../../types/api';
 import { Dropdown } from '../Dropdown';
-import { Badge, EmptyState, FreshnessBadge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
+import {
+  Badge,
+  EjectIcon,
+  EmptyState,
+  FreshnessBadge,
+  SectionTitle,
+  ToggleRow,
+  ViewHeader,
+} from '../ui';
 
 const BLANK_EXTERNAL: ExternalProfile = {
   id: '',
@@ -75,6 +83,7 @@ export const DriveBackupView: React.FC = () => {
   const [editing, setEditing] = useState<ExternalProfile | null>(null);
   const [staleDaysText, setStaleDaysText] = useState('14');
   const [busyMap, setBusyMap] = useState<Record<string, 'verify' | 'sync'>>({});
+  const [ejectingPath, setEjectingPath] = useState<string | null>(null);
   const [reports, setReports] = useState<Record<string, ExternalVerifyReport>>({});
   const [reportSyncStamps, setReportSyncStamps] = useState<Record<string, string>>({});
 
@@ -258,6 +267,25 @@ export const DriveBackupView: React.FC = () => {
       notifyError(err, 'External drive sync failed');
     } finally {
       setProfileBusy(profile.id, null);
+    }
+  };
+
+  const handleEjectDrive = async (mountPath: string, label: string, profileId: string) => {
+    if (ejectingPath) return;
+    setEjectingPath(mountPath);
+    try {
+      await api.ejectVolume(mountPath);
+      notifySuccess(`Safely ejected "${label}".`);
+      setReports((prev) => {
+        const next = { ...prev };
+        delete next[profileId];
+        return next;
+      });
+      await refreshVolumes();
+    } catch (err) {
+      notifyError(err, `Failed to eject "${label}"`);
+    } finally {
+      setEjectingPath(null);
     }
   };
 
@@ -520,7 +548,12 @@ export const DriveBackupView: React.FC = () => {
             const busyKind = busyMap[p.id];
             const isBusy = Boolean(busyKind);
             return (
-              <div key={p.id} className="card">
+              <div
+                key={p.id}
+                className="card"
+                data-context-volume-path={vol?.mount_path}
+                data-context-volume-label={vol?.label}
+              >
                 <div className="folder-row">
                   <div className="stack" style={{ gap: 4 }}>
                     <div className="row-wrap">
@@ -586,6 +619,18 @@ export const DriveBackupView: React.FC = () => {
                           ? 'Back Up Now'
                           : 'Sync Now'}
                     </button>
+                    {vol && (
+                      <button
+                        type="button"
+                        className="button"
+                        disabled={isBusy || Boolean(ejectingPath)}
+                        title={`Safely eject ${vol.label}`}
+                        onClick={() => void handleEjectDrive(vol.mount_path, vol.label, p.id)}
+                      >
+                        <EjectIcon size={13} />{' '}
+                        {ejectingPath === vol.mount_path ? 'Ejecting…' : 'Eject'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="button button-quiet"

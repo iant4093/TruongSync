@@ -1,0 +1,398 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  ClipboardPaste,
+  Cloud,
+  Copy,
+  Eye,
+  HardDrive,
+  HardDriveDownload,
+  RefreshCw,
+  Scissors,
+  Settings,
+} from 'lucide-react';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { api } from '../lib/tauri';
+import { notifyError, notifySuccess } from '../store/feedback';
+import { useSyncStore } from '../store/useSyncStore';
+import { EjectIcon } from './ui';
+
+interface ContextMenuItem {
+  id: string;
+  label: string;
+  icon?: React.ReactNode;
+  danger?: boolean;
+  disabled?: boolean;
+  dividerBefore?: boolean;
+  onSelect: () => void | Promise<void>;
+}
+
+interface MenuState {
+  x: number;
+  y: number;
+  items: ContextMenuItem[];
+}
+
+function isEditableElement(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
+  if (!el) return false;
+  if (el instanceof HTMLTextAreaElement) return true;
+  if (el instanceof HTMLInputElement) {
+    const t = el.type.toLowerCase();
+    return ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].includes(t);
+  }
+  return false;
+}
+
+async function writeClipboard(text: string): Promise<void> {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+}
+
+function insertIntoEditable(el: HTMLInputElement | HTMLTextAreaElement, text: string) {
+  el.focus();
+  const start = el.selectionStart ?? el.value.length;
+  const end = el.selectionEnd ?? el.value.length;
+  const next = el.value.slice(0, start) + text + el.value.slice(end);
+  const proto =
+    el instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  if (setter) {
+    setter.call(el, next);
+  } else {
+    el.value = next;
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  const caret = start + text.length;
+  try {
+    el.setSelectionRange(caret, caret);
+  } catch {
+    // ignore for input types that disallow selectionRange
+  }
+}
+
+export const ContextMenuHost: React.FC = () => {
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const close = useCallback(() => setMenu(null), []);
+
+  useEffect(() => {
+    const onContextMenu = (event: MouseEvent) => {
+      event.preventDefault();
+      const target = event.target instanceof Element ? event.target : null;
+      const store = useSyncStore.getState();
+      const items: ContextMenuItem[] = [];
+
+      // 1) Editable text input / textarea
+      const editable = isEditableElement(target) ? target : null;
+      if (editable) {
+        const selStart = editable.selectionStart ?? 0;
+        const selEnd = editable.selectionEnd ?? 0;
+        const selected = editable.value.slice(selStart, selEnd);
+        const canEdit = !editable.disabled && !editable.readOnly;
+
+        if (canEdit) {
+          items.push({
+            id: 'cut',
+            label: 'Cut',
+            icon: <Scissors size={13} />,
+            disabled: !selected,
+            onSelect: async () => {
+              if (!selected) return;
+              await writeClipboard(selected);
+              insertIntoEditable(editable, '');
+            },
+          });
+        }
+        items.push({
+          id: 'copy',
+          label: 'Copy',
+          icon: <Copy size={13} />,
+          disabled: !selected,
+          onSelect: async () => {
+            if (selected) await writeClipboard(selected);
+          },
+        });
+        if (canEdit) {
+          items.push({
+            id: 'paste',
+            label: 'Paste',
+            icon: <ClipboardPaste size={13} />,
+            onSelect: async () => {
+              try {
+                const clip = await navigator.clipboard.readText();
+                if (clip) insertIntoEditable(editable, clip);
+              } catch {
+                notifyError('Clipboard paste unavailable — use Ctrl+V / Cmd+V.');
+              }
+            },
+          });
+        }
+        items.push({
+          id: 'select-all',
+          label: 'Select All',
+          dividerBefore: true,
+          disabled: editable.value.length === 0,
+          onSelect: () => {
+            editable.focus();
+            editable.select();
+          },
+        });
+        setMenu({ x: event.clientX, y: event.clientY, items });
+        return;
+      }
+
+      // 2) Highlighted text selection anywhere else
+      const selectionText = window.getSelection?.()?.toString().trim() ?? '';
+      if (selectionText) {
+        items.push({
+          id: 'copy-selection',
+          label: 'Copy',
+          icon: <Copy size={13} />,
+          onSelect: async () => {
+            await writeClipboard(selectionText);
+          },
+        });
+      }
+
+      // 3) Volume / SD Card / Connected Drive card
+      const volEl = target?.closest<HTMLElement>('[data-context-volume-path]');
+      const volPath = volEl?.dataset.contextVolumePath;
+      const volLabel = volEl?.dataset.contextVolumeLabel || volPath || 'Drive';
+      if (volPath) {
+        items.push({
+          id: 'scan-volume',
+          label: `Scan "${volLabel}"`,
+          icon: <HardDriveDownload size={13} />,
+          dividerBefore: items.length > 0,
+          onSelect: () => {
+            store.setActiveNav('import');
+            store.setPendingAutoImportPath(volPath);
+          },
+        });
+        items.push({
+          id: 'eject-volume',
+          label: `Safely Eject "${volLabel}"`,
+          icon: <EjectIcon size={13} />,
+          onSelect: async () => {
+            try {
+              await api.cancelActiveJob('card-scan').catch(() => false);
+              await api.ejectVolume(volPath);
+              notifySuccess(`Safely ejected "${volLabel}".`);
+              await store.refreshVolumes();
+            } catch (err) {
+              notifyError(err, `Failed to eject "${volLabel}"`);
+            }
+          },
+        });
+        items.push({
+          id: 'copy-volume-path',
+          label: 'Copy Drive Path',
+          icon: <Copy size={13} />,
+          dividerBefore: true,
+          onSelect: async () => {
+            await writeClipboard(volPath);
+          },
+        });
+        items.push({
+          id: 'refresh-volumes',
+          label: 'Refresh Drives',
+          icon: <RefreshCw size={13} />,
+          onSelect: () => store.refreshVolumes(),
+        });
+        setMenu({ x: event.clientX, y: event.clientY, items });
+        return;
+      }
+
+      // 4) Activity job row
+      const jobEl = target?.closest<HTMLElement>('[data-context-job-id]');
+      const jobId = jobEl?.dataset.contextJobId;
+      const jobTitle = jobEl?.dataset.contextJobTitle;
+      if (jobId) {
+        items.push({
+          id: 'open-job-details',
+          label: 'View Run Details',
+          icon: <Eye size={13} />,
+          dividerBefore: items.length > 0,
+          onSelect: () => store.setInspectorJobId(jobId),
+        });
+        if (jobTitle) {
+          items.push({
+            id: 'copy-job-title',
+            label: 'Copy Run Title',
+            icon: <Copy size={13} />,
+            onSelect: async () => {
+              await writeClipboard(jobTitle);
+            },
+          });
+        }
+        items.push({
+          id: 'refresh-activity',
+          label: 'Refresh Activity',
+          icon: <RefreshCw size={13} />,
+          dividerBefore: true,
+          onSelect: () => store.refreshJobs(),
+        });
+        setMenu({ x: event.clientX, y: event.clientY, items });
+        return;
+      }
+
+      // 5) General app surface — contextual refresh + quick tab navigation
+      const nav = store.activeNav;
+      if (nav === 'activity') {
+        items.push({
+          id: 'refresh-jobs',
+          label: 'Refresh Activity',
+          icon: <RefreshCw size={13} />,
+          dividerBefore: items.length > 0,
+          onSelect: () => store.refreshJobs(),
+        });
+      } else if (nav === 'cloud') {
+        items.push({
+          id: 'refresh-cloud',
+          label: 'Refresh Cloud Sync',
+          icon: <RefreshCw size={13} />,
+          dividerBefore: items.length > 0,
+          onSelect: async () => {
+            await Promise.all([store.refreshProfiles(), store.refreshTools()]);
+          },
+        });
+      } else if (nav === 'settings') {
+        items.push({
+          id: 'check-updates',
+          label: 'Check for Updates',
+          icon: <RefreshCw size={13} />,
+          dividerBefore: items.length > 0,
+          onSelect: () => store.checkForUpdates(),
+        });
+      } else {
+        items.push({
+          id: 'refresh-drives',
+          label: 'Refresh Drives',
+          icon: <RefreshCw size={13} />,
+          dividerBefore: items.length > 0,
+          onSelect: () => store.refreshVolumes(),
+        });
+      }
+
+      const navEntries: Array<{
+        tab: typeof nav;
+        label: string;
+        icon: React.ReactNode;
+      }> = [
+        { tab: 'import', label: 'Go to SD Card Import', icon: <HardDriveDownload size={13} /> },
+        { tab: 'cloud', label: 'Go to Cloud Sync', icon: <Cloud size={13} /> },
+        { tab: 'backup', label: 'Go to Drive Backup', icon: <HardDrive size={13} /> },
+        { tab: 'activity', label: 'Go to Activity', icon: <Activity size={13} /> },
+        { tab: 'settings', label: 'Go to Settings', icon: <Settings size={13} /> },
+      ];
+      let addedNav = false;
+      for (const entry of navEntries) {
+        if (entry.tab === nav) continue;
+        items.push({
+          id: `nav-${entry.tab}`,
+          label: entry.label,
+          icon: entry.icon,
+          dividerBefore: !addedNav,
+          onSelect: () => store.setActiveNav(entry.tab),
+        });
+        addedNav = true;
+      }
+
+      setMenu({ x: event.clientX, y: event.clientY, items });
+    };
+
+    document.addEventListener('contextmenu', onContextMenu);
+    return () => document.removeEventListener('contextmenu', onContextMenu);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const el = menuRef.current;
+    const pad = 8;
+    const rect = el?.getBoundingClientRect();
+    const w = rect?.width ?? 210;
+    const h = rect?.height ?? 200;
+    const left = Math.max(pad, Math.min(menu.x, window.innerWidth - w - pad));
+    const top = Math.max(pad, Math.min(menu.y, window.innerHeight - h - pad));
+    setPos({ left, top });
+  }, [menu]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const layer = pushEscapeLayer();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
+        event.preventDefault();
+        close();
+      }
+    };
+    const onPointerDown = (event: MouseEvent) => {
+      if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) {
+        return;
+      }
+      close();
+    };
+    const onDismiss = () => close();
+
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('mousedown', onPointerDown, true);
+    window.addEventListener('blur', onDismiss);
+    window.addEventListener('resize', onDismiss);
+    window.addEventListener('scroll', onDismiss, true);
+    return () => {
+      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('mousedown', onPointerDown, true);
+      window.removeEventListener('blur', onDismiss);
+      window.removeEventListener('resize', onDismiss);
+      window.removeEventListener('scroll', onDismiss, true);
+      popEscapeLayer(layer);
+    };
+  }, [menu, close]);
+
+  if (!menu || menu.items.length === 0) return null;
+
+  return (
+    <div
+      ref={menuRef}
+      className="context-menu"
+      role="menu"
+      aria-label="Context menu"
+      style={{ left: pos.left, top: pos.top }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {menu.items.map((item) => (
+        <React.Fragment key={item.id}>
+          {item.dividerBefore && <div className="context-menu-divider" role="separator" />}
+          <button
+            type="button"
+            role="menuitem"
+            className={`context-menu-item ${item.danger ? 'is-danger' : ''}`}
+            disabled={item.disabled}
+            onClick={() => {
+              close();
+              void item.onSelect();
+            }}
+          >
+            <span className="context-menu-icon">{item.icon}</span>
+            <span>{item.label}</span>
+          </button>
+        </React.Fragment>
+      ))}
+    </div>
+  );
+};

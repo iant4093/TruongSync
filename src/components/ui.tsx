@@ -113,6 +113,23 @@ export function SegmentedControl<T extends string>({
   );
 }
 
+export const EjectIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M5 14l7-8 7 8H5z" />
+    <line x1="5" y1="19" x2="19" y2="19" />
+  </svg>
+);
+
 export const EmptyState: React.FC<{
   icon?: React.ReactNode;
   title: string;
