@@ -364,6 +364,351 @@ fn list_macos_volumes() -> Vec<DetectedVolume> {
 }
 
 #[cfg(target_os = "windows")]
+fn is_windows_volume_pnp_removable(handle: windows::Win32::Foundation::HANDLE) -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+        CM_DEVCAP_REMOVABLE, CM_DRP_CAPABILITIES, CM_DRP_SERVICE, CR_SUCCESS,
+        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+    };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Ioctl::{
+        GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+    struct DevSetGuard(HDEVINFO);
+    impl Drop for DevSetGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { SetupDiDestroyDeviceInfoList(self.0) };
+        }
+    }
+
+    let mut vol_num = STORAGE_DEVICE_NUMBER {
+        DeviceType: 0,
+        DeviceNumber: 0,
+        PartitionNumber: 0,
+    };
+    let mut returned = 0u32;
+    if unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            Some((&mut vol_num as *mut STORAGE_DEVICE_NUMBER).cast()),
+            std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+
+    let Ok(dev_set) = (unsafe {
+        SetupDiGetClassDevsW(
+            Some(&GUID_DEVINTERFACE_DISK),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    }) else {
+        return false;
+    };
+    let _set_guard = DevSetGuard(dev_set);
+
+    let mut matched_devinst: Option<u32> = None;
+    let mut idx = 0u32;
+    loop {
+        let mut iface_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            SetupDiEnumDeviceInterfaces(
+                dev_set,
+                None,
+                &GUID_DEVINTERFACE_DISK,
+                idx,
+                &mut iface_data,
+            )
+        }
+        .is_err()
+        {
+            break;
+        }
+        idx += 1;
+
+        let mut req_size = 0u32;
+        let _ = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_set,
+                &iface_data,
+                None,
+                0,
+                Some(&mut req_size),
+                None,
+            )
+        };
+        if req_size == 0 {
+            continue;
+        }
+        let mut detail_words = vec![0u64; (req_size as usize).div_ceil(8)];
+        let detail_ptr = detail_words
+            .as_mut_ptr()
+            .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        unsafe {
+            (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        }
+        let mut dev_info = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_set,
+                &iface_data,
+                Some(detail_ptr),
+                req_size,
+                None,
+                Some(&mut dev_info),
+            )
+        }
+        .is_err()
+        {
+            continue;
+        }
+        let dev_path_ptr = unsafe { std::ptr::addr_of!((*detail_ptr).DevicePath).cast::<u16>() };
+        let Ok(disk_handle) = (unsafe {
+            CreateFileW(
+                PCWSTR(dev_path_ptr),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }) else {
+            continue;
+        };
+        let _disk_guard = HandleGuard(disk_handle);
+        let mut disk_sdn = STORAGE_DEVICE_NUMBER {
+            DeviceType: 0,
+            DeviceNumber: 0,
+            PartitionNumber: 0,
+        };
+        let mut ret = 0u32;
+        if unsafe {
+            DeviceIoControl(
+                disk_handle,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                None,
+                0,
+                Some((&mut disk_sdn as *mut STORAGE_DEVICE_NUMBER).cast()),
+                std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+                Some(&mut ret),
+                None,
+            )
+        }
+        .is_ok()
+            && disk_sdn.DeviceType == vol_num.DeviceType
+            && disk_sdn.DeviceNumber == vol_num.DeviceNumber
+        {
+            matched_devinst = Some(dev_info.DevInst);
+            break;
+        }
+    }
+
+    let Some(mut cur) = matched_devinst else {
+        return false;
+    };
+    for _ in 0..4 {
+        let mut svc_buf = [0u16; 128];
+        let mut svc_len = std::mem::size_of_val(&svc_buf) as u32;
+        if unsafe {
+            CM_Get_DevNode_Registry_PropertyW(
+                cur,
+                CM_DRP_SERVICE,
+                None,
+                Some(svc_buf.as_mut_ptr().cast()),
+                &mut svc_len,
+                0,
+            )
+        } == CR_SUCCESS
+        {
+            let end = svc_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(svc_buf.len());
+            let svc = OsString::from_wide(&svc_buf[..end])
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if matches!(
+                svc.as_str(),
+                "usbhub" | "usbhub3" | "usbhub2" | "pci" | "acpi" | "usbxhci" | "usbehci"
+            ) {
+                break;
+            }
+        }
+        let mut caps: u32 = 0;
+        let mut cap_len = std::mem::size_of::<u32>() as u32;
+        if unsafe {
+            CM_Get_DevNode_Registry_PropertyW(
+                cur,
+                CM_DRP_CAPABILITIES,
+                None,
+                Some((&mut caps as *mut u32).cast()),
+                &mut cap_len,
+                0,
+            )
+        } == CR_SUCCESS
+            && (caps & CM_DEVCAP_REMOVABLE.0) != 0
+        {
+            return true;
+        }
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&mut parent, cur, 0) } != CR_SUCCESS || parent == 0 {
+            break;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Queries the Windows storage bus type for `drive_colon` (e.g. `"G:"`) so internal SATA/NVMe
+/// drives are excluded while USB SSDs, SD/MMC cards, and Thunderbolt/USB4 enclosures are shown
+/// with accurate bus labels.
+#[cfg(target_os = "windows")]
+fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static str) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        BusType1394, BusTypeMmc, BusTypeNvme, BusTypeSata, BusTypeSd, BusTypeUsb, CreateFileW,
+        FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+        STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    const DRIVE_REMOVABLE: u32 = 2;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    let dev_path = format!(r"\\.\{drive_colon}");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&dev_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let Ok(handle) = (unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }) else {
+        return if dtype == DRIVE_REMOVABLE {
+            (true, "Removable")
+        } else {
+            (false, "Internal")
+        };
+    };
+    let _guard = HandleGuard(handle);
+
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut desc_buf = [0u64; 64];
+    let mut desc_bytes = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(desc_buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&desc_buf) as u32,
+            Some(&mut desc_bytes),
+            None,
+        )
+    }
+    .is_ok()
+        && (desc_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
+
+    if !ok {
+        return if dtype == DRIVE_REMOVABLE {
+            (true, "Removable")
+        } else {
+            (false, "Internal")
+        };
+    }
+
+    let desc_ptr = desc_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>();
+    let removable_media = unsafe {
+        std::ptr::addr_of!((*desc_ptr).RemovableMedia)
+            .cast::<u8>()
+            .read_unaligned()
+            != 0
+    };
+    let bus_type = unsafe { std::ptr::addr_of!((*desc_ptr).BusType).read_unaligned() };
+
+    if bus_type == BusTypeUsb {
+        (true, "USB")
+    } else if bus_type == BusTypeSd {
+        (true, "SD")
+    } else if bus_type == BusTypeMmc {
+        (true, "MMC")
+    } else if bus_type == BusType1394 {
+        (true, "FireWire")
+    } else if bus_type == BusTypeNvme {
+        if dtype == DRIVE_REMOVABLE || removable_media || is_windows_volume_pnp_removable(handle) {
+            (true, "Thunderbolt / USB4")
+        } else {
+            (false, "NVMe")
+        }
+    } else if bus_type == BusTypeSata {
+        if dtype == DRIVE_REMOVABLE || removable_media {
+            (true, "eSATA")
+        } else {
+            (false, "SATA")
+        }
+    } else if dtype == DRIVE_REMOVABLE || removable_media {
+        (true, "Removable")
+    } else {
+        (false, "Internal")
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn list_windows_volumes() -> Vec<DetectedVolume> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -419,6 +764,11 @@ fn list_windows_volumes() -> Vec<DetectedVolume> {
         wide_root.push(0);
         let dtype = unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) };
         if dtype != DRIVE_REMOVABLE && dtype != DRIVE_FIXED {
+            continue;
+        }
+        let (is_external, bus_protocol) =
+            inspect_windows_drive_bus(drive_str.trim_end_matches('\\'), dtype);
+        if !is_external {
             continue;
         }
 
@@ -490,16 +840,12 @@ fn list_windows_volumes() -> Vec<DetectedVolume> {
                 label
             },
             volume_uuid,
-            is_removable: dtype == DRIVE_REMOVABLE || has_dcim,
+            is_removable: dtype == DRIVE_REMOVABLE || is_external || has_dcim,
             has_dcim,
             writable: (flags & FILE_READ_ONLY_VOLUME) == 0,
             total_bytes: total,
             free_bytes: free_avail,
-            bus_protocol: if dtype == DRIVE_REMOVABLE {
-                "Removable".into()
-            } else {
-                "External/Fixed".into()
-            },
+            bus_protocol: bus_protocol.into(),
         });
     }
     out.sort_by(|a, b| b.has_dcim.cmp(&a.has_dcim).then(a.label.cmp(&b.label)));

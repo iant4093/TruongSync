@@ -185,6 +185,12 @@ export const ActivityView: React.FC = () => {
   );
 };
 
+function formatTimestamp(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toLocaleString();
+}
+
 export const JobInspectorDrawer: React.FC = () => {
   const activeNav = useSyncStore((s) => s.activeNav);
   const jobs = useSyncStore((s) => s.jobs);
@@ -235,79 +241,91 @@ export const JobInspectorDrawer: React.FC = () => {
     };
   }, [isOpen, setInspectorJobId]);
 
+  if (!selectedJob) return null;
+
   return (
-    <div className="inspector-slot" aria-hidden={!selectedJob}>
-      {selectedJob && (
-        <div className="inspector-drawer">
-          <div className="inspector-heading">
-            <span>Run Details</span>
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="Close run details"
-              onClick={() => setInspectorJobId(null)}
-            >
-              <X size={14} />
-            </button>
-          </div>
-          <div className="card-body stack-md">
-            <div>
-              <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>{selectedJob.title}</h3>
-              <div className="row-wrap">
-                <Badge
-                  tone={
-                    selectedJob.status === 'succeeded'
-                      ? 'ok'
-                      : selectedJob.status === 'failed'
-                        ? 'danger'
-                        : 'warn'
-                  }
-                >
-                  {jobStatusLabel(selectedJob.status)}
-                </Badge>
-                <Badge>{jobKindLabel(selectedJob.kind)}</Badge>
-              </div>
-            </div>
-            <div className="stack muted tabular">
-              <div>Started: {selectedJob.started_at}</div>
-              {selectedJob.finished_at && <div>Finished: {selectedJob.finished_at}</div>}
-              <div>
-                Files: {selectedJob.files_done} done / {selectedJob.files_skipped} skipped /{' '}
-                {selectedJob.files_failed} failed
-              </div>
-              {selectedJob.bytes_done > 0 && (
-                <div>Transferred: {formatBytes(selectedJob.bytes_done)}</div>
-              )}
-            </div>
-            {selectedJob.error_message && (
-              <div className="error-banner" style={{ marginBottom: 0 }}>
-                {selectedJob.error_message}
-              </div>
-            )}
-            {items.length > 0 && (
-              <div>
-                <SectionTitle>File Log ({items.length})</SectionTitle>
-                <div className="stack">
-                  {items.map((it) => (
-                    <div key={it.id} className="panel" style={{ padding: 8, fontSize: 11 }}>
-                      <div className="row-between">
-                        <Badge tone={it.status === 'failed' ? 'danger' : 'ok'}>{it.status}</Badge>
-                        <span className="muted">{it.stage}</span>
-                      </div>
-                      <div className="mono" style={{ marginTop: 4, wordBreak: 'break-all' }}>
-                        {it.source_path}
-                      </div>
-                      {it.message && (
-                        <div style={{ color: 'var(--danger-text)', marginTop: 3 }}>{it.message}</div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+    <div
+      className="modal-backdrop"
+      data-testid="run-details-backdrop"
+      onClick={() => setInspectorJobId(null)}
+    >
+      <div
+        className="panel run-details-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Run Details"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="run-details-header">
+          <span>Run Details</span>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Close run details"
+            onClick={() => setInspectorJobId(null)}
+          >
+            <X size={14} />
+          </button>
         </div>
-      )}
+        <div className="run-details-body stack-md">
+          <div>
+            <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>{selectedJob.title}</h3>
+            <div className="row-wrap">
+              <Badge
+                tone={
+                  selectedJob.status === 'succeeded'
+                    ? 'ok'
+                    : selectedJob.status === 'failed'
+                      ? 'danger'
+                      : 'warn'
+                }
+              >
+                {jobStatusLabel(selectedJob.status)}
+              </Badge>
+              <Badge>{jobKindLabel(selectedJob.kind)}</Badge>
+            </div>
+          </div>
+          <div className="stack muted tabular">
+            <div>Started: {formatTimestamp(selectedJob.started_at)}</div>
+            {selectedJob.finished_at && (
+              <div>Finished: {formatTimestamp(selectedJob.finished_at)}</div>
+            )}
+            <div>
+              Files: {selectedJob.files_done} done / {selectedJob.files_skipped} skipped /{' '}
+              {selectedJob.files_failed} failed
+            </div>
+            {selectedJob.bytes_done > 0 && (
+              <div>Transferred: {formatBytes(selectedJob.bytes_done)}</div>
+            )}
+          </div>
+          {selectedJob.error_message && (
+            <div className="error-banner" style={{ marginBottom: 0 }}>
+              {selectedJob.error_message}
+            </div>
+          )}
+          {items.length > 0 && (
+            <div>
+              <SectionTitle>File Log ({items.length})</SectionTitle>
+              <div className="stack">
+                {items.map((it) => (
+                  <div key={it.id} className="panel" style={{ padding: 8, fontSize: 11 }}>
+                    <div className="row-between">
+                      <Badge tone={it.status === 'failed' ? 'danger' : 'ok'}>{it.status}</Badge>
+                      <span className="muted">{it.stage}</span>
+                    </div>
+                    <div className="mono" style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                      {it.source_path}
+                    </div>
+                    {it.message && (
+                      <div style={{ color: 'var(--danger-text)', marginTop: 3 }}>{it.message}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 };

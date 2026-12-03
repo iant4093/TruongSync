@@ -315,6 +315,20 @@ fn read_exif_capture_time(
 /// (`DCIM`, Sony `PRIVATE/M4ROOT`, Panasonic `PRIVATE/AVCHD`, Canon `CONTENTS`, etc.) while
 /// excluding OS junk/trash directories and surfacing any unreadable directories/files.
 pub fn scan_media_source(source: &Path, settings: &AppSettings) -> Result<CardScanResult> {
+    let cancel = CancellationToken::new();
+    scan_media_source_cancellable(source, settings, &cancel)
+}
+
+/// Cancellable variant of [`scan_media_source`] that stops promptly during both directory
+/// traversal and parallel EXIF parsing if `cancel` is triggered.
+pub fn scan_media_source_cancellable(
+    source: &Path,
+    settings: &AppSettings,
+    cancel: &CancellationToken,
+) -> Result<CardScanResult> {
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Card scan cancelled."));
+    }
     if !source.exists() {
         return Err(anyhow!("Source path does not exist: {}", source.display()));
     }
@@ -336,6 +350,9 @@ pub fn scan_media_source(source: &Path, settings: &AppSettings) -> Result<CardSc
             !is_mac_metadata_path(&name)
         })
     {
+        if cancel.is_cancelled() {
+            return Err(anyhow!("Card scan cancelled."));
+        }
         match entry_res {
             Err(err) => {
                 let p = err
@@ -365,11 +382,18 @@ pub fn scan_media_source(source: &Path, settings: &AppSettings) -> Result<CardSc
         }
     }
 
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Card scan cancelled."));
+    }
+
     // Count top-level skipped macOS metadata files inside scanned directories for display transparency
     let unreadable: Mutex<Vec<String>> = Mutex::new(walk_errors);
     let scanned: Vec<ScannedMediaFile> = candidate_paths
         .par_iter()
         .map_init(MediaParser::new, |parser, (path, kind, pre_meta)| {
+            if cancel.is_cancelled() {
+                return None;
+            }
             let meta = match pre_meta.as_ref() {
                 Some(m) => m.clone(),
                 None => match std::fs::metadata(path) {
@@ -402,6 +426,10 @@ pub fn scan_media_source(source: &Path, settings: &AppSettings) -> Result<CardSc
         })
         .flatten()
         .collect();
+
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Card scan cancelled."));
+    }
 
     let mut groups: BTreeMap<String, DateGroupSummary> = BTreeMap::new();
     let mut raw_count = 0usize;
@@ -1431,5 +1459,20 @@ mod tests {
             .path()
             .join("2026/Hikes/Cone Peak 4-15/VID/C0001.MP4")
             .exists());
+    }
+
+    #[test]
+    fn scan_media_source_cancellable_aborts_when_cancelled() {
+        let src_dir = tempdir().unwrap();
+        let dcim = src_dir.path().join("DCIM/100EOSR7");
+        std::fs::create_dir_all(&dcim).unwrap();
+        std::fs::write(dcim.join("IMG_0001.JPG"), b"jpg-data").unwrap();
+
+        let settings = AppSettings::default();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = scan_media_source_cancellable(src_dir.path(), &settings, &cancel).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("cancelled"));
     }
 }

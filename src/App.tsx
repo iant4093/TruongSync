@@ -42,9 +42,6 @@ const HeaderProgressBadge: React.FC = () => {
 export const App: React.FC = () => {
   const activeNav = useSyncStore((s) => s.activeNav);
   const onBattery = useSyncStore((s) => Boolean(s.bootstrap?.on_battery));
-  const inspectorOpen = useSyncStore((s) =>
-    Boolean(s.activeNav === 'activity' && s.inspectorJobId && s.jobs.some((j) => j.id === s.inspectorJobId)),
-  );
   const init = useSyncStore((s) => s.init);
   const viewportRef = useRef<HTMLDivElement>(null);
   const scrollByTabRef = useRef<Partial<Record<NavTab, number>>>({});
@@ -93,7 +90,7 @@ export const App: React.FC = () => {
           {isTauri() && windowsCaption && <WindowsCaptionButtons />}
         </header>
 
-        <div className={`workspace-body ${inspectorOpen ? 'with-inspector' : ''}`}>
+        <div className="workspace-body">
           <div
             className="content-viewport"
             ref={viewportRef}
@@ -120,9 +117,9 @@ export const App: React.FC = () => {
               <MemoSettingsView />
             </div>
           </div>
-          <JobInspectorDrawer />
         </div>
       </main>
+      <JobInspectorDrawer />
       <FeedbackHost />
     </div>
   );

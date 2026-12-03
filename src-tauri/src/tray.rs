@@ -37,7 +37,10 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         &[&open_item, &import_item, &sync_item, &sep, &quit_item],
     )?;
 
+    #[cfg(target_os = "macos")]
     let icon_bytes = include_bytes!("../icons/tray-icon.png");
+    #[cfg(not(target_os = "macos"))]
+    let icon_bytes = include_bytes!("../icons/128x128.png");
     let icon = Image::from_bytes(icon_bytes)?;
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]

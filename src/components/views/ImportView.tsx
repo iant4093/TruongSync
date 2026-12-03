@@ -373,7 +373,8 @@ export const ImportView: React.FC = () => {
       }
     } catch (err) {
       if (scanSeqRef.current === seq) {
-        if (opts?.silentIfMissing) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (opts?.silentIfMissing || msg.toLowerCase().includes('cancelled')) {
           setSourceRoot('');
           setScan(null);
           setPreflight(null);
@@ -387,6 +388,18 @@ export const ImportView: React.FC = () => {
         setScanning(false);
       }
     }
+  };
+
+  const handleCancelScan = () => {
+    scanSeqRef.current += 1;
+    planPreviewSeqRef.current += 1;
+    setScanning(false);
+    setSourceRoot('');
+    setScan(null);
+    setPreflight(null);
+    setPlanPreview(null);
+    void api.cancelActiveJob('card-scan').catch(() => {});
+    notifyInfo('Card scan cancelled.');
   };
 
   const buildAssignments = (): ShootAssignment[] => {
@@ -698,9 +711,14 @@ export const ImportView: React.FC = () => {
 
       {scanning && (
         <div className="card" style={{ marginTop: 14 }}>
-          <div className="card-body row">
-            <RefreshCw size={14} />
-            <span>Scanning card and reading photo dates…</span>
+          <div className="card-body row-between">
+            <div className="row">
+              <RefreshCw size={14} className="spin" />
+              <span>Scanning card and reading photo dates…</span>
+            </div>
+            <button type="button" className="button" onClick={handleCancelScan}>
+              <X size={14} /> Cancel Scan
+            </button>
           </div>
         </div>
       )}

@@ -22,7 +22,8 @@ use truongsync_geo::matcher::{build_geotag_plan, GeotagPlan, PhotoGpsMatch};
 use truongsync_ingest::template::{list_or_init_year_categories, sanitize_segment};
 use truongsync_ingest::transfer::{
     build_import_plan, execute_import_plan, run_preflight_checks, scan_media_source,
-    CardScanResult, ImportExecutionResult, ImportPlanItem, PreflightReport, ShootAssignment,
+    scan_media_source_cancellable, CardScanResult, ImportExecutionResult, ImportPlanItem,
+    PreflightReport, ShootAssignment,
 };
 use truongsync_ingest::volumes::{eject_volume, list_mounted_volumes, DetectedVolume};
 use truongsync_sync::cloud::{
@@ -1228,11 +1229,21 @@ pub async fn scan_card(
     state: State<'_, AppState>,
     source_root: String,
 ) -> Result<CardScanResult, String> {
+    // Cancel any previous in-flight card scan before starting a new one.
+    state.cancel_by_prefix("card-scan#");
+    let Some(cancel_reg) = state.try_register_cancel("card-scan") else {
+        return Err("TruongSync is updating or shutting down.".into());
+    };
+    let cancel = cancel_reg.token.clone();
     let settings = state.db.load_settings().map_err(map_err)?;
-    tokio::task::spawn_blocking(move || scan_media_source(Path::new(&source_root), &settings))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(map_err)
+    let res = tokio::task::spawn_blocking(move || {
+        scan_media_source_cancellable(Path::new(&source_root), &settings, &cancel)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(map_err);
+    drop(cancel_reg);
+    res
 }
 
 #[tauri::command]
@@ -1276,6 +1287,9 @@ pub fn cancel_active_job(state: State<'_, AppState>, job_id: Option<String>) -> 
     // When a specific `job_id` is targeted, ONLY cancel that exact job (never fall through to
     // `cancel_all_active()`, which could abort unrelated concurrent jobs if `job_id` just finished).
     if let Some(id) = job_id.filter(|s| !s.trim().is_empty()) {
+        if id == "card-scan" {
+            return state.cancel_by_prefix("card-scan#");
+        }
         return state.cancel_by_id(&id);
     }
     state.cancel_all_active()

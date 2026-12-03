@@ -1,6 +1,6 @@
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { formatBytes, formatDurationMs, formatRelativeAge } from '../src/lib/tauri';
+import { api, formatBytes, formatDurationMs, formatRelativeAge } from '../src/lib/tauri';
 import { FreshnessBadge } from '../src/components/ui';
 import { QuickSetupCard } from '../src/components/QuickSetupCard';
 import { ImportView } from '../src/components/views/ImportView';
@@ -171,5 +171,86 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.getByRole('button', { name: 'Drive Backup' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Activity' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy();
+  });
+
+  it('opens Run Details as a modal popup and closes when clicking backdrop or close button', () => {
+    const listItemsSpy = vi.spyOn(api, 'listJobItems').mockResolvedValue([]);
+    useSyncStore.setState({
+      activeNav: 'activity',
+      inspectorJobId: null,
+      jobs: [
+        {
+          id: 'job-1',
+          kind: 'cloud_sync',
+          title: 'Scheduled Drive Sync: Raw Photo Backup',
+          status: 'succeeded',
+          started_at: '2026-12-03T01:34:31Z',
+          finished_at: '2026-12-03T01:35:13Z',
+          files_total: 0,
+          files_done: 0,
+          files_skipped: 0,
+          files_failed: 0,
+          bytes_total: 0,
+          bytes_done: 0,
+          summary_json: null,
+          error_message: null,
+        },
+      ],
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByText('Scheduled Drive Sync: Raw Photo Backup'));
+    const dialog = screen.getByRole('dialog', { name: 'Run Details' });
+    expect(dialog).toBeTruthy();
+
+    // Clicking inside the dialog does not close it
+    fireEvent.click(dialog);
+    expect(screen.getByRole('dialog', { name: 'Run Details' })).toBeTruthy();
+
+    // Clicking anywhere on the backdrop closes the popup
+    fireEvent.click(screen.getByTestId('run-details-backdrop'));
+    expect(screen.queryByRole('dialog', { name: 'Run Details' })).toBeNull();
+
+    // Re-open and close with the X button
+    fireEvent.click(screen.getByText('Scheduled Drive Sync: Raw Photo Backup'));
+    expect(screen.getByRole('dialog', { name: 'Run Details' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close run details' }));
+    expect(screen.queryByRole('dialog', { name: 'Run Details' })).toBeNull();
+
+    listItemsSpy.mockRestore();
+  });
+
+  it('allows cancelling an in-flight card scan in ImportView', () => {
+    const scanSpy = vi.spyOn(api, 'scanCard').mockImplementation(() => new Promise(() => {}));
+    const cancelSpy = vi.spyOn(api, 'cancelActiveJob').mockResolvedValue(true);
+
+    useSyncStore.setState({
+      settings: BASE_SETTINGS,
+      presets: [BASE_PRESET],
+      volumes: [
+        {
+          mount_path: 'G:\\',
+          label: 'Extreme SSD',
+          volume_uuid: 'Volume{1234}',
+          is_removable: true,
+          has_dcim: false,
+          writable: true,
+          total_bytes: 2_000_000_000_000,
+          free_bytes: 600_000_000_000,
+          bus_protocol: 'USB',
+        },
+      ],
+    });
+
+    render(<ImportView />);
+    fireEvent.click(screen.getByText('Extreme SSD'));
+    expect(screen.getByText(/Scanning card and reading photo dates/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Cancel Scan/i }));
+    expect(cancelSpy).toHaveBeenCalledWith('card-scan');
+    expect(screen.queryByText(/Scanning card and reading photo dates/)).toBeNull();
+
+    scanSpy.mockRestore();
+    cancelSpy.mockRestore();
   });
 });
