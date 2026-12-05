@@ -27,7 +27,7 @@ use truongsync_ingest::transfer::{
 };
 use truongsync_ingest::volumes::{eject_volume, list_mounted_volumes, DetectedVolume};
 use truongsync_sync::cloud::{
-    check_rclone, connect_google_drive_oauth, import_rclone_config, list_rclone_remotes,
+    check_rclone, connect_cloud_oauth, import_rclone_config, list_rclone_remotes,
     sync_cloud_profile, validate_rclone_remote_name, verify_cloud_profile_cancellable,
     CloudSyncResult, CloudVerifyReport,
 };
@@ -2157,6 +2157,7 @@ pub async fn connect_google_drive(
     remote_name: String,
     client_id: Option<String>,
     client_secret: Option<String>,
+    provider: Option<String>,
 ) -> Result<Vec<String>, String> {
     let Some(cancel_reg) = state.try_register_cancel("oauth") else {
         return Err("TruongSync is updating or shutting down.".into());
@@ -2164,10 +2165,12 @@ pub async fn connect_google_drive(
     let settings = state.db.load_settings().map_err(map_err)?;
     let conf = state.paths.rclone_config_path.clone();
     let cancel = cancel_reg.token.clone();
+    let prov = provider.unwrap_or_else(|| "drive".into());
     tokio::task::spawn_blocking(move || {
-        connect_google_drive_oauth(
+        connect_cloud_oauth(
             settings.rclone_path_override.as_deref(),
             &conf,
+            &prov,
             &remote_name,
             client_id.as_deref(),
             client_secret.as_deref(),

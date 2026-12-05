@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 use truongsync_db::models::{
-    is_mac_metadata_path, relative_normalized, AppSettings, ExternalProfile, ManifestEntry,
+    is_mac_metadata_path, matches_exclude_patterns, relative_normalized, AppSettings,
+    ExternalProfile, ManifestEntry,
 };
 use truongsync_db::DbHandle;
 use truongsync_geo::exiftool::{compute_file_md5, compute_file_md5_with_buf};
@@ -85,6 +86,7 @@ fn scan_dir(
     root: &Path,
     must_exist: bool,
     ignore_root_markers: bool,
+    exclude_patterns: &[String],
     cancel: &CancellationToken,
 ) -> Result<(HashMap<String, FileEntry>, HashSet<String>, usize)> {
     let mut map = HashMap::new();
@@ -103,9 +105,11 @@ fn scan_dir(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || !e.file_type().is_dir()
-                || !is_mac_metadata_path(&e.file_name().to_string_lossy())
+            if e.depth() == 0 || !e.file_type().is_dir() {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !is_mac_metadata_path(&name) && !matches_exclude_patterns(&name, exclude_patterns)
         })
     {
         if cancel.is_cancelled() {
@@ -122,6 +126,7 @@ fn scan_dir(
         };
         let lower_rel = rel.to_ascii_lowercase();
         if is_mac_metadata_path(&rel)
+            || matches_exclude_patterns(&rel, exclude_patterns)
             || lower_rel.ends_with(".truongsync.part")
             || lower_rel.ends_with(".partial")
             || lower_rel.ends_with("_exiftool_tmp")
@@ -282,17 +287,22 @@ fn verify_external_roots_inner(
     cancel: &CancellationToken,
 ) -> Result<ExternalVerifyContext> {
     let ext_root_exists = ext_root.exists();
+    let exclude_patterns = db
+        .load_settings()
+        .map(|s| s.backup_exclude_patterns)
+        .unwrap_or_default();
     let scan_cancel = cancel.child_token();
     let (local_res, ext_res) = std::thread::scope(|s| {
         let sc_local = scan_cancel.clone();
+        let ex_ref = &exclude_patterns;
         let local_handle = s.spawn(move || {
-            let r = scan_dir(local_root, !restore_mode, false, &sc_local);
+            let r = scan_dir(local_root, !restore_mode, false, ex_ref, &sc_local);
             if r.is_err() {
                 sc_local.cancel();
             }
             r
         });
-        let ext_res = scan_dir(ext_root, false, true, &scan_cancel);
+        let ext_res = scan_dir(ext_root, false, true, ex_ref, &scan_cancel);
         if ext_res.is_err() {
             scan_cancel.cancel();
         }

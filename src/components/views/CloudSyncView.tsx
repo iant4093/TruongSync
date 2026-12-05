@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   CloudDownload,
   CloudUpload,
   FolderOpen,
@@ -15,14 +17,22 @@ import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../sto
 import { useSyncStore } from '../../store/useSyncStore';
 import type { CloudProfile, CloudVerifyReport } from '../../types/api';
 import { Dropdown } from '../Dropdown';
-import { Badge, EmptyState, FreshnessBadge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
+import { Badge, EmptyState, FreshnessBadge, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
+
+type CloudProvider = 'drive' | 'onedrive' | 'dropbox';
+
+const PROVIDER_META: Record<CloudProvider, { label: string; defaultRemote: string }> = {
+  drive: { label: 'Google Drive', defaultRemote: 'gdrive' },
+  onedrive: { label: 'OneDrive', defaultRemote: 'onedrive' },
+  dropbox: { label: 'Dropbox', defaultRemote: 'dropbox' },
+};
 
 const BLANK_PROFILE: CloudProfile = {
   id: '',
-  name: 'Raw Photo Backup',
+  name: 'Photo Library Backup',
   local_root: '',
-  remote_name: 'rawphotos',
-  remote_path: 'Raw Photo Backup',
+  remote_name: 'gdrive',
+  remote_path: 'Photo Backups',
   direction: 'two_way_additive',
   enabled: true,
   schedule_mode: 'startup',
@@ -79,9 +89,11 @@ export const CloudSyncView: React.FC = () => {
   const [editing, setEditing] = useState<CloudProfile | null>(null);
   const [staleDaysText, setStaleDaysText] = useState('7');
   const [oauthOpen, setOauthOpen] = useState(false);
-  const [oauthRemote, setOauthRemote] = useState('rawphotos');
+  const [oauthProvider, setOauthProvider] = useState<CloudProvider>('drive');
+  const [oauthRemote, setOauthRemote] = useState('gdrive');
   const [oauthClientId, setOauthClientId] = useState('');
   const [oauthClientSecret, setOauthClientSecret] = useState('');
+  const [showAdvancedOauth, setShowAdvancedOauth] = useState(false);
   const [oauthBusy, setOauthBusy] = useState(false);
   const [busyMap, setBusyMap] = useState<Record<string, 'verify' | 'sync'>>({});
   const [verifyReports, setVerifyReports] = useState<Record<string, CloudVerifyReport>>({});
@@ -113,7 +125,7 @@ export const CloudSyncView: React.FC = () => {
   const openNewProfile = () =>
     openEditor({
       ...BLANK_PROFILE,
-      remote_name: tools?.rclone_remotes[0] ?? 'rawphotos',
+      remote_name: tools?.rclone_remotes[0] ?? 'gdrive',
     });
 
   const setProfileBusy = (id: string, kind: 'verify' | 'sync' | null) => {
@@ -139,15 +151,27 @@ export const CloudSyncView: React.FC = () => {
     }
   };
 
+  const handleProviderChange = (next: CloudProvider) => {
+    const prevDefault = PROVIDER_META[oauthProvider].defaultRemote;
+    setOauthProvider(next);
+    setOauthRemote((cur) => (!cur.trim() || cur === prevDefault ? PROVIDER_META[next].defaultRemote : cur));
+  };
+
   const handleConnectOauth = async () => {
+    const providerLabel = PROVIDER_META[oauthProvider].label;
     setOauthBusy(true);
     try {
-      const remotes = await api.connectGoogleDrive(oauthRemote, oauthClientId, oauthClientSecret);
-      notifySuccess(`Connected Google Drive remote "${oauthRemote}" (${remotes.length} total).`);
+      const remotes = await api.connectGoogleDrive(
+        oauthRemote,
+        oauthClientId,
+        oauthClientSecret,
+        oauthProvider,
+      );
+      notifySuccess(`Connected ${providerLabel} account "${oauthRemote}" (${remotes.length} total).`);
       setOauthOpen(false);
       await refreshTools();
     } catch (err) {
-      notifyError(err, 'Google Drive OAuth failed');
+      notifyError(err, `${providerLabel} sign-in failed`);
     } finally {
       setOauthBusy(false);
     }
@@ -318,8 +342,8 @@ export const CloudSyncView: React.FC = () => {
   return (
     <div className="view-content">
       <ViewHeader
-        title="Google Drive Backup"
-        subtitle="Safely backs up your shoots to Google Drive. Never deletes files and skips duplicates already saved elsewhere on Drive."
+        title="Cloud Backup"
+        subtitle="Safely backs up your shoots to Google Drive, OneDrive, Dropbox, or any rclone remote. Never deletes files and skips duplicates already saved in the cloud."
         actions={
           <>
             <button type="button" className="button" onClick={() => void handleImportConf()}>
@@ -330,7 +354,7 @@ export const CloudSyncView: React.FC = () => {
               className="button"
               onClick={() => setOauthOpen((v) => (oauthBusy ? true : !v))}
             >
-              <Link2 size={14} /> Sign In to Google Drive
+              <Link2 size={14} /> Connect Cloud Account
             </button>
             <button type="button" className="button button-primary" onClick={openNewProfile}>
               <Plus size={14} /> Add Backup Folder
@@ -353,10 +377,10 @@ export const CloudSyncView: React.FC = () => {
             </Badge>
             <Badge tone={!toolsReady ? 'muted' : tools?.rclone_config_exists ? 'ok' : 'warn'}>
               {!toolsReady
-                ? 'Checking Google Drive accounts…'
+                ? 'Checking cloud accounts…'
                 : tools?.rclone_config_exists
                   ? `Accounts: ${tools.rclone_remotes.join(', ') || 'Connected'}`
-                  : 'Google Drive not connected yet'}
+                  : 'No cloud account connected yet'}
             </Badge>
             <Badge>Never Deletes · Duplicate Protection</Badge>
           </div>
@@ -370,38 +394,87 @@ export const CloudSyncView: React.FC = () => {
       {oauthOpen && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-body stack-md">
-            <strong>Sign In to Google Drive</strong>
-            <div className="grid-3">
-              <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Account Name</span>
-                <input
-                  className="text-input mono"
-                  value={oauthRemote}
-                  onChange={(e) => setOauthRemote(e.target.value)}
-                />
-              </div>
-              <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Google Client ID (optional)</span>
-                <input
-                  className="text-input mono"
-                  value={oauthClientId}
-                  placeholder="Optional — faster Drive speed"
-                  onChange={(e) => setOauthClientId(e.target.value)}
-                />
-              </div>
-              <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Google Client Secret (optional)</span>
-                <input
-                  type="password"
-                  className="text-input mono"
-                  value={oauthClientSecret}
-                  onChange={(e) => setOauthClientSecret(e.target.value)}
-                />
-              </div>
+            <div className="row-between">
+              <strong>Connect Cloud Storage</strong>
+              <SegmentedControl
+                value={oauthProvider}
+                disabled={oauthBusy}
+                options={[
+                  ['drive', 'Google Drive'],
+                  ['onedrive', 'OneDrive'],
+                  ['dropbox', 'Dropbox'],
+                ]}
+                onChange={handleProviderChange}
+              />
             </div>
+
+            <div className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Account Name (any short label, e.g. gdrive)</span>
+              <input
+                className="text-input mono"
+                value={oauthRemote}
+                disabled={oauthBusy}
+                onChange={(e) => setOauthRemote(e.target.value)}
+              />
+            </div>
+
+            <div>
+              <button
+                type="button"
+                className="button button-quiet"
+                style={{ paddingLeft: 4 }}
+                onClick={() => setShowAdvancedOauth((v) => !v)}
+              >
+                {showAdvancedOauth ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                Advanced: Use your own OAuth Client ID (optional — faster for 100+ GB libraries)
+              </button>
+              {showAdvancedOauth && (
+                <div className="panel stack-md" style={{ marginTop: 8, padding: 12 }}>
+                  <div className="muted">
+                    Leave these blank to sign in normally using built-in OAuth (no setup required).
+                    Only add your own key if you upload massive libraries and want dedicated API rate limits.
+                  </div>
+                  <div className="grid-2">
+                    <div className="settings-field" style={{ marginBottom: 0 }}>
+                      <span>OAuth Client ID (optional)</span>
+                      <input
+                        className="text-input mono"
+                        value={oauthClientId}
+                        placeholder="Leave blank for built-in sign-in"
+                        onChange={(e) => setOauthClientId(e.target.value)}
+                      />
+                    </div>
+                    <div className="settings-field" style={{ marginBottom: 0 }}>
+                      <span>OAuth Client Secret (optional)</span>
+                      <input
+                        type="password"
+                        className="text-input mono"
+                        value={oauthClientSecret}
+                        placeholder="Leave blank for built-in sign-in"
+                        onChange={(e) => setOauthClientSecret(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  {oauthProvider === 'drive' && (
+                    <div className="muted" style={{ fontSize: 11, lineHeight: 1.55 }}>
+                      <strong style={{ color: 'var(--text-secondary)' }}>
+                        Quick guide for your own Google Drive key (free, no Google review needed):
+                      </strong>
+                      <ol style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                        <li>Open Google Cloud Console → create a free project and enable the <strong>Google Drive API</strong>.</li>
+                        <li>Go to <strong>Google Auth Platform → Audience</strong>, choose <strong>External</strong>, and click <strong>Publish App</strong> (prevents 7-day token expiry; you don&apos;t need to submit for verification).</li>
+                        <li>Go to <strong>Clients → Create Client → Desktop App</strong> and copy the Client ID &amp; Secret here.</li>
+                        <li>Click <strong>Sign in with Google Drive</strong> below; on the one-time unverified notice click <strong>Advanced → Continue</strong>.</li>
+                      </ol>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="row-between">
               <span className="muted">
-                Opens your browser to sign in with Google and saves access securely on this device.
+                No API key needed — opens your browser to sign in with {PROVIDER_META[oauthProvider].label} and stores access securely on this device. For Backblaze B2, S3, or NAS/SFTP, use Import rclone.conf.
               </span>
               <div className="row">
                 {oauthBusy && (
@@ -411,7 +484,7 @@ export const CloudSyncView: React.FC = () => {
                     onClick={() =>
                       void api
                         .cancelOAuth()
-                        .catch((err) => notifyError(err, 'Could not cancel Google Drive sign-in'))
+                        .catch((err) => notifyError(err, 'Could not cancel cloud sign-in'))
                     }
                   >
                     Cancel Sign-In
@@ -423,7 +496,7 @@ export const CloudSyncView: React.FC = () => {
                   disabled={oauthBusy}
                   onClick={() => void handleConnectOauth()}
                 >
-                  {oauthBusy ? 'Waiting for browser…' : 'Sign in with Google'}
+                  {oauthBusy ? 'Waiting for browser…' : `Sign in with ${PROVIDER_META[oauthProvider].label}`}
                 </button>
               </div>
             </div>

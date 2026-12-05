@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 use truongsync_db::models::{
-    is_mac_metadata_path, normalize_rel_path, relative_normalized, AppSettings, CloudProfile,
-    IntentionalUpdate, ManifestEntry,
+    is_mac_metadata_path, matches_exclude_patterns, normalize_rel_path, relative_normalized,
+    AppSettings, CloudProfile, IntentionalUpdate, ManifestEntry,
 };
 use truongsync_db::DbHandle;
 use truongsync_geo::exiftool::{compute_file_md5, compute_file_md5_with_buf, ToolAvailability};
@@ -395,11 +395,13 @@ fn validate_oauth_param(label: &str, value: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Launches `rclone config create <remote_name> drive scope drive config_is_local=true` with a
-/// 5-minute timeout & cancellation support so closing the browser tab never leaks port 53682.
-pub fn connect_google_drive_oauth(
+/// Launches `rclone config create` for a supported OAuth cloud storage provider
+/// (`"drive"` | `"onedrive"` | `"dropbox"`) with a 5-minute timeout & cancellation support
+/// so closing the browser tab never leaks port 53682.
+pub fn connect_cloud_oauth(
     rclone_override: Option<&str>,
     managed_conf: &Path,
+    provider: &str,
     remote_name: &str,
     client_id: Option<&str>,
     client_secret: Option<&str>,
@@ -420,6 +422,17 @@ pub fn connect_google_drive_oauth(
     }
     enforce_private_conf_perms(managed_conf);
 
+    let (rclone_type, provider_label) = match provider.trim().to_ascii_lowercase().as_str() {
+        "" | "drive" | "google" | "gdrive" => ("drive", "Google Drive"),
+        "onedrive" => ("onedrive", "OneDrive"),
+        "dropbox" => ("dropbox", "Dropbox"),
+        other => {
+            return Err(anyhow!(
+                "Unsupported cloud OAuth provider '{other}'. Use Google Drive, OneDrive, Dropbox, or import an rclone.conf file."
+            ));
+        }
+    };
+
     let clean_name = validate_rclone_remote_name(remote_name)?;
     let mut cmd = new_rclone_cmd(&bin);
     cmd.arg("--config").arg(managed_conf).args([
@@ -427,18 +440,18 @@ pub fn connect_google_drive_oauth(
         "create",
         "--",
         &clean_name,
-        "drive",
-        "scope",
-        "drive",
-        "config_is_local",
-        "true",
+        rclone_type,
     ]);
+    if rclone_type == "drive" {
+        cmd.args(["scope", "drive"]);
+    }
+    cmd.args(["config_is_local", "true"]);
     if let Some(cid) = client_id.filter(|s| !s.trim().is_empty()) {
-        let clean_cid = validate_oauth_param("Google OAuth Client ID", cid)?;
+        let clean_cid = validate_oauth_param("OAuth Client ID", cid)?;
         cmd.args(["client_id", &clean_cid]);
     }
     if let Some(csec) = client_secret.filter(|s| !s.trim().is_empty()) {
-        let clean_csec = validate_oauth_param("Google OAuth Client Secret", csec)?;
+        let clean_csec = validate_oauth_param("OAuth Client Secret", csec)?;
         cmd.args(["client_secret", &clean_csec]);
     }
     let res = run_rclone_cancellable_with_timeout(cmd, cancel, Some(Duration::from_secs(300)));
@@ -446,11 +459,32 @@ pub fn connect_google_drive_oauth(
     let out = res?;
     if !out.success {
         return Err(anyhow!(
-            "Google Drive sign-in failed: {}",
+            "{provider_label} sign-in failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     Ok(parse_remote_names_from_conf(managed_conf))
+}
+
+/// Launches `rclone config create <remote_name> drive scope drive config_is_local=true` with a
+/// 5-minute timeout & cancellation support so closing the browser tab never leaks port 53682.
+pub fn connect_google_drive_oauth(
+    rclone_override: Option<&str>,
+    managed_conf: &Path,
+    remote_name: &str,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>> {
+    connect_cloud_oauth(
+        rclone_override,
+        managed_conf,
+        "drive",
+        remote_name,
+        client_id,
+        client_secret,
+        cancel,
+    )
 }
 
 fn remote_spec(profile: &CloudProfile) -> Result<String> {
@@ -565,6 +599,7 @@ fn raw_rel_for_rclone(root: &Path, full: &Path) -> Option<String> {
 fn scan_local_tree(
     root: &Path,
     must_exist: bool,
+    exclude_patterns: &[String],
     cancel: &CancellationToken,
 ) -> Result<(HashMap<String, LocalFileMeta>, HashSet<String>, usize)> {
     let mut map = HashMap::new();
@@ -583,9 +618,11 @@ fn scan_local_tree(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || !e.file_type().is_dir()
-                || !is_mac_metadata_path(&e.file_name().to_string_lossy())
+            if e.depth() == 0 || !e.file_type().is_dir() {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !is_mac_metadata_path(&name) && !matches_exclude_patterns(&name, exclude_patterns)
         })
     {
         if cancel.is_cancelled() {
@@ -604,7 +641,10 @@ fn scan_local_tree(
         let Some(rel) = relative_normalized(root, p) else {
             continue;
         };
-        if is_mac_metadata_path(&rel) || is_temp_partial_file(&rel) {
+        if is_mac_metadata_path(&rel)
+            || is_temp_partial_file(&rel)
+            || matches_exclude_patterns(&rel, exclude_patterns)
+        {
             ignored_mac += 1;
             continue;
         }
@@ -646,6 +686,7 @@ fn list_remote_tree(
     bin: &Path,
     managed_conf: &Path,
     remote: &str,
+    exclude_patterns: &[String],
     cancel: &CancellationToken,
 ) -> Result<(HashMap<String, RemoteFileMeta>, Vec<String>, usize, bool)> {
     let mut cmd = new_rclone_cmd(bin);
@@ -680,7 +721,10 @@ fn list_remote_tree(
 
     for e in entries {
         let rel = normalize_rel_path(&e.path);
-        if is_mac_metadata_path(&rel) || is_temp_partial_file(&rel) {
+        if is_mac_metadata_path(&rel)
+            || is_temp_partial_file(&rel)
+            || matches_exclude_patterns(&rel, exclude_patterns)
+        {
             ignored_mac += 1;
             continue;
         }
@@ -880,17 +924,22 @@ fn verify_cloud_inner(
         ));
     }
     let remote = remote_spec(profile)?;
+    let exclude_patterns = db
+        .load_settings()
+        .map(|s| s.backup_exclude_patterns)
+        .unwrap_or_default();
     let scan_cancel = cancel.child_token();
     let (local_res, remote_res) = std::thread::scope(|s| {
         let sc_local = scan_cancel.clone();
+        let ex_ref = &exclude_patterns;
         let local_handle = s.spawn(move || {
-            let r = scan_local_tree(local_root, !restore_mode, &sc_local);
+            let r = scan_local_tree(local_root, !restore_mode, ex_ref, &sc_local);
             if r.is_err() {
                 sc_local.cancel();
             }
             r
         });
-        let remote_res = list_remote_tree(&bin, managed_conf, &remote, &scan_cancel);
+        let remote_res = list_remote_tree(&bin, managed_conf, &remote, ex_ref, &scan_cancel);
         if remote_res.is_err() {
             scan_cancel.cancel();
         }

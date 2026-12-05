@@ -9,6 +9,44 @@ import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 
 const RELEASES_URL = 'https://github.com/iant4093/TruongSync/releases';
 
+const FOLDER_TEMPLATE_PRESETS = [
+  {
+    label: 'Year / Date - Shoot',
+    template: '{Year}/{Date} - {ShootName}',
+    dateFormat: 'yyyy-MM-dd',
+  },
+  {
+    label: 'Year / Month / Shoot',
+    template: '{Year}/{Month} - {MonthName}/{Date} {ShootName}',
+    dateFormat: 'yyyy-MM-dd',
+  },
+  {
+    label: 'Category & Media Type',
+    template: '{Year}/{Category}/{ShootName} {Date}/{Type}',
+    dateFormat: 'M-dd',
+  },
+  {
+    label: 'Camera & Date',
+    template: '{Year}/{Camera}/{Date} - {ShootName}/{Type}',
+    dateFormat: 'yyyy-MM-dd',
+  },
+  {
+    label: 'Flat by Date',
+    template: '{Date}/{Type}',
+    dateFormat: 'yyyy-MM-dd',
+  },
+] as const;
+
+const DEFAULT_EXCLUDES = [
+  '*.lrcat',
+  '*.lrcat-wal',
+  '*.lrcat-shm',
+  '*.lrcat.lock',
+  '*.lrdata',
+  '*.cosessiondb',
+  '*.cocatalogdb',
+];
+
 export const SettingsView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
   const bootstrap = useSyncStore((s) => s.bootstrap);
@@ -26,6 +64,7 @@ export const SettingsView: React.FC = () => {
 
   const [draft, setDraft] = useState<AppSettings | null>(settings);
   const [categoriesText, setCategoriesText] = useState('');
+  const [excludesText, setExcludesText] = useState('');
   const [bandwidthText, setBandwidthText] = useState('');
   const [threadsText, setThreadsText] = useState('8');
   const [staleDaysText, setStaleDaysText] = useState('7');
@@ -50,6 +89,7 @@ export const SettingsView: React.FC = () => {
       dirtyFieldsRef.current.clear();
       setDraft(settings);
       setCategoriesText(settings.default_categories.join(', '));
+      setExcludesText((settings.backup_exclude_patterns ?? DEFAULT_EXCLUDES).join(', '));
       setBandwidthText(settings.bandwidth_limit_mbps != null ? String(settings.bandwidth_limit_mbps) : '');
       setThreadsText(String(settings.import_threads));
       setStaleDaysText(String(settings.stale_warning_days));
@@ -132,6 +172,10 @@ export const SettingsView: React.FC = () => {
         exiftool_path_override: draft.exiftool_path_override?.trim() || null,
         rclone_path_override: draft.rclone_path_override?.trim() || null,
         default_categories: categoriesText
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        backup_exclude_patterns: excludesText
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean),
@@ -234,7 +278,7 @@ export const SettingsView: React.FC = () => {
       <div className="card">
         <div className="card-body">
           <div className="settings-field">
-            <span>Google Drive Speed Limit (MB/s — leave blank for Unlimited)</span>
+            <span>Cloud Upload Speed Limit (MB/s — leave blank for Unlimited)</span>
             <input
               type="text"
               inputMode="decimal"
@@ -249,7 +293,7 @@ export const SettingsView: React.FC = () => {
           </div>
           <ToggleRow
             label="Keep computer awake during active transfers"
-            description="Prevents sleep while SD card imports, Google Drive uploads, or external backups are running."
+            description="Prevents sleep while SD card imports, cloud uploads, or external backups are running."
             checked={draft.prevent_sleep_during_transfers}
             onChange={(v) => updateDraft({ prevent_sleep_during_transfers: v })}
           />
@@ -287,6 +331,32 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
+          <div className="settings-field">
+            <span>Quick Folder Layout Presets</span>
+            <div className="row-wrap">
+              {FOLDER_TEMPLATE_PRESETS.map((preset) => {
+                const selected =
+                  draft.folder_template.trim() === preset.template &&
+                  draft.date_format.trim() === preset.dateFormat;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    className={`chip-button ${selected ? 'is-selected' : ''}`}
+                    onClick={() =>
+                      updateDraft({
+                        folder_template: preset.template,
+                        date_format: preset.dateFormat,
+                      })
+                    }
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="grid-2">
             <div className="settings-field">
               <span>Folder Naming Pattern</span>
@@ -295,9 +365,12 @@ export const SettingsView: React.FC = () => {
                 value={draft.folder_template}
                 onChange={(e) => updateDraft({ folder_template: e.target.value })}
               />
+              <span className="muted" style={{ fontWeight: 400, fontSize: 11 }}>
+                Tokens: {'{Year}'}, {'{Month}'}, {'{MonthName}'}, {'{MonthShort}'}, {'{Day}'}, {'{Date}'}, {'{Category}'}, {'{ShootName}'}, {'{Type}'}, {'{Camera}'}
+              </span>
             </div>
             <div className="settings-field">
-              <span>Date Format (e.g., M-dd or yyyy-MM-dd)</span>
+              <span>Date Format (e.g., yyyy-MM-dd or M-dd)</span>
               <input
                 className="text-input mono"
                 value={draft.date_format}
@@ -334,7 +407,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <div className="settings-field">
-            <span>Default Shoot Categories (comma-separated)</span>
+            <span>Default Shoot Categories (comma-separated, used when pattern includes {'{Category}'})</span>
             <input
               className="text-input"
               value={categoriesText}
@@ -343,6 +416,22 @@ export const SettingsView: React.FC = () => {
                 setCategoriesText(e.target.value);
               }}
             />
+          </div>
+
+          <div className="settings-field">
+            <span>Backup Exclusions (comma-separated globs or folder names)</span>
+            <input
+              className="text-input mono"
+              value={excludesText}
+              placeholder="*.lrcat, *.lrdata, *.cosessiondb"
+              onChange={(e) => {
+                dirtyRef.current = true;
+                setExcludesText(e.target.value);
+              }}
+            />
+            <span className="muted" style={{ fontWeight: 400, fontSize: 11 }}>
+              Automatically skipped during Cloud &amp; External Drive backups (protects mutable Lightroom &amp; Capture One catalogs).
+            </span>
           </div>
 
           <div className="grid-2">
@@ -415,7 +504,7 @@ export const SettingsView: React.FC = () => {
 
           <ToggleRow
             label="Update file date when adding GPS tags"
-            description="Helps photo apps like TruongPhoto automatically notice newly added GPS locations."
+            description="Helps photo organizers and DAM apps automatically notice newly added GPS locations."
             checked={draft.bump_mtime_on_backfill}
             onChange={(v) => updateDraft({ bump_mtime_on_backfill: v })}
           />

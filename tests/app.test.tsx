@@ -3,7 +3,9 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { api, formatBytes, formatDurationMs, formatRelativeAge } from '../src/lib/tauri';
 import { FreshnessBadge } from '../src/components/ui';
 import { QuickSetupCard } from '../src/components/QuickSetupCard';
+import { CloudSyncView } from '../src/components/views/CloudSyncView';
 import { ImportView } from '../src/components/views/ImportView';
+import { SettingsView } from '../src/components/views/SettingsView';
 import { App } from '../src/App';
 import { useSyncStore } from '../src/store/useSyncStore';
 import type { AppSettings, ImportPreset, ToolsStatus } from '../src/types/api';
@@ -333,5 +335,49 @@ describe('TruongSync formatting & UI components', () => {
     // Clicking outside closes the custom context menu
     fireEvent.mouseDown(document.body);
     expect(screen.queryByRole('menu', { name: 'Context menu' })).toBeNull();
+  });
+
+  it('supports multi-provider cloud sign-in with collapsible advanced OAuth key guide', () => {
+    useSyncStore.setState({
+      settings: BASE_SETTINGS,
+      cloudProfiles: [],
+      toolsChecked: true,
+      tools: {
+        exiftool: { available: true, bundled: true, path: '/app/exiftool', version: '13.64' },
+        rclone: { available: true, bundled: true, path: '/app/rclone', version: 'v1.76.0' },
+        rclone_config_exists: false,
+        rclone_remotes: [],
+      },
+    });
+
+    render(<CloudSyncView />);
+    fireEvent.click(screen.getByRole('button', { name: /Connect Cloud Account/i }));
+
+    // Advanced Client ID / Secret fields are collapsed by default so new users aren't confused
+    expect(screen.queryByPlaceholderText('Leave blank for built-in sign-in')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Sign in with Google Drive' })).toBeTruthy();
+
+    // Switching provider updates sign-in CTA cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'OneDrive' }));
+    expect(screen.getByRole('button', { name: 'Sign in with OneDrive' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
+    fireEvent.click(screen.getByRole('button', { name: /Advanced: Use your own OAuth Client ID/i }));
+    expect(screen.getAllByPlaceholderText('Leave blank for built-in sign-in').length).toBe(2);
+    expect(screen.getByText(/Quick guide for your own Google Drive key/i)).toBeTruthy();
+  });
+
+  it('applies one-click folder layout presets and shows backup exclusions in SettingsView', () => {
+    useSyncStore.setState({
+      settings: BASE_SETTINGS,
+      toolsChecked: true,
+    });
+
+    render(<SettingsView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Year / Date - Shoot' }));
+    expect((screen.getByDisplayValue('{Year}/{Date} - {ShootName}') as HTMLInputElement).value).toBe(
+      '{Year}/{Date} - {ShootName}',
+    );
+    expect(screen.getByPlaceholderText('*.lrcat, *.lrdata, *.cosessiondb')).toBeTruthy();
   });
 });

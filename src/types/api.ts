@@ -63,6 +63,7 @@ export interface AppSettings {
   rclone_path_override: string | null;
   exiftool_path_override: string | null;
   stale_warning_days: number;
+  backup_exclude_patterns?: string[];
 }
 
 export interface ImportPreset {
@@ -103,6 +104,7 @@ export interface ScannedMediaFile {
   captured_date: string;
   captured_at_utc: string | null;
   suspicious_zero_bytes: boolean;
+  camera_model?: string | null;
 }
 
 export interface DateGroupSummary {

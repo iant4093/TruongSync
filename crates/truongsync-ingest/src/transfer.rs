@@ -43,6 +43,8 @@ pub struct ScannedMediaFile {
     pub captured_date: String,
     pub captured_at_utc: Option<String>,
     pub suspicious_zero_bytes: bool,
+    #[serde(default)]
+    pub camera_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,22 +193,33 @@ fn read_capture_timestamp_with_parser(
     kind: MediaKind,
     mtime_fallback: Option<SystemTime>,
     parser: &mut MediaParser,
-) -> (NaiveDate, Option<DateTime<Utc>>) {
+) -> (NaiveDate, Option<DateTime<Utc>>, Option<String>) {
+    let mut camera_model: Option<String> = None;
     if matches!(kind, MediaKind::Raw | MediaKind::Jpeg) {
-        if let Some((camera_date, dt_utc)) = read_exif_capture_time(path, parser) {
-            return (camera_date, Some(dt_utc));
+        let (ts, model) = read_exif_capture_metadata(path, parser);
+        camera_model = model;
+        if let Some((camera_date, dt_utc)) = ts {
+            return (camera_date, Some(dt_utc), camera_model);
         }
     } else if matches!(kind, MediaKind::Video) {
         if let Some((video_date, dt_utc)) = read_video_capture_time(path, parser) {
-            return (video_date, Some(dt_utc));
+            return (video_date, Some(dt_utc), None);
         }
     }
     if let Some(mtime) = mtime_fallback.or_else(|| std::fs::metadata(path).ok()?.modified().ok()) {
         let dt_utc: DateTime<Utc> = mtime.into();
-        return (dt_utc.with_timezone(&Local).date_naive(), Some(dt_utc));
+        return (
+            dt_utc.with_timezone(&Local).date_naive(),
+            Some(dt_utc),
+            camera_model,
+        );
     }
     let now = Local::now();
-    (now.date_naive(), Some(now.with_timezone(&Utc)))
+    (
+        now.date_naive(),
+        Some(now.with_timezone(&Utc)),
+        camera_model,
+    )
 }
 
 fn read_video_capture_time(
@@ -242,13 +255,31 @@ fn read_video_capture_time(
     }
 }
 
-fn read_exif_capture_time(
+#[allow(clippy::type_complexity)]
+fn read_exif_capture_metadata(
     path: &Path,
     parser: &mut MediaParser,
-) -> Option<(NaiveDate, DateTime<Utc>)> {
-    let ms = MediaSource::open(path).ok()?;
-    let iter = parser.parse_exif(ms).ok()?;
+) -> (Option<(NaiveDate, DateTime<Utc>)>, Option<String>) {
+    let Ok(ms) = MediaSource::open(path) else {
+        return (None, None);
+    };
+    let Ok(iter) = parser.parse_exif(ms) else {
+        return (None, None);
+    };
     let exif: Exif = iter.into();
+
+    let camera_model = exif.get(ExifTag::Model).and_then(|v| {
+        let s = match v {
+            EntryValue::Text(t) => t.as_str(),
+            _ => return None,
+        };
+        let clean = s.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean.to_string())
+        }
+    });
 
     let offset_for = |tag: ExifTag| -> Option<FixedOffset> {
         let candidates: &[ExifTag] = match tag {
@@ -277,14 +308,25 @@ fn read_exif_capture_time(
             let explicit_offset = offset_for(tag);
             match val {
                 // Preserve the camera's local date (not host timezone date!) so travel shoots never split across days
-                EntryValue::DateTime(dt) => return Some((dt.date_naive(), dt.with_timezone(&Utc))),
+                EntryValue::DateTime(dt) => {
+                    return (
+                        Some((dt.date_naive(), dt.with_timezone(&Utc))),
+                        camera_model,
+                    )
+                }
                 EntryValue::NaiveDateTime(naive) => {
                     if let Some(off) = explicit_offset {
                         if let Some(fixed) = naive.and_local_timezone(off).single() {
-                            return Some((fixed.date_naive(), fixed.with_timezone(&Utc)));
+                            return (
+                                Some((fixed.date_naive(), fixed.with_timezone(&Utc))),
+                                camera_model,
+                            );
                         }
                     }
-                    return Some((naive.date(), resolve_local_naive_to_utc(*naive)));
+                    return (
+                        Some((naive.date(), resolve_local_naive_to_utc(*naive))),
+                        camera_model,
+                    );
                 }
                 _ => {
                     let s = val.to_string();
@@ -292,23 +334,32 @@ fn read_exif_capture_time(
                         .trim_matches(|c: char| c.is_whitespace() || c == '\0')
                         .trim_matches('"');
                     if let Ok(dt) = DateTime::parse_from_rfc3339(clean) {
-                        return Some((dt.date_naive(), dt.with_timezone(&Utc)));
+                        return (
+                            Some((dt.date_naive(), dt.with_timezone(&Utc))),
+                            camera_model,
+                        );
                     }
                     if let Ok(naive) = NaiveDateTime::parse_from_str(clean, "%Y:%m:%d %H:%M:%S")
                         .or_else(|_| NaiveDateTime::parse_from_str(clean, "%Y-%m-%d %H:%M:%S"))
                     {
                         if let Some(off) = explicit_offset {
                             if let Some(fixed) = naive.and_local_timezone(off).single() {
-                                return Some((fixed.date_naive(), fixed.with_timezone(&Utc)));
+                                return (
+                                    Some((fixed.date_naive(), fixed.with_timezone(&Utc))),
+                                    camera_model,
+                                );
                             }
                         }
-                        return Some((naive.date(), resolve_local_naive_to_utc(naive)));
+                        return (
+                            Some((naive.date(), resolve_local_naive_to_utc(naive))),
+                            camera_model,
+                        );
                     }
                 }
             }
         }
     }
-    None
+    (None, camera_model)
 }
 
 /// Scans an SD card or source folder in parallel, discovering media across ALL camera roots
@@ -409,7 +460,7 @@ pub fn scan_media_source_cancellable(
                 return None;
             }
             let size = meta.len();
-            let (date, dt_utc) =
+            let (date, dt_utc, camera_model) =
                 read_capture_timestamp_with_parser(path, *kind, meta.modified().ok(), parser);
             Some(ScannedMediaFile {
                 path: path.to_string_lossy().to_string(),
@@ -422,6 +473,7 @@ pub fn scan_media_source_cancellable(
                 captured_date: date.format("%Y-%m-%d").to_string(),
                 captured_at_utc: dt_utc.map(|t| t.to_rfc3339()),
                 suspicious_zero_bytes: size == 0,
+                camera_model,
             })
         })
         .flatten()
@@ -696,6 +748,7 @@ pub fn build_import_plan(
             category: &a.category,
             shoot_name: &a.shoot_name,
             type_folder,
+            camera_model: f.camera_model.as_deref(),
         };
         let dest_dir = resolve_destination_dir(&ctx);
         let shoot_root = resolve_shoot_root_dir(&ctx);

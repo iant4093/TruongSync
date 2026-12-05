@@ -167,15 +167,22 @@ pub struct TemplateContext<'a> {
     pub category: &'a str,
     pub shoot_name: &'a str,
     pub type_folder: &'a str,
+    pub camera_model: Option<&'a str>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_placeholders_single_pass(
     seg: &str,
     year_str: &str,
+    month_str: &str,
+    month_name: &str,
+    month_short: &str,
+    day_str: &str,
     date_str: &str,
     category: &str,
     shoot_name: &str,
     type_folder: &str,
+    camera_model: &str,
 ) -> String {
     let mut out = String::with_capacity(seg.len() + 16);
     let mut rest = seg;
@@ -186,10 +193,15 @@ fn expand_placeholders_single_pass(
             let token = &after[..close];
             match token.to_ascii_lowercase().as_str() {
                 "year" => out.push_str(year_str),
+                "month" => out.push_str(month_str),
+                "monthname" => out.push_str(month_name),
+                "monthshort" => out.push_str(month_short),
+                "day" => out.push_str(day_str),
                 "category" => out.push_str(category.trim()),
                 "shootname" => out.push_str(shoot_name.trim()),
                 "date" => out.push_str(date_str),
                 "type" => out.push_str(type_folder.trim()),
+                "camera" => out.push_str(camera_model),
                 _ => {
                     out.push('{');
                     out.push_str(token);
@@ -210,7 +222,17 @@ fn expand_placeholders_single_pass(
 /// (immune to token re-expansion if a shoot name contains `{Date}` etc.).
 pub fn resolve_destination_dir(ctx: &TemplateContext<'_>) -> PathBuf {
     let year_str = format!("{:04}", ctx.date.year());
+    let month_str = format!("{:02}", ctx.date.month());
+    let m_idx = (ctx.date.month().saturating_sub(1) as usize).min(11);
+    let month_name = MONTHS_FULL[m_idx];
+    let month_short = MONTHS_SHORT[m_idx];
+    let day_str = format!("{:02}", ctx.date.day());
     let date_str = format_date_pattern(ctx.date, ctx.date_format);
+    let camera_model = ctx
+        .camera_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown Camera");
     let mut dest = ctx.root.to_path_buf();
 
     for raw_seg in ctx.template.replace('\\', "/").split('/') {
@@ -221,10 +243,15 @@ pub fn resolve_destination_dir(ctx: &TemplateContext<'_>) -> PathBuf {
         let replaced = expand_placeholders_single_pass(
             seg,
             &year_str,
+            &month_str,
+            month_name,
+            month_short,
+            &day_str,
             &date_str,
             ctx.category,
             ctx.shoot_name,
             ctx.type_folder,
+            camera_model,
         );
         let cleaned = replaced.trim();
         if cleaned.is_empty() {
@@ -320,11 +347,27 @@ mod tests {
             category: "Hikes",
             shoot_name: "Cone Peak {Type}",
             type_folder: "VID",
+            camera_model: None,
         });
         // Single-pass prevents `{Type}` inside shoot_name from expanding into `VID`
         assert_eq!(
             dest,
             PathBuf::from("/Photos/Photo Dump/2026/Hikes/Cone Peak {Type} 4-15/VID")
+        );
+
+        let universal = resolve_destination_dir(&TemplateContext {
+            root: &root,
+            template: "{Year}/{Month} - {MonthName}/{Camera}/{Day} {ShootName}",
+            date: d,
+            date_format: "yyyy-MM-dd",
+            category: "",
+            shoot_name: "City Walk",
+            type_folder: "",
+            camera_model: Some("Canon EOS R7"),
+        });
+        assert_eq!(
+            universal,
+            PathBuf::from("/Photos/Photo Dump/2026/04 - April/Canon EOS R7/15 City Walk")
         );
     }
 }

@@ -21,7 +21,7 @@ const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
 const NAV_TITLES: Record<NavTab, string> = {
   import: 'SD Card Import',
   geotag: 'EXIF GPS Geotagging',
-  cloud: 'Google Drive Cloud Sync',
+  cloud: 'Cloud Backup',
   backup: 'External Drive Backup',
   activity: 'Activity & History',
   settings: 'Settings',

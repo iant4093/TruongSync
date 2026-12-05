@@ -125,11 +125,17 @@ export const api = {
   deleteCloudProfile: (id: string) => invoke<void>('delete_cloud_profile', { id }),
   importRcloneConf: (sourcePath: string) => invoke<string[]>('import_rclone_conf', { sourcePath }),
   listRcloneRemotes: () => invoke<string[]>('list_rclone_remotes_cmd'),
-  connectGoogleDrive: (remoteName: string, clientId?: string, clientSecret?: string) =>
+  connectGoogleDrive: (
+    remoteName: string,
+    clientId?: string,
+    clientSecret?: string,
+    provider: 'drive' | 'onedrive' | 'dropbox' = 'drive',
+  ) =>
     invoke<string[]>('connect_google_drive', {
       remoteName,
       clientId: clientId || null,
       clientSecret: clientSecret || null,
+      provider,
     }),
   verifyCloud: (profileId: string, deepMd5 = false) =>
     invoke<CloudVerifyReport>('verify_cloud_cmd', { profileId, deepMd5 }),

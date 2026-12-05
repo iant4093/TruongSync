@@ -104,7 +104,7 @@ export const QuickSetupCard: React.FC<{
               <div>
                 <div style={{ fontWeight: 500 }}>1. Choose your main photos folder</div>
                 <div className="muted">
-                  {hasLibraryRoot ? settings.default_import_root : 'Where imported shoots are organized by year, category, and media type (e.g., Photo Dump)'}
+                  {hasLibraryRoot ? settings.default_import_root : 'Where imported shoots are organized using your folder naming pattern (customizable in Settings)'}
                 </div>
               </div>
             </div>
@@ -121,11 +121,11 @@ export const QuickSetupCard: React.FC<{
                 <CloudUpload size={16} color="var(--text-secondary)" />
               )}
               <div>
-                <div style={{ fontWeight: 500 }}>2. Connect Google Drive</div>
+                <div style={{ fontWeight: 500 }}>2. Connect Cloud Backup</div>
                 <div className="muted">
                   {hasCloud
-                    ? `${cloudProfiles.length} Google Drive backup folder${cloudProfiles.length === 1 ? '' : 's'} set up`
-                    : 'Sign in with Google or import an existing rclone.conf to back up shoots automatically'}
+                    ? `${cloudProfiles.length} cloud backup folder${cloudProfiles.length === 1 ? '' : 's'} set up`
+                    : 'Sign in with Google Drive, OneDrive, or Dropbox (no API key needed) — or import an rclone.conf'}
                 </div>
               </div>
             </div>
@@ -134,7 +134,7 @@ export const QuickSetupCard: React.FC<{
               className={`button ${!hasCloud && hasLibraryRoot ? 'button-primary' : ''}`}
               onClick={() => setActiveNav('cloud')}
             >
-              {hasCloud ? 'Manage' : 'Set Up Google Drive'}
+              {hasCloud ? 'Manage' : 'Set Up Cloud Backup'}
             </button>
           </div>
 

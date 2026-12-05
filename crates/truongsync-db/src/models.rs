@@ -44,6 +44,76 @@ pub fn is_mac_metadata_path(path: &str) -> bool {
     false
 }
 
+/// Default exclusion patterns protecting mutable photo-editor catalog databases (Lightroom,
+/// Capture One) from immutable additive backups while keeping RAW/JPEG/video/XMP files safe.
+pub fn default_backup_exclude_patterns() -> Vec<String> {
+    vec![
+        "*.lrcat".into(),
+        "*.lrcat-wal".into(),
+        "*.lrcat-shm".into(),
+        "*.lrcat.lock".into(),
+        "*.lrdata".into(),
+        "*.cosessiondb".into(),
+        "*.cocatalogdb".into(),
+    ]
+}
+
+/// Case-insensitive glob matching supporting `*` and `?` wildcards.
+pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns `true` if `path` (normalized relative path OR single folder/file name) matches any
+/// user-configured backup exclusion pattern (case-insensitive glob on any segment or full path).
+pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let norm = normalize_rel_path(path);
+    if norm.is_empty() {
+        return false;
+    }
+    for raw in patterns {
+        let pat = raw.trim().replace('\\', "/");
+        let pat = pat.trim_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('/') {
+            if wildcard_match_ci(pat, &norm) {
+                return true;
+            }
+        } else if norm.split('/').any(|seg| wildcard_match_ci(pat, seg)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Application storage locations (SQLite DB, managed rclone config, logs).
 #[derive(Debug, Clone)]
 pub struct StoragePaths {
@@ -115,6 +185,8 @@ pub struct AppSettings {
     pub rclone_path_override: Option<String>,
     pub exiftool_path_override: Option<String>,
     pub stale_warning_days: u32,
+    #[serde(default = "default_backup_exclude_patterns")]
+    pub backup_exclude_patterns: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -122,11 +194,11 @@ impl Default for AppSettings {
         Self {
             default_import_root: String::new(),
             default_categories: vec![
-                "Adventures".into(),
-                "Hikes".into(),
+                "Events".into(),
+                "Landscapes".into(),
+                "Personal".into(),
                 "Portraits".into(),
-                "Random".into(),
-                "Sports".into(),
+                "Travel".into(),
                 "Wildlife".into(),
             ],
             date_format: "M-dd".into(),
@@ -168,6 +240,7 @@ impl Default for AppSettings {
             rclone_path_override: None,
             exiftool_path_override: None,
             stale_warning_days: 7,
+            backup_exclude_patterns: default_backup_exclude_patterns(),
         }
     }
 }
@@ -375,5 +448,34 @@ mod tests {
             normalize_abs_for_prefix(Path::new(r"\\?\UNC\server\share\Été")),
             "//server/share/Été"
         );
+    }
+
+    #[test]
+    fn backup_exclude_patterns_match_catalogs_and_preserve_media() {
+        let defaults = default_backup_exclude_patterns();
+        assert!(matches_exclude_patterns(
+            "LR Catalogs/Main.lrcat",
+            &defaults
+        ));
+        assert!(matches_exclude_patterns(
+            "LR Catalogs/Main Previews.lrdata/0/0A1B/preview.jpg",
+            &defaults
+        ));
+        assert!(matches_exclude_patterns(
+            "Sessions/Trip.cosessiondb",
+            &defaults
+        ));
+        assert!(!matches_exclude_patterns(
+            "2026/Hikes/Shoot 4-15/RAW/IMG_0001.CR3",
+            &defaults
+        ));
+        assert!(!matches_exclude_patterns(
+            "2026/Hikes/Shoot 4-15/RAW/IMG_0001.xmp",
+            &defaults
+        ));
+        let custom = vec!["LR Catalogs".to_string(), "Exports/*.tmp".to_string()];
+        assert!(matches_exclude_patterns("LR Catalogs/anything.db", &custom));
+        assert!(matches_exclude_patterns("Exports/temp.tmp", &custom));
+        assert!(!matches_exclude_patterns("Exports/final.jpg", &custom));
     }
 }

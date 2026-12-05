@@ -151,16 +151,17 @@ export const ImportView: React.FC = () => {
   // Single-shoot & Multi-day split state
   const [splitByDate, setSplitByDate] = useState(false);
   const [shootName, setShootName] = useState('');
-  const [category, setCategory] = useState('Hikes');
+  const [category, setCategory] = useState('Personal');
   const [folderDate, setFolderDate] = useState(todayIso());
   const [categories, setCategories] = useState<string[]>([
-    'Adventures',
-    'Hikes',
+    'Events',
+    'Landscapes',
+    'Personal',
     'Portraits',
-    'Random',
-    'Sports',
+    'Travel',
     'Wildlife',
   ]);
+  const usesCategory = /\{category\}/i.test(folderTemplate);
   const [newCatOpen, setNewCatOpen] = useState(false);
   const [newCatInput, setNewCatInput] = useState('');
   const [dateAssignments, setDateAssignments] = useState<
@@ -255,6 +256,7 @@ export const ImportView: React.FC = () => {
 
   // Load dynamic year categories whenever destRoot, folderDate, or default_categories changes
   useEffect(() => {
+    if (!usesCategory) return;
     const applyCategories = (cats: string[]) => {
       if (cats.length === 0) return;
       setCategories(cats);
@@ -294,7 +296,7 @@ export const ImportView: React.FC = () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [destRoot, folderDate, settings?.default_categories]);
+  }, [destRoot, folderDate, settings?.default_categories, usesCategory]);
 
   // Re-run preflight automatically when scan, destRoot, or transferMode changes (debounced)
   useEffect(() => {
@@ -460,15 +462,25 @@ export const ImportView: React.FC = () => {
   };
 
   const formatPreviewPath = (dateStr: string, catStr: string, shootStr: string) => {
-    const year = dateStr.slice(0, 4) || String(new Date().getFullYear());
+    const [yPart, mPart, dPart] = dateStr.split('-');
+    const year = yPart || String(new Date().getFullYear());
+    const mNum = Math.max(1, Math.min(12, Number(mPart) || new Date().getMonth() + 1));
+    const dNum = Math.max(1, Math.min(31, Number(dPart) || new Date().getDate()));
     const dStr = previewDateFormat(dateStr, dateFormat);
     const rootClean = (destRoot || '<Destination Root>').replace(/[\\/]+$/, '');
+    const sampleCamera =
+      scan?.files.find((f) => f.camera_model?.trim())?.camera_model?.trim() || 'Camera';
     const tokens: Record<string, string> = {
       year,
+      month: String(mNum).padStart(2, '0'),
+      monthname: MONTHS_FULL[mNum - 1],
+      monthshort: MONTHS_SHORT[mNum - 1],
+      day: String(dNum).padStart(2, '0'),
       category: catStr || 'Category',
-      shootname: shootStr.trim() || 'Cone Peak',
+      shootname: shootStr.trim() || 'Weekend Shoot',
       date: dStr,
       type: `{${rawFolder}, ${jpegFolder}, ${videoFolder}}`,
+      camera: sampleCamera,
     };
     const filled = folderTemplate.replace(/\{([A-Za-z]+)\}/g, (match, key: string) => {
       const val = tokens[key.toLowerCase()];
@@ -864,7 +876,7 @@ export const ImportView: React.FC = () => {
                     <input
                       className="text-input mono"
                       value={destRoot}
-                      placeholder="~/Documents/Photography/Photo Dump  or  F:\All Photos\Photo Dump"
+                      placeholder="~/Pictures/Photos  or  D:\Photos"
                       onChange={(e) => setDestRoot(e.target.value)}
                     />
                     <button
@@ -907,37 +919,39 @@ export const ImportView: React.FC = () => {
               )}
 
               {!splitByDate || scan.date_groups.length <= 1 ? (
-                <div className="grid-3">
+                <div className={usesCategory ? 'grid-3' : 'grid-2'}>
                   <div className="settings-field" style={{ marginBottom: 0 }}>
                     <span>Shoot Name</span>
                     <input
                       className="text-input"
-                      placeholder="e.g., Cone Peak"
+                      placeholder="e.g., Weekend Shoot"
                       value={shootName}
                       onChange={(e) => setShootName(e.target.value)}
                     />
                   </div>
-                  <div className="settings-field" style={{ marginBottom: 0 }}>
-                    <span>Category</span>
-                    <div className="row">
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <Dropdown
-                          label="Category"
-                          value={category}
-                          options={categories.map((c) => [c, c] as const)}
-                          onChange={setCategory}
-                        />
+                  {usesCategory && (
+                    <div className="settings-field" style={{ marginBottom: 0 }}>
+                      <span>Category</span>
+                      <div className="row">
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <Dropdown
+                            label="Category"
+                            value={category}
+                            options={categories.map((c) => [c, c] as const)}
+                            onChange={setCategory}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          title="Create new category"
+                          onClick={() => setNewCatOpen((v) => !v)}
+                        >
+                          <Plus size={15} />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="icon-button"
-                        title="Create new category"
-                        onClick={() => setNewCatOpen((v) => !v)}
-                      >
-                        <Plus size={15} />
-                      </button>
                     </div>
-                  </div>
+                  )}
                   <div className="settings-field" style={{ marginBottom: 0 }}>
                     <span>Shoot Date ({dateFormat})</span>
                     <input
@@ -955,13 +969,15 @@ export const ImportView: React.FC = () => {
                       <Split size={14} />
                       <span>Assign each shoot date to its own destination folder:</span>
                     </div>
-                    <button
-                      type="button"
-                      className="button button-quiet"
-                      onClick={() => setNewCatOpen((v) => !v)}
-                    >
-                      <Plus size={13} /> New Category
-                    </button>
+                    {usesCategory && (
+                      <button
+                        type="button"
+                        className="button button-quiet"
+                        onClick={() => setNewCatOpen((v) => !v)}
+                      >
+                        <Plus size={13} /> New Category
+                      </button>
+                    )}
                   </div>
                   {scan.date_groups.map((g) => {
                     const row = dateAssignments[g.date] ?? {
@@ -994,7 +1010,7 @@ export const ImportView: React.FC = () => {
                           </div>
                         </div>
                         {row.included && (
-                          <div className="grid-2">
+                          <div className={usesCategory ? 'grid-2' : undefined}>
                             <input
                               className="text-input"
                               placeholder="Shoot name for this date"
@@ -1006,17 +1022,19 @@ export const ImportView: React.FC = () => {
                                 }))
                               }
                             />
-                            <Dropdown
-                              label={`Category for ${g.date}`}
-                              value={row.category}
-                              options={categories.map((c) => [c, c] as const)}
-                              onChange={(val) =>
-                                setDateAssignments((prev) => ({
-                                  ...prev,
-                                  [g.date]: { ...row, category: val },
-                                }))
-                              }
-                            />
+                            {usesCategory && (
+                              <Dropdown
+                                label={`Category for ${g.date}`}
+                                value={row.category}
+                                options={categories.map((c) => [c, c] as const)}
+                                onChange={(val) =>
+                                  setDateAssignments((prev) => ({
+                                    ...prev,
+                                    [g.date]: { ...row, category: val },
+                                  }))
+                                }
+                              />
+                            )}
                           </div>
                         )}
                       </div>
@@ -1025,7 +1043,7 @@ export const ImportView: React.FC = () => {
                 </div>
               )}
 
-              {newCatOpen && (
+              {usesCategory && newCatOpen && (
                 <div className="row">
                   <input
                     className="text-input"

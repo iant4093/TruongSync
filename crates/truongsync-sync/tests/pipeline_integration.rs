@@ -41,7 +41,7 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
 
     let cats =
         list_or_init_year_categories(&dest_root, 2026, &settings.default_categories, true).unwrap();
-    assert!(cats.contains(&"Hikes".to_string()));
+    assert!(cats.contains(&"Landscapes".to_string()));
     assert!(cats.contains(&"Wildlife".to_string()));
 
     let jpg_path = sd.join("IMG_1001.JPG");
@@ -105,6 +105,7 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
         category: "Hikes",
         shoot_name: "Mt Hood",
         type_folder: "",
+        camera_model: None,
     });
     assert!(shoot_dir.join("JPEG/IMG_1001.JPG").exists());
     assert!(shoot_dir.join("VID/CLIP_1001.MP4").exists());

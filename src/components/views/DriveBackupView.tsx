@@ -25,11 +25,11 @@ import {
 
 const BLANK_EXTERNAL: ExternalProfile = {
   id: '',
-  name: 'Extreme SSD Backup',
+  name: 'External Drive Backup',
   local_root: '',
   volume_uuid: '',
   volume_label: '',
-  relative_dest_path: 'Photo Library Backup/All Photos',
+  relative_dest_path: 'Photo Backups',
   direction: 'two_way_additive',
   enabled: true,
   schedule_mode: 'on_connect',
