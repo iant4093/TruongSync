@@ -4,7 +4,7 @@
 
 # TruongSync
 
-A native macOS and Windows photography ingest, EXIF GPS geotagging, and 2-way additive backup studio built in Rust and Tauri 2 — combining zero-setup bundled `rclone` and `ExifTool`, universal folder templates, card health and disk-space preflight checks, offline GPX track matching with interactive map previews, and scheduled Google Drive and external drive backup freshness inside a unified dark studio interface.
+A native macOS and Windows photography ingest, EXIF GPS geotagging, and 2-way additive backup studio built in Rust and Tauri 2 — combining zero-setup bundled `rclone` and `ExifTool`, universal folder templates with one-click presets, card health and disk-space preflight checks, offline GPX track matching with interactive map previews, and scheduled multi-cloud (Google Drive, OneDrive, Dropbox, or any `rclone` remote) and external drive backup freshness inside a unified dark studio interface.
 
 [Download for macOS](https://github.com/iant4093/TruongSync/releases/latest/download/TruongSync-macOS.dmg) · [Download for Windows](https://github.com/iant4093/TruongSync/releases/latest/download/TruongSync-Windows-Setup.exe) · [Releases](https://github.com/iant4093/TruongSync/releases) · [Build status](https://github.com/iant4093/TruongSync/actions) · [Report an issue](https://github.com/iant4093/TruongSync/issues)
 
@@ -22,13 +22,13 @@ A native macOS and Windows photography ingest, EXIF GPS geotagging, and 2-way ad
 
 ---
 
-TruongSync automates the entire post-shoot photography pipeline on both macOS and Windows with zero external CLI installations required. Plug in a camera SD card (`DCIM/`) and TruongSync automatically detects the card, runs disk-space and card-health preflight checks, groups captures by shoot date, routes `RAW`, `JPEG`, and `Video` files into your custom folder template with atomic copy-verify-move safety, matches overlapping `.gpx` tracks to embed EXIF GPS coordinates across RAW and JPEG files, and syncs additively to Google Drive and external backup drives on your schedule. Releases target Apple Silicon Macs and 64-bit Windows.
+TruongSync automates the entire post-shoot photography pipeline on both macOS and Windows with zero external CLI installations required. Plug in a camera SD card (`DCIM/`, Sony `PRIVATE/M4ROOT`, Panasonic `PRIVATE/AVCHD`, Canon `CONTENTS`) and TruongSync automatically detects the card, runs disk-space and card-health preflight checks, groups captures by shoot date, routes `RAW`, `JPEG`, and `Video` files into your custom folder template with atomic copy-verify-move safety, matches overlapping `.gpx` tracks to embed EXIF GPS coordinates across RAW and JPEG files, and syncs additively to cloud storage (Google Drive, OneDrive, Dropbox, or any `rclone.conf` remote) and external backup drives on your schedule. Releases target Apple Silicon Macs and 64-bit Windows.
 
-Every backup operation is **strictly additive (never destructive)** by default: new files uploaded to Google Drive on the go are downloaded back to your local library, new local shoots are uploaded to Drive and mirrored to your external drives, and deliberately deleted local files are recorded as tombstones in SQLite so they are never silently resurrected unless you explicitly trigger **Restore**. When you backfill GPS coordinates onto previously synced photos, TruongSync tracks pre- and post-write MD5 hashes so only those intentionally geotagged files are safely replaced on Google Drive and external drives — without ever overwriting unrelated edits.
+Every backup operation is **strictly additive (never destructive)** by default: new files uploaded to the cloud on the go are downloaded back to your local library, new local shoots are uploaded to the cloud and mirrored to your external drives, mutable catalog databases (`*.lrcat`, `*.lrdata`, `*.cosessiondb`, `*.cocatalogdb`) are automatically excluded, and deliberately deleted local files are recorded as tombstones in SQLite so they are never silently resurrected unless you explicitly trigger **Restore**. When you backfill GPS coordinates onto previously synced photos, TruongSync tracks pre- and post-write MD5 hashes so only those intentionally geotagged files are safely replaced on MD5-capable remotes and external drives — without ever overwriting unrelated edits.
 
 ## Screenshots
 
-Screenshots capture the live dark studio UI across all six workflow views, using the same Apple-grade neutral dark interface as TruongPhoto.
+Screenshots capture the live dark studio UI across all six workflow views.
 
 <table>
   <tr>
@@ -43,18 +43,18 @@ Screenshots capture the live dark studio UI across all six workflow views, using
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/cloud-sync.webp" width="100%" alt="TruongSync Google Drive Cloud Sync view showing backup freshness badges, 2-way additive sync profiles, verification diff breakdown, and schedule settings">
-      <p align="center"><sub><b>Google Drive 2-Way Sync</b> · freshness indicators, one-click OAuth, additive push/pull, Verify and Restore</sub></p>
+      <img src="docs/screenshots/cloud-sync.webp" width="100%" alt="TruongSync Cloud Backup view showing backup freshness badges, 2-way additive sync profiles, verification diff breakdown, and schedule settings">
+      <p align="center"><sub><b>Multi-Cloud 2-Way Sync</b> · Google Drive, OneDrive, Dropbox or rclone.conf, one-click OAuth, additive push/pull, Verify and Restore</sub></p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/screenshots/external-backup.webp" width="100%" alt="TruongSync External Drive Backup view showing Volume UUID drive matching, connection state, freshness tracking, verification summary, and restore controls">
-      <p align="center"><sub><b>External Drive Backup</b> · Volume UUID matching, freshness alerts, 2-way additive sync and verify</sub></p>
+      <p align="center"><sub><b>External Drive Backup</b> · Volume UUID matching, freshness alerts, safe eject, 2-way additive sync and verify</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/activity.webp" width="100%" alt="TruongSync Activity and History view showing recent import, geotag, and sync jobs with a slide-over job inspector showing per-file transfer items">
-      <p align="center"><sub><b>Activity &amp; Job Inspector</b> · persistent SQLite job history with per-file audit logs and transfer metrics</sub></p>
+      <img src="docs/screenshots/activity.webp" width="100%" alt="TruongSync Activity and History view showing recent import, geotag, and sync jobs with a closable Run Details modal showing per-file transfer items">
+      <p align="center"><sub><b>Activity &amp; Run Details</b> · persistent SQLite job history with closable Run Details popup and per-file audit logs</sub></p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/screenshots/settings.webp" width="100%" alt="TruongSync Settings view showing OS-native SD auto-open, bandwidth cap, sleep and battery controls, universal template defaults, bundled tools status, and GitHub Releases updater">
@@ -67,8 +67,8 @@ Screenshots capture the live dark studio UI across all six workflow views, using
 
 **SD Card Ingest, Universal Folder Templates & Preflight Safety**
 
-- Automatic removable camera card detection (`DCIM/`) on macOS (`/Volumes`) and Windows (drive letters + WMI/Win32 volume info), with optional one-click **OS-Native Auto-Open** (`launchd` LaunchAgent on macOS, per-user HKCU AutoPlay handler on Windows — zero admin required)
-- Universal folder template engine supporting `{year}`, `{category}`, `{date}`, `{name}`, `{type}`, and custom date formats (e.g. `M-dd` or `yyyy-MM-dd`), plus saved reusable **Import Presets** and automatic new-year category folder scaffolding
+- External-only removable drive and camera card detection (`DCIM/`, `PRIVATE/M4ROOT`, `PRIVATE/AVCHD`, `CONTENTS`) on macOS (`/Volumes`) and Windows (Win32 storage bus inspection via `IOCTL_STORAGE_QUERY_PROPERTY` + Thunderbolt/USB4 PnP removability so internal SATA/NVMe drives stay hidden), with cancellable card scanning, manual safe **Eject** buttons, and optional one-click **OS-Native Auto-Open** (`launchd` LaunchAgent on macOS, per-user HKCU AutoPlay handler on Windows — zero admin required)
+- Universal folder template engine supporting `{Year}`, `{Month}`, `{MonthName}`, `{MonthShort}`, `{Day}`, `{Date}`, `{Category}`, `{ShootName}`, `{Type}`, and `{Camera}` (EXIF camera model) plus custom date formats (e.g. `yyyy-MM-dd` or `M-dd`), **5 one-click Folder Layout Presets**, conditional Category UI (automatically hides Category when unused), saved **Import Presets**, and automatic new-year category folder scaffolding
 - Card-health and disk-space **Preflight Checks** before a single byte moves: verifies source readability/writability, flags 0-byte or unreadable files, skips macOS AppleDouble (`._*`) junk, and enforces a safety headroom buffer on the destination volume
 - Multi-threaded atomic copy-to-temp-and-rename pipeline (`rayon`) with fsync durability, optional deep `BLAKE3` cryptographic checksum verification before removing source SD files in Move mode, per-file collision protection, and optional safe auto-eject
 
@@ -76,22 +76,23 @@ Screenshots capture the live dark studio UI across all six workflow views, using
 
 - Watched GPX folder auto-matching that automatically finds `.gpx` tracks overlapping your shoot's capture timestamps on SD insert or manual folder selection
 - Pure-Rust GPX XML parser (`quick-xml`) with linear track-point interpolation, configurable camera clock offset (`±` seconds) and maximum interpolation gap, and an interactive `MapLibre GL JS` route & geotagged-photo preview
-- Fast batch EXIF GPS writing via bundled **ExifTool** (`-overwrite_original` with safe pre/post MD5 tracking and optional mtime bump so TruongPhoto immediately re-indexes newly geotagged photos)
-- Safe **GPS Backfill Sync**: every locally geotagged file records its `(pre_md5, post_md5)` pair in SQLite so subsequent Google Drive or external drive syncs verify the remote copy matches `pre_md5` before safely replacing it with the geotagged version
+- Fast batch EXIF GPS writing via bundled **ExifTool** (`-overwrite_original` with safe pre/post MD5 tracking and optional mtime bump so photo organizers and DAM apps immediately notice newly geotagged photos)
+- Safe **GPS Backfill Sync**: every locally geotagged file records its `(pre_md5, post_md5)` pair in SQLite so subsequent cloud or external drive syncs verify the remote copy matches `pre_md5` before safely replacing it with the geotagged version
 
-**Google Drive 2-Way Additive Sync & External Drive Backup**
+**Multi-Cloud 2-Way Additive Sync & External Drive Backup**
 
-- **One-click Google Drive OAuth** powered by bundled `rclone` (plus optional `rclone.conf` import and custom Google OAuth Client ID/Secret support)
-- **Strictly Additive 2-Way Sync (Never Delete)**: downloads files added remotely on the go, uploads new local shoots, skips deleted-local tombstones during normal sync, and provides an explicit **Restore** mode to pull missing or tombstoned files back from Drive or external drives
-- **Backup Freshness & On-Demand Verify**: every Google Drive and External Drive profile tracks last sync/verify timestamps, pending upload/download counts, stale-backup warnings, and one-click **Verify** (with optional deep MD5 comparison) right on the same screen
-- **External Drive Volume UUID Matching**: binds backup profiles to each drive's stable Volume UUID (not volatile drive letters or mount names), warns on drive-connect, supports 2-way additive sync, and writes an optional backup timestamp marker file
+- **One-click Cloud OAuth** powered by bundled `rclone` for **Google Drive**, **OneDrive**, and **Dropbox** with zero API key setup required (plus a collapsible Advanced option with an inline guide for power users bringing their own Google Cloud OAuth key, and **Import `rclone.conf`** for Backblaze B2, S3, NAS/SFTP, or existing configs)
+- **Multi-Cloud Support**: add multiple cloud accounts and backup profiles (even targeting the same local library across two cloud providers) with independent manifests, freshness tracking, and schedules
+- **Strictly Additive 2-Way Sync (Never Delete)** & **Cross-Path Duplicate Guard**: downloads files added remotely on the go, uploads new local shoots (skipping duplicates whose exact bytes already exist elsewhere on MD5-capable remotes), skips deleted-local tombstones during normal sync, and provides an explicit **Restore** mode to pull missing or tombstoned files back
+- **Configurable Backup Exclusions**: automatically skips mutable photo-editor catalog databases (`*.lrcat`, `*.lrcat-wal`, `*.lrcat-shm`, `*.lrcat.lock`, `*.lrdata`, `*.cosessiondb`, `*.cocatalogdb`) and any custom glob/folder patterns you configure in Settings
+- **External Drive Volume UUID Matching**: binds backup profiles to each drive's stable Volume UUID (not volatile drive letters or mount names), notifies on drive-connect, supports 2-way additive sync, writes an optional `Last Sync` timestamp file, and offers one-click safe **Eject**
 
 **Scheduling, Power Guards & Zero-Setup Bundling**
 
 - Flexible per-profile background scheduler (`Manual`, `On Startup`, `Every N Hours`, `Daily at HH:MM`, or `On Drive Connect`) running quietly in the menu bar / system tray with launch-at-login support
-- Optional **Google Drive bandwidth cap** (MB/s), automatic **OS sleep prevention** (`caffeinate` / IOKit assertion on macOS, `SetThreadExecutionState` on Windows) during active transfers, and **Pause scheduled syncs on battery**
+- Optional **cloud upload bandwidth cap** (MB/s), automatic **OS sleep prevention** (`caffeinate` / IOKit assertion on macOS, `SetThreadExecutionState` on Windows) during active transfers, and **Pause scheduled syncs on battery**
 - Self-contained desktop installers bundling `rclone` and pure-Perl `ExifTool` (macOS) / standalone `exiftool.exe` + `exiftool_files` (Windows) — zero Homebrew, Winget, or manual PATH setup required
-- Persistent SQLite WAL job history (`rusqlite`) with slide-over per-file audit logs, live progress streaming, cooperative cancellation, and signed GitHub Releases auto-updates
+- Persistent SQLite WAL job history (`rusqlite`) with a closable **Run Details** modal and per-file audit logs, custom dark app-wide right-click context menu, live progress streaming, cooperative cancellation, and signed GitHub Releases auto-updates
 
 ## Install
 
@@ -172,7 +173,7 @@ The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository 
 .
 ├── src/                    React app (Dark studio desktop UI)
 │   ├── components/         Shared components: Sidebar, Dropdown, QuickSetupCard,
-│   │                       GpxMapPreview, Feedback, WindowControls, ui primitives
+│   │                       ContextMenuHost, GpxMapPreview, Feedback, WindowControls, ui primitives
 │   │   └── views/          Workflow views: ImportView, GeotagView, CloudSyncView,
 │   │                       DriveBackupView, ActivityView, SettingsView
 │   ├── store/              Zustand stores (useSyncStore.ts, feedback.ts)
@@ -180,13 +181,13 @@ The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository 
 │   └── styles/             Apple neutral dark theme (theme.css)
 ├── crates/                 Rust workspace crates
 │   ├── truongsync-db/      SQLite WAL database, schema migrations, profiles, tombstones,
-│   │                       GPS backfill tracking, and persistent job history
-│   ├── truongsync-ingest/  SD card & volume detection, universal folder templates,
-│   │                       preflight health/space checks, parallel atomic transfer engine
+│   │                       exclude-pattern matching, GPS backfill tracking, and job history
+│   ├── truongsync-ingest/  External-only volume detection, safe eject, universal folder
+│   │                       templates, cancellable card scanning, preflight checks & atomic transfer
 │   ├── truongsync-geo/     GPX XML parser, timestamp interpolation, watched-folder matcher,
 │   │                       and bundled ExifTool batch writer
-│   └── truongsync-sync/    Bundled rclone Google Drive 2-way additive sync, OAuth helper,
-│                           external Volume-UUID backup engine, verify & restore
+│   └── truongsync-sync/    Bundled rclone multi-cloud 2-way additive sync, OAuth helper,
+│                           cross-path duplicate guard, external Volume-UUID backup, verify & restore
 ├── src-tauri/              Tauri 2 desktop host (truongsync-desktop): IPC commands,
 │                           OS-native SD auto-launch, background scheduler, sleep/battery
 │                           guards, Menu Bar / System Tray, updater & bundle config
