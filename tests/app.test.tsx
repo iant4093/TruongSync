@@ -402,7 +402,7 @@ describe('TruongSync formatting & UI components', () => {
 
     render(<App />);
     expect(screen.getByText('✓ SD Import Complete')).toBeTruthy();
-    expect(screen.getByText(/42 \/ 120 files · 64\.0 MB \/ 128\.0 MB/)).toBeTruthy();
+    expect(screen.getByText(/42 \/ 120 files · 64\.0 MB \/ 128 MB/)).toBeTruthy();
     expect(screen.getByText('24.0 MB/s')).toBeTruthy();
   });
 });
