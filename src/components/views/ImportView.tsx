@@ -1185,7 +1185,7 @@ export const ImportView: React.FC = () => {
               {cloudProfiles.length > 0 && (
                 <div>
                   <div style={{ fontWeight: 500, marginBottom: 6 }}>
-                    Back up to Google Drive after import
+                    Back up to Cloud after import
                   </div>
                   <div className="row-wrap">
                     {cloudProfiles.map((cp) => {
@@ -1245,41 +1245,64 @@ export const ImportView: React.FC = () => {
           </div>
 
           {/* Live Progress Bar */}
-          {running && importProgress && (
-            <div className="card" style={{ marginTop: 14 }}>
-              <div className="card-body stack">
-                <div className="row-between">
-                  <strong>{importProgress.message}</strong>
-                  <span className="mono muted tabular">
-                    {importProgress.speed_bps > 0 ? `${formatBytes(importProgress.speed_bps)}/s` : importProgress.stage}
-                  </span>
-                </div>
-                <div className="upload-progress-bar">
-                  <div
-                    style={{
-                      width: `${
-                        importProgress.files_total > 0
-                          ? Math.min(100, (importProgress.files_done / importProgress.files_total) * 100)
-                          : 15
-                      }%`,
-                    }}
-                  />
-                </div>
-                <div className="row-between">
-                  <span className="muted tabular">
-                    {importProgress.files_done} / {importProgress.files_total} files
-                  </span>
-                  <button
-                    type="button"
-                    className="button button-danger"
-                    onClick={() => void api.cancelActiveJob(importProgress.job_id)}
-                  >
-                    Cancel
-                  </button>
+          {running && importProgress && (() => {
+            const isIndeterminate =
+              importProgress.files_total === 0 && importProgress.bytes_total === 0;
+            const pct =
+              importProgress.bytes_total > 0
+                ? Math.min(100, (importProgress.bytes_done / importProgress.bytes_total) * 100)
+                : importProgress.files_total > 0
+                  ? Math.min(100, (importProgress.files_done / importProgress.files_total) * 100)
+                  : 0;
+            const stageLabel =
+              importProgress.stage === 'import'
+                ? 'SD Import'
+                : importProgress.stage === 'geotag'
+                  ? 'GPS Tagging'
+                  : importProgress.stage === 'cloud'
+                    ? 'Cloud Backup'
+                    : importProgress.stage === 'external'
+                      ? 'Drive Backup'
+                      : importProgress.stage.toUpperCase();
+            const sdDone = importProgress.stage !== 'import';
+            return (
+              <div className="card" style={{ marginTop: 14 }}>
+                <div className="card-body stack">
+                  <div className="row-between">
+                    <div className="row-wrap">
+                      {sdDone && <Badge tone="ok">✓ SD Import Complete</Badge>}
+                      <Badge tone="info">{stageLabel}</Badge>
+                      <strong>{importProgress.message}</strong>
+                    </div>
+                    <span className="mono muted tabular">
+                      {importProgress.speed_bps > 0 ? `${formatBytes(importProgress.speed_bps)}/s` : ''}
+                    </span>
+                  </div>
+                  <div className={`upload-progress-bar ${isIndeterminate ? 'is-indeterminate' : ''}`}>
+                    <div style={{ width: isIndeterminate ? undefined : `${pct}%` }} />
+                  </div>
+                  <div className="row-between">
+                    <span className="muted tabular">
+                      {isIndeterminate
+                        ? 'Checking differences — this may take a moment…'
+                        : `${importProgress.files_done} / ${importProgress.files_total} files${
+                            importProgress.bytes_total > 0
+                              ? ` · ${formatBytes(importProgress.bytes_done)} / ${formatBytes(importProgress.bytes_total)}`
+                              : ''
+                          }`}
+                    </span>
+                    <button
+                      type="button"
+                      className="button button-danger"
+                      onClick={() => void api.cancelActiveJob(importProgress.job_id)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Action Bar */}
           <div className="row-between" style={{ marginTop: 18 }}>
@@ -1294,7 +1317,13 @@ export const ImportView: React.FC = () => {
             >
               <HardDriveDownload size={14} />
               {running
-                ? 'Importing…'
+                ? importProgress?.stage === 'cloud'
+                  ? 'Uploading to Cloud…'
+                  : importProgress?.stage === 'external'
+                    ? 'Backing Up to Drive…'
+                    : importProgress?.stage === 'geotag'
+                      ? 'Adding GPS Tags…'
+                      : 'Importing from SD Card…'
                 : `${transferMode === 'move' ? 'Import & Move' : 'Copy'} ${totalCount} Files (${formatBytes(selectedTotals.bytes)})`}
             </button>
           </div>

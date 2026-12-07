@@ -73,44 +73,53 @@ export const ActivityView: React.FC = () => {
         }
       />
 
-      {activeJobList.map((prog) => (
-        <div key={prog.job_id} className="card" style={{ marginBottom: 16 }}>
-          <div className="card-body stack">
-            <div className="row-between">
-              <div className="row">
-                <Badge tone="info">{prog.stage.toUpperCase()}</Badge>
-                <strong>{prog.message}</strong>
+      {activeJobList.map((prog) => {
+        const isIndeterminate = prog.files_total === 0 && prog.bytes_total === 0;
+        const pct =
+          prog.bytes_total > 0
+            ? Math.min(100, (prog.bytes_done / prog.bytes_total) * 100)
+            : prog.files_total > 0
+              ? Math.min(100, (prog.files_done / prog.files_total) * 100)
+              : 0;
+        const sdDoneInPipeline = prog.job_kind === 'pipeline' && prog.stage !== 'import';
+        return (
+          <div key={prog.job_id} className="card" style={{ marginBottom: 16 }}>
+            <div className="card-body stack">
+              <div className="row-between">
+                <div className="row-wrap">
+                  {sdDoneInPipeline && <Badge tone="ok">✓ SD Import Complete</Badge>}
+                  <Badge tone="info">{prog.stage.toUpperCase()}</Badge>
+                  <strong>{prog.message}</strong>
+                </div>
+                <span className="mono muted tabular">
+                  {prog.speed_bps > 0 ? `${formatBytes(prog.speed_bps)}/s` : ''}
+                </span>
               </div>
-              <span className="mono muted tabular">
-                {prog.speed_bps > 0 ? `${formatBytes(prog.speed_bps)}/s` : ''}
-              </span>
-            </div>
-            <div className="upload-progress-bar">
-              <div
-                style={{
-                  width: `${
-                    prog.files_total > 0
-                      ? Math.min(100, (prog.files_done / prog.files_total) * 100)
-                      : 20
-                  }%`,
-                }}
-              />
-            </div>
-            <div className="row-between">
-              <span className="muted tabular">
-                {prog.files_done} / {prog.files_total}
-              </span>
-              <button
-                type="button"
-                className="button button-danger"
-                onClick={() => void api.cancelActiveJob(prog.job_id)}
-              >
-                Cancel Job
-              </button>
+              <div className={`upload-progress-bar ${isIndeterminate ? 'is-indeterminate' : ''}`}>
+                <div style={{ width: isIndeterminate ? undefined : `${pct}%` }} />
+              </div>
+              <div className="row-between">
+                <span className="muted tabular">
+                  {isIndeterminate
+                    ? 'Checking differences…'
+                    : `${prog.files_done} / ${prog.files_total} files${
+                        prog.bytes_total > 0
+                          ? ` · ${formatBytes(prog.bytes_done)} / ${formatBytes(prog.bytes_total)}`
+                          : ''
+                      }`}
+                </span>
+                <button
+                  type="button"
+                  className="button button-danger"
+                  onClick={() => void api.cancelActiveJob(prog.job_id)}
+                >
+                  Cancel Job
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
 
       <div className="row-between" style={{ marginBottom: 12 }}>
         <SegmentedControl

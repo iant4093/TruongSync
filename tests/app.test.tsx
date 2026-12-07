@@ -380,4 +380,29 @@ describe('TruongSync formatting & UI components', () => {
     );
     expect(screen.getByPlaceholderText('*.lrcat, *.lrdata, *.cosessiondb')).toBeTruthy();
   });
+
+  it('shows SD Import Complete badge and real file/byte progress during post-import cloud sync', () => {
+    useSyncStore.setState({
+      activeNav: 'activity',
+      jobs: [],
+      activeJobs: {
+        'pipe-1': {
+          job_id: 'pipe-1',
+          job_kind: 'pipeline',
+          stage: 'cloud',
+          message: "Uploading 42 / 120 file(s) to 'Raw Photo Backup'…",
+          files_done: 42,
+          files_total: 120,
+          bytes_done: 64 * 1024 * 1024,
+          bytes_total: 128 * 1024 * 1024,
+          speed_bps: 24 * 1024 * 1024,
+        },
+      },
+    });
+
+    render(<App />);
+    expect(screen.getByText('✓ SD Import Complete')).toBeTruthy();
+    expect(screen.getByText(/42 \/ 120 files · 64\.0 MB \/ 128\.0 MB/)).toBeTruthy();
+    expect(screen.getByText('24.0 MB/s')).toBeTruthy();
+  });
 });

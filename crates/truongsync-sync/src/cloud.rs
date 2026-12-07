@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,6 +45,16 @@ pub struct CloudVerifyReport {
     pub duplicate_remote_paths: Vec<String>,
     pub ignored_mac_metadata_count: usize,
     pub pending_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudProgressUpdate {
+    pub message: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub speed_bps: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +294,153 @@ fn run_rclone_cancellable_with_timeout(
 
 fn run_rclone_cancellable(cmd: Command, cancel: &CancellationToken) -> Result<CmdOutput> {
     run_rclone_cancellable_with_timeout(cmd, cancel, None)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RcloneLiveStats {
+    transfers: usize,
+    total_transfers: usize,
+    bytes: u64,
+    total_bytes: u64,
+    speed_bps: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RcloneJsonLogLine {
+    level: Option<String>,
+    msg: Option<String>,
+    stats: Option<RcloneJsonStats>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RcloneJsonStats {
+    #[serde(default)]
+    transfers: usize,
+    #[serde(rename = "totalTransfers", default)]
+    total_transfers: usize,
+    #[serde(default)]
+    bytes: u64,
+    #[serde(rename = "totalBytes", default)]
+    total_bytes: u64,
+    #[serde(default)]
+    speed: f64,
+}
+
+fn parse_rclone_stats_line(line: &str) -> Option<RcloneLiveStats> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let parsed: RcloneJsonLogLine = serde_json::from_str(trimmed).ok()?;
+    let st = parsed.stats?;
+    Some(RcloneLiveStats {
+        transfers: st.transfers,
+        total_transfers: st.total_transfers,
+        bytes: st.bytes,
+        total_bytes: st.total_bytes,
+        speed_bps: if st.speed.is_finite() && st.speed > 0.0 {
+            st.speed.round() as u64
+        } else {
+            0
+        },
+    })
+}
+
+fn run_rclone_with_live_stats<F>(
+    mut cmd: Command,
+    cancel: &CancellationToken,
+    on_stats: F,
+) -> Result<CmdOutput>
+where
+    F: Fn(RcloneLiveStats) + Sync,
+{
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Sync cancelled."));
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("failed to spawn rclone")?;
+    let mut out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+
+    let (status, stdout, stderr) = std::thread::scope(
+        |s| -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+            let out_handle = s.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(ref mut p) = out_pipe {
+                    let _ = p.read_to_end(&mut buf);
+                }
+                buf
+            });
+            let on_stats_ref = &on_stats;
+            let err_handle = s.spawn(move || {
+                let mut err_msgs: Vec<String> = Vec::new();
+                if let Some(p) = err_pipe {
+                    let reader = BufReader::new(p);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(st) = parse_rclone_stats_line(&line) {
+                            on_stats_ref(st);
+                            continue;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(log_line) = serde_json::from_str::<RcloneJsonLogLine>(trimmed) {
+                            let is_err = log_line.level.as_deref().is_some_and(|l| {
+                                l.eq_ignore_ascii_case("error")
+                                    || l.eq_ignore_ascii_case("critical")
+                            });
+                            if is_err {
+                                if let Some(m) = log_line.msg {
+                                    let clean = m.trim();
+                                    if !clean.is_empty() && err_msgs.len() < 20 {
+                                        err_msgs.push(clean.to_string());
+                                    }
+                                }
+                            }
+                        } else if err_msgs.len() < 20 {
+                            err_msgs.push(trimmed.to_string());
+                        }
+                    }
+                }
+                err_msgs.join("; ").into_bytes()
+            });
+
+            let mut poll_ms = 10u64;
+            let status = loop {
+                if cancel.is_cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(anyhow!("Sync cancelled."));
+                }
+                match child.try_wait()? {
+                    Some(st) => break st,
+                    None => {
+                        std::thread::sleep(Duration::from_millis(poll_ms));
+                        poll_ms = match poll_ms {
+                            10 => 25,
+                            25 => 75,
+                            _ => 150,
+                        };
+                    }
+                }
+            };
+
+            let stdout = out_handle.join().unwrap_or_default();
+            let stderr = err_handle.join().unwrap_or_default();
+            Ok((status, stdout, stderr))
+        },
+    )?;
+
+    Ok(CmdOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
 }
 
 fn enforce_private_conf_perms(conf_path: &Path) {
@@ -1555,13 +1712,37 @@ pub fn sync_cloud_profile<F>(
 where
     F: Fn(&str, usize, usize) + Sync,
 {
+    sync_cloud_profile_with_progress(
+        profile,
+        db,
+        settings,
+        managed_conf,
+        restore_mode,
+        cancel,
+        |u| on_progress(&u.message, u.files_done, u.files_total),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sync_cloud_profile_with_progress<F>(
+    profile: &CloudProfile,
+    db: &DbHandle,
+    settings: &AppSettings,
+    managed_conf: &Path,
+    restore_mode: bool,
+    cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<CloudSyncResult>
+where
+    F: Fn(CloudProgressUpdate) + Sync,
+{
     let started = Instant::now();
     let bin = resolve_rclone_binary(settings.rclone_path_override.as_deref()).ok_or_else(|| {
         anyhow!("rclone was not found. Reinstall TruongSync or set its path in Settings.")
     })?;
     if !managed_conf.is_file() {
         return Err(anyhow!(
-            "Google Drive is not connected yet. Connect Google Drive or import rclone.conf first."
+            "Cloud storage is not connected yet. Connect a cloud account or import rclone.conf first."
         ));
     }
     let local_root = Path::new(profile.local_root.trim());
@@ -1574,15 +1755,18 @@ where
     ensure_local_root_for_sync(local_root, restore_mode)?;
 
     let two_way = profile.direction != "push_only";
-    on_progress(
-        if two_way || restore_mode {
-            "Auditing Local ↔ Google Drive…"
+    on_progress(CloudProgressUpdate {
+        message: if two_way || restore_mode {
+            format!("Checking differences for '{}'…", profile.name)
         } else {
-            "Auditing Local → Google Drive…"
+            format!("Scanning new files to upload for '{}'…", profile.name)
         },
-        0,
-        100,
-    );
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        speed_bps: 0,
+    });
     let ctx = verify_cloud_inner(
         profile,
         db,
@@ -1627,11 +1811,14 @@ where
             )
         });
 
-        on_progress(
-            &format!("Updating geotagged photos on Drive (0/{total_bf})…"),
-            0,
-            total_bf,
-        );
+        on_progress(CloudProgressUpdate {
+            message: format!("Updating geotagged photos in cloud (0 / {total_bf})…"),
+            files_done: 0,
+            files_total: total_bf,
+            bytes_done: 0,
+            bytes_total: 0,
+            speed_bps: 0,
+        });
 
         let report_bf_done = || {
             let done_now = bf_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1641,11 +1828,16 @@ where
             {
                 gate.0 = Instant::now();
                 gate.1 = done_now;
-                on_progress(
-                    &format!("Updating geotagged photo on Drive ({done_now}/{total_bf})…"),
-                    done_now,
-                    total_bf,
-                );
+                on_progress(CloudProgressUpdate {
+                    message: format!(
+                        "Updating geotagged photos in cloud ({done_now} / {total_bf})…"
+                    ),
+                    files_done: done_now,
+                    files_total: total_bf,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    speed_bps: 0,
+                });
             }
         };
 
@@ -1825,14 +2017,19 @@ where
     let mut downloaded_count = 0usize;
     let mut download_failed = 0usize;
     if !download_list.is_empty() {
-        on_progress(
-            &format!(
-                "Downloading {} file(s) from Google Drive…",
-                download_list.len()
+        let dl_total_files = download_list.len();
+        let dl_total_bytes: u64 = download_list.iter().filter_map(|i| i.remote_bytes).sum();
+        on_progress(CloudProgressUpdate {
+            message: format!(
+                "Downloading 0 / {dl_total_files} file(s) from '{}'…",
+                profile.name
             ),
-            1,
-            2,
-        );
+            files_done: 0,
+            files_total: dl_total_files,
+            bytes_done: 0,
+            bytes_total: dl_total_bytes,
+            speed_bps: 0,
+        });
         // Partition newline-containing paths (unsafe for --files-from-raw) into single copyto calls,
         // and reject any destination path traversing an existing local directory symlink!
         let mut batch_dl: Vec<(&SyncDiffItem, &str)> = Vec::new();
@@ -1900,8 +2097,31 @@ where
             if let Some(ref bw) = bwlimit {
                 cmd.args(["--bwlimit", bw]);
             }
+            cmd.args(["--use-json-log", "--stats=1s", "--stats-log-level=NOTICE"]);
             cmd.arg("--").arg(&remote).arg(local_root);
-            let out = match run_rclone_cancellable(cmd, cancel) {
+            let dl_batch_total = batch_dl.len();
+            let dl_batch_bytes: u64 = batch_dl.iter().filter_map(|(i, _)| i.remote_bytes).sum();
+            let out = match run_rclone_with_live_stats(cmd, cancel, |st| {
+                let total_f = st.total_transfers.max(dl_batch_total);
+                let done_f = st.transfers.min(total_f);
+                let total_b = st.total_bytes.max(dl_batch_bytes);
+                let done_b = if total_b > 0 {
+                    st.bytes.min(total_b)
+                } else {
+                    st.bytes
+                };
+                on_progress(CloudProgressUpdate {
+                    message: format!(
+                        "Downloading {done_f} / {total_f} file(s) from '{}'…",
+                        profile.name
+                    ),
+                    files_done: done_f,
+                    files_total: total_f,
+                    bytes_done: done_b,
+                    bytes_total: total_b,
+                    speed_bps: st.speed_bps,
+                });
+            }) {
                 Ok(o) => o,
                 Err(e) => {
                     cleanup_cancelled_cloud_parts(local_root, &all_dl_raws);
@@ -2022,18 +2242,27 @@ where
         return Err(anyhow!("Sync cancelled."));
     }
 
-    // Step 2: Pass 2 (Local -> Drive) scoped strictly to `missing_on_remote` using raw local paths
+    // Step 2: Pass 2 (Local -> Cloud) scoped strictly to `missing_on_remote` using raw local paths
     let mut uploaded_count = 0usize;
     let mut upload_failed = 0usize;
     if !restore_mode && !report.missing_on_remote.is_empty() {
-        on_progress(
-            &format!(
-                "Uploading {} file(s) to Google Drive…",
-                report.missing_on_remote.len()
+        let ul_total_files = report.missing_on_remote.len();
+        let ul_total_bytes: u64 = report
+            .missing_on_remote
+            .iter()
+            .filter_map(|i| i.local_bytes)
+            .sum();
+        on_progress(CloudProgressUpdate {
+            message: format!(
+                "Uploading 0 / {ul_total_files} file(s) to '{}'…",
+                profile.name
             ),
-            2,
-            2,
-        );
+            files_done: 0,
+            files_total: ul_total_files,
+            bytes_done: 0,
+            bytes_total: ul_total_bytes,
+            speed_bps: 0,
+        });
         let mut batch_ul: Vec<(&SyncDiffItem, &LocalFileMeta)> = Vec::new();
         let mut single_ul: Vec<(&SyncDiffItem, &LocalFileMeta)> = Vec::new();
         for item in &report.missing_on_remote {
@@ -2085,8 +2314,31 @@ where
             if let Some(ref bw) = bwlimit {
                 cmd.args(["--bwlimit", bw]);
             }
+            cmd.args(["--use-json-log", "--stats=1s", "--stats-log-level=NOTICE"]);
             cmd.arg("--").arg(local_root).arg(&remote);
-            let out = run_rclone_cancellable(cmd, cancel)?;
+            let ul_batch_total = batch_ul.len();
+            let ul_batch_bytes: u64 = batch_ul.iter().map(|(_, m)| m.size).sum();
+            let out = run_rclone_with_live_stats(cmd, cancel, |st| {
+                let total_f = st.total_transfers.max(ul_batch_total);
+                let done_f = st.transfers.min(total_f);
+                let total_b = st.total_bytes.max(ul_batch_bytes);
+                let done_b = if total_b > 0 {
+                    st.bytes.min(total_b)
+                } else {
+                    st.bytes
+                };
+                on_progress(CloudProgressUpdate {
+                    message: format!(
+                        "Uploading {done_f} / {total_f} file(s) to '{}'…",
+                        profile.name
+                    ),
+                    files_done: done_f,
+                    files_total: total_f,
+                    bytes_done: done_b,
+                    bytes_total: total_b,
+                    speed_bps: st.speed_bps,
+                });
+            })?;
             if !out.success {
                 batch_ok = false;
                 upload_failed += batch_ul.len();
@@ -2303,5 +2555,20 @@ mod tests {
         let single_note = format_cross_path_duplicate_note(&matches[1..]);
         assert!(single_note.contains("2026/Hikes/Bald Mountain 11-01/RAW/IMG_0001.CR3"));
         assert!(!single_note.contains("+"));
+    }
+
+    #[test]
+    fn parse_rclone_stats_line_extracts_live_progress() {
+        let line = r#"{"time":"2026-12-06T18:54:38Z","level":"notice","msg":"stats","stats":{"bytes":67108864,"totalBytes":134217728,"transfers":42,"totalTransfers":120,"speed":25165824.4}}"#;
+        let parsed = parse_rclone_stats_line(line).expect("should parse stats JSON");
+        assert_eq!(parsed.transfers, 42);
+        assert_eq!(parsed.total_transfers, 120);
+        assert_eq!(parsed.bytes, 67_108_864);
+        assert_eq!(parsed.total_bytes, 134_217_728);
+        assert_eq!(parsed.speed_bps, 25_165_824);
+
+        let non_stats = r#"{"level":"notice","msg":"Config loaded"}"#;
+        assert!(parse_rclone_stats_line(non_stats).is_none());
+        assert!(parse_rclone_stats_line("plain stderr text").is_none());
     }
 }

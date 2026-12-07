@@ -141,6 +141,18 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
           listen<{ profile_name: string; volume_label: string }>('backup-drive-connected', (ev) => {
             notifyInfo(`Backup drive connected: ${ev.payload.volume_label} (${ev.payload.profile_name})`);
           }),
+          listen<{
+            files_transferred: number;
+            files_skipped: number;
+            is_move: boolean;
+            next_stage: string;
+          }>('import-stage-complete', (ev) => {
+            const { files_transferred, is_move, next_stage } = ev.payload;
+            const verb = is_move ? 'moved' : 'copied';
+            notifySuccess(
+              `SD card import complete (${files_transferred} file${files_transferred === 1 ? '' : 's'} ${verb}). Starting ${next_stage}…`,
+            );
+          }),
           listen('profiles-updated', () => {
             void get().refreshProfiles();
           }),
@@ -280,7 +292,23 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
     try {
       const jobs = await api.listJobs(100);
       if (seq === jobsSeq) {
-        set({ jobs });
+        set((state) => {
+          const finishedIds = new Set(
+            jobs.filter((j) => j.status !== 'running').map((j) => j.id),
+          );
+          let pruned = false;
+          const nextActive = { ...state.activeJobs };
+          for (const id of Object.keys(nextActive)) {
+            if (finishedIds.has(id)) {
+              delete nextActive[id];
+              pruned = true;
+            }
+          }
+          if (pruned) {
+            return { jobs, activeJobs: nextActive, activeProgress: latestProgress(nextActive) };
+          }
+          return { jobs };
+        });
       }
     } catch {
       // ignore

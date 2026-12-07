@@ -28,8 +28,8 @@ use truongsync_ingest::transfer::{
 use truongsync_ingest::volumes::{eject_volume, list_mounted_volumes, DetectedVolume};
 use truongsync_sync::cloud::{
     check_rclone, connect_cloud_oauth, import_rclone_config, list_rclone_remotes,
-    sync_cloud_profile, validate_rclone_remote_name, verify_cloud_profile_cancellable,
-    CloudSyncResult, CloudVerifyReport,
+    sync_cloud_profile_with_progress, validate_rclone_remote_name,
+    verify_cloud_profile_cancellable, CloudSyncResult, CloudVerifyReport,
 };
 use truongsync_sync::external::{
     sync_external_profile, verify_external_profile_cancellable, ExternalSyncResult,
@@ -549,26 +549,26 @@ async fn run_locked_cloud_sync_background_inner(
             });
             let app_p = app_clone.clone();
             let jid_p = job_id.clone().unwrap_or_else(|| format!("bg-cloud:{pid}"));
-            let res = sync_cloud_profile(
+            let res = sync_cloud_profile_with_progress(
                 &profile,
                 &db,
                 &settings,
                 &paths.rclone_config_path,
                 restore_mode,
                 &cancel,
-                move |msg, done, total| {
+                move |u| {
                     let _ = app_p.emit(
                         "job-progress",
                         JobProgressEvent {
                             job_id: jid_p.clone(),
                             job_kind: "cloud".into(),
                             stage: "cloud".into(),
-                            message: msg.to_string(),
-                            files_done: done,
-                            files_total: total,
-                            bytes_done: 0,
-                            bytes_total: 0,
-                            speed_bps: 0,
+                            message: u.message,
+                            files_done: u.files_done,
+                            files_total: u.files_total,
+                            bytes_done: u.bytes_done,
+                            bytes_total: u.bytes_total,
+                            speed_bps: u.speed_bps,
                         },
                     );
                 },
@@ -1428,6 +1428,37 @@ pub async fn run_import_pipeline(
             let _ = db.add_job_item(&job_id, "import", src, None, "failed", 0, Some(msg));
         }
 
+        // Notify the UI immediately once SD card transfer finishes if post-import stages will run,
+        // so the user knows the SD card transfer is complete before Cloud/External sync starts.
+        let has_post_stages = !cancel.is_cancelled()
+            && import_res.files_failed == 0
+            && ((req.geotag_enabled
+                && !req.gpx_files.is_empty()
+                && !import_res.dest_photo_paths.is_empty())
+                || !req.cloud_profile_ids.is_empty()
+                || !req.external_profile_ids.is_empty());
+        if has_post_stages {
+            let next_stage = if req.geotag_enabled
+                && !req.gpx_files.is_empty()
+                && !import_res.dest_photo_paths.is_empty()
+            {
+                "GPS tagging"
+            } else if !req.cloud_profile_ids.is_empty() {
+                "Cloud Backup"
+            } else {
+                "External Drive Backup"
+            };
+            let _ = app.emit(
+                "import-stage-complete",
+                serde_json::json!({
+                    "files_transferred": import_res.files_moved,
+                    "files_skipped": import_res.files_skipped,
+                    "is_move": req.is_move,
+                    "next_stage": next_stage,
+                }),
+            );
+        }
+
         let mut notes = Vec::new();
         let mut stage_errors = 0usize;
         let mut geotag_res: Option<GeotagExecutionResult> = None;
@@ -1615,26 +1646,26 @@ pub async fn run_import_pipeline(
                         );
                         let app_c = app.clone();
                         let jid_c = job_id.clone();
-                        match sync_cloud_profile(
+                        match sync_cloud_profile_with_progress(
                             &profile,
                             &db,
                             &settings,
                             &paths.rclone_config_path,
                             false,
                             &cancel,
-                            move |msg, done, total| {
+                            move |u| {
                                 let _ = app_c.emit(
                                     "job-progress",
                                     JobProgressEvent {
                                         job_id: jid_c.clone(),
                                         job_kind: "pipeline".into(),
                                         stage: "cloud".into(),
-                                        message: msg.to_string(),
-                                        files_done: done,
-                                        files_total: total,
-                                        bytes_done: 0,
-                                        bytes_total: 0,
-                                        speed_bps: 0,
+                                        message: u.message,
+                                        files_done: u.files_done,
+                                        files_total: u.files_total,
+                                        bytes_done: u.bytes_done,
+                                        bytes_total: u.bytes_total,
+                                        speed_bps: u.speed_bps,
                                     },
                                 );
                             },
@@ -2290,26 +2321,26 @@ pub async fn sync_cloud_cmd(
         let app_p = app.clone();
         let jid_p = job_id.clone();
 
-        let out = sync_cloud_profile(
+        let out = sync_cloud_profile_with_progress(
             &profile,
             &db,
             &settings,
             &conf,
             restore_mode,
             &cancel,
-            move |msg, done, total| {
+            move |u| {
                 let _ = app_p.emit(
                     "job-progress",
                     JobProgressEvent {
                         job_id: jid_p.clone(),
                         job_kind: "cloud".into(),
                         stage: "cloud".into(),
-                        message: msg.to_string(),
-                        files_done: done,
-                        files_total: total,
-                        bytes_done: 0,
-                        bytes_total: 0,
-                        speed_bps: 0,
+                        message: u.message,
+                        files_done: u.files_done,
+                        files_total: u.files_total,
+                        bytes_done: u.bytes_done,
+                        bytes_total: u.bytes_total,
+                        speed_bps: u.speed_bps,
                     },
                 );
             },
