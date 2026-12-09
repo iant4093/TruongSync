@@ -267,8 +267,17 @@ fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
     let cancel = CancellationToken::new();
     let res = write_geotags_batch(&items, None, true, &cancel, |_, _, _| {}).unwrap();
     assert_eq!(res.tagged_count, 1);
-    assert_eq!(res.skipped_count, 1);
-    assert_eq!(res.failed_count, 0);
+    // A Matched item refused by the safety allowlist is a failure with a
+    // reason (not a benign skip) so the user learns why it was not tagged.
+    assert_eq!(res.skipped_count, 0);
+    assert_eq!(res.failed_count, 1);
+    assert!(
+        res.failures
+            .iter()
+            .any(|(p, msg)| p.ends_with("FAKE_VIDEO.MP4") && msg.contains("Refused")),
+        "expected a Refused failure for the MP4, got {:?}",
+        res.failures
+    );
     assert_eq!(
         std::fs::read(&mp4_path).unwrap(),
         b"do-not-touch-video-bytes"
