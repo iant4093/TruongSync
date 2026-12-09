@@ -36,9 +36,17 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
   confirm: null,
   push: (item) => {
     const id = nextId++;
-    set((s) => ({
-      toasts: [...s.toasts, { ...item, tone: item.tone ?? 'info', id }].slice(-3),
-    }));
+    set((s) => {
+      const next = [...s.toasts, { ...item, tone: item.tone ?? 'info', id }];
+      // Cap at 3, but evict the oldest NON-error first so an error toast is
+      // never silently dropped by a burst of info/success toasts.
+      while (next.length > 3) {
+        const idx = next.findIndex((t) => t.tone !== 'error');
+        if (idx >= 0) next.splice(idx, 1);
+        else next.shift();
+      }
+      return { toasts: next };
+    });
     return id;
   },
   dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
@@ -59,7 +67,22 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
   },
 }));
 
-const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const errText = (err: unknown): string => {
+  if (err instanceof Error) {
+    const cause = (err as Error & { cause?: unknown }).cause;
+    return cause !== undefined ? `${err.message} (${errText(cause)})` : err.message;
+  }
+  if (err && typeof err === 'object') {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg) return msg;
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+  return String(err);
+};
 
 export const notifyInfo = (message: string) =>
   useFeedback.getState().push({ message, tone: 'info' });

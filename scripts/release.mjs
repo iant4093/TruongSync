@@ -126,8 +126,8 @@ for (const sub of ['macos', 'nsis', 'msi', 'appimage']) {
   }
 }
 if (!archives.length) {
-  console.warn('[release] No signed updater archives found (is createUpdaterArtifacts enabled?)');
-  process.exit(0);
+  console.error('[release] No signed updater archives found (is createUpdaterArtifacts enabled?) — failing the release build.');
+  process.exit(1);
 }
 // Prefer newest archive matching the built version (NSIS on Windows, never MSI).
 archives.sort((a, b) => b.mtimeMs - a.mtimeMs);

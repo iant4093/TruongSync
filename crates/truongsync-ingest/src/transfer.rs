@@ -136,6 +136,10 @@ pub struct ImportExecutionResult {
     /// so inline geotagging can record `intentional_updates` for safe Drive backfill replacement.
     pub skipped_duplicate_photo_paths: Vec<String>,
     pub failures: Vec<(String, String)>,
+    /// Non-fatal per-file warnings (e.g. Coolpix conversion degraded because
+    /// its companion JPEG was unreadable). Files still counted as transferred.
+    #[serde(default)]
+    pub warnings: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,29 +154,41 @@ pub struct TransferProgress {
 
 pub fn classify_extension(path: &Path, settings: &AppSettings) -> Option<MediaKind> {
     let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    // Settings entries may be hand-edited with leading dots/whitespace (" .CR3"):
+    // normalize before comparing so they cannot silently exclude whole types.
+    let list_contains = |list: &[String]| {
+        list.iter().any(|e| {
+            e.trim()
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case(ext.as_str())
+        })
+    };
     // Always check video extensions FIRST so misconfigured settings can never classify a video as a photo.
-    if HARDCODED_VIDEO_EXTS.contains(&ext.as_str())
-        || settings
-            .video_extensions
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(&ext))
-    {
+    if HARDCODED_VIDEO_EXTS.contains(&ext.as_str()) || list_contains(&settings.video_extensions) {
         Some(MediaKind::Video)
-    } else if settings
-        .raw_extensions
-        .iter()
-        .any(|e| e.eq_ignore_ascii_case(&ext))
-    {
+    } else if list_contains(&settings.raw_extensions) {
         Some(MediaKind::Raw)
-    } else if settings
-        .jpeg_extensions
-        .iter()
-        .any(|e| e.eq_ignore_ascii_case(&ext))
-    {
+    } else if list_contains(&settings.jpeg_extensions) {
         Some(MediaKind::Jpeg)
     } else {
         None
     }
+}
+
+/// Rejects unset-clock sentinels and implausible EXIF years so a dead camera
+/// battery cannot file a whole shoot under year 1 / 2000.
+fn plausible_capture_datetime(naive: &NaiveDateTime) -> bool {
+    use chrono::{Datelike, Timelike};
+    let y = naive.year();
+    if !(1980..=2100).contains(&y) {
+        return false;
+    }
+    !(y == 2000
+        && naive.month() == 1
+        && naive.day() == 1
+        && naive.hour() == 0
+        && naive.minute() == 0
+        && naive.second() == 0)
 }
 
 fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
@@ -196,12 +212,18 @@ pub fn resolve_local_naive_to_utc(naive: NaiveDateTime) -> DateTime<Utc> {
             return fixed.with_timezone(&Utc);
         }
     }
-    let now_off = *Local::now().offset();
-    naive
-        .and_local_timezone(now_off)
-        .earliest()
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|| Utc.from_utc_datetime(&naive))
+    // Exotic >1h gaps (date-line jumps): probe offsets from valid local times
+    // bracketing the naive value instead of today's offset.
+    for delta_h in [-48i64, -24, 24, 48, -2, 2] {
+        let probe = naive + chrono::Duration::hours(delta_h);
+        if let Some(local_dt) = Local.from_local_datetime(&probe).earliest() {
+            let off = *local_dt.offset();
+            if let Some(fixed) = naive.and_local_timezone(off).earliest() {
+                return fixed.with_timezone(&Utc);
+            }
+        }
+    }
+    Utc.from_utc_datetime(&naive)
 }
 
 fn read_capture_timestamp_with_parser(
@@ -242,14 +264,13 @@ fn read_video_capture_time(
     path: &Path,
     parser: &mut MediaParser,
 ) -> Option<(NaiveDate, DateTime<Utc>)> {
-    use chrono::Datelike;
     let ms = MediaSource::open(path).ok()?;
     let info: nom_exif::TrackInfo = parser.parse_track(ms).ok()?;
     let val = info.get(nom_exif::TrackInfoTag::CreateDate)?;
     match val {
         EntryValue::DateTime(dt) => {
             // Reject zero-epoch MP4 mvhd sentinel timestamps (1904-01-01) so we fall back to mtime.
-            if dt.year() < 1970 {
+            if !plausible_capture_datetime(&dt.naive_local()) {
                 return None;
             }
             // Per ISO 14496-12, raw `mvhd` creation_time is UTC (+00:00) without local TZ;
@@ -262,7 +283,7 @@ fn read_video_capture_time(
             Some((local_date, dt.with_timezone(&Utc)))
         }
         EntryValue::NaiveDateTime(naive) => {
-            if naive.year() < 1970 {
+            if !plausible_capture_datetime(naive) {
                 return None;
             }
             Some((naive.date(), resolve_local_naive_to_utc(*naive)))
@@ -284,7 +305,7 @@ fn read_exif_capture_metadata(
     };
     let exif: Exif = iter.into();
 
-    let camera_model = exif.get(ExifTag::Model).and_then(|v| {
+    let clean_text = |v: &EntryValue| -> Option<String> {
         let s = match v {
             EntryValue::Text(t) => t.as_str(),
             _ => return None,
@@ -295,7 +316,11 @@ fn read_exif_capture_metadata(
         } else {
             Some(clean.to_string())
         }
-    });
+    };
+    let camera_model = exif
+        .get(ExifTag::Model)
+        .and_then(&clean_text)
+        .or_else(|| exif.get(ExifTag::Make).and_then(&clean_text));
 
     let offset_for = |tag: ExifTag| -> Option<FixedOffset> {
         let candidates: &[ExifTag] = match tag {
@@ -325,12 +350,18 @@ fn read_exif_capture_metadata(
             match val {
                 // Preserve the camera's local date (not host timezone date!) so travel shoots never split across days
                 EntryValue::DateTime(dt) => {
+                    if !plausible_capture_datetime(&dt.naive_local()) {
+                        continue;
+                    }
                     return (
                         Some((dt.date_naive(), dt.with_timezone(&Utc))),
                         camera_model,
-                    )
+                    );
                 }
                 EntryValue::NaiveDateTime(naive) => {
+                    if !plausible_capture_datetime(naive) {
+                        continue;
+                    }
                     if let Some(off) = explicit_offset {
                         if let Some(fixed) = naive.and_local_timezone(off).single() {
                             return (
@@ -350,6 +381,9 @@ fn read_exif_capture_metadata(
                         .trim_matches(|c: char| c.is_whitespace() || c == '\0')
                         .trim_matches('"');
                     if let Ok(dt) = DateTime::parse_from_rfc3339(clean) {
+                        if !plausible_capture_datetime(&dt.naive_local()) {
+                            continue;
+                        }
                         return (
                             Some((dt.date_naive(), dt.with_timezone(&Utc))),
                             camera_model,
@@ -358,6 +392,9 @@ fn read_exif_capture_metadata(
                     if let Ok(naive) = NaiveDateTime::parse_from_str(clean, "%Y:%m:%d %H:%M:%S")
                         .or_else(|_| NaiveDateTime::parse_from_str(clean, "%Y-%m-%d %H:%M:%S"))
                     {
+                        if !plausible_capture_datetime(&naive) {
+                            continue;
+                        }
                         if let Some(off) = explicit_offset {
                             if let Some(fixed) = naive.and_local_timezone(off).single() {
                                 return (
@@ -429,6 +466,13 @@ pub fn scan_media_source_cancellable(
                 walk_errors.push(format!("{p}: {err}"));
             }
             Ok(entry) => {
+                if entry.path_is_symlink() {
+                    walk_errors.push(format!(
+                        "{}: skipped symlink (scan the target folder directly to include it)",
+                        entry.path().display()
+                    ));
+                    continue;
+                }
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -485,17 +529,19 @@ pub fn scan_media_source_cancellable(
                     None => match std::fs::metadata(path) {
                         Ok(m) => m,
                         Err(_) => {
-                            if !*require_coolpix {
-                                unreadable.lock().push(path.to_string_lossy().to_string());
-                            }
+                            unreadable.lock().push(path.to_string_lossy().to_string());
                             return None;
                         }
                     },
                 };
+                if cancel.is_cancelled() {
+                    return None;
+                }
                 if File::open(path).is_err() {
-                    if !*require_coolpix {
-                        unreadable.lock().push(path.to_string_lossy().to_string());
-                    }
+                    unreadable.lock().push(path.to_string_lossy().to_string());
+                    return None;
+                }
+                if cancel.is_cancelled() {
                     return None;
                 }
                 let size = meta.len();
@@ -506,6 +552,11 @@ pub fn scan_media_source_cancellable(
                     None
                 };
                 if *require_coolpix && coolpix_info.is_none() {
+                    // A zero-byte `.RAW` is a truncated capture, not an unrelated
+                    // file: surface it instead of silently vanishing.
+                    if size == 0 {
+                        unreadable.lock().push(path.to_string_lossy().to_string());
+                    }
                     return None;
                 }
 
@@ -589,11 +640,26 @@ pub fn scan_media_source_cancellable(
             MediaKind::Video => video_count += 1,
         }
         if let Some(ref ts) = f.captured_at_utc {
-            if earliest.as_ref().is_none_or(|e| ts < e) {
-                earliest = Some(ts.clone());
-            }
-            if latest.as_ref().is_none_or(|l| ts > l) {
-                latest = Some(ts.clone());
+            if !f.suspicious_zero_bytes {
+                let ts_dt = DateTime::parse_from_rfc3339(ts).ok();
+                let is_earlier = match (&earliest, &ts_dt) {
+                    (Some(e), Some(t)) => DateTime::parse_from_rfc3339(e)
+                        .map(|e_dt| *t < e_dt)
+                        .unwrap_or_else(|_| ts < e),
+                    _ => earliest.as_ref().is_none_or(|e| ts < e),
+                };
+                if is_earlier {
+                    earliest = Some(ts.clone());
+                }
+                let is_later = match (&latest, &ts_dt) {
+                    (Some(l), Some(t)) => DateTime::parse_from_rfc3339(l)
+                        .map(|l_dt| *t > l_dt)
+                        .unwrap_or_else(|_| ts > l),
+                    _ => latest.as_ref().is_none_or(|l| ts > l),
+                };
+                if is_later {
+                    latest = Some(ts.clone());
+                }
             }
         }
         let g = groups
@@ -638,26 +704,70 @@ pub fn run_preflight_checks(
     dest_root: &Path,
     is_move: bool,
 ) -> PreflightReport {
+    run_preflight_checks_inner(scan, dest_root, is_move, None, true)
+}
+
+/// Preflight with the writable-probe file: the standalone preview command must
+/// not write probe files into arbitrary frontend-supplied directories.
+pub fn run_preflight_checks_no_probe(
+    scan: &CardScanResult,
+    dest_root: &Path,
+    is_move: bool,
+) -> PreflightReport {
+    run_preflight_checks_inner(scan, dest_root, is_move, None, false)
+}
+
+/// Plan-based preflight: required space comes from the actual import plan
+/// (selected dates only, conversion-aware sizes), not the whole scan.
+pub fn run_preflight_checks_for_plan(
+    scan: &CardScanResult,
+    plan: &[ImportPlanItem],
+    dest_root: &Path,
+    is_move: bool,
+) -> PreflightReport {
+    let required: u64 = plan
+        .iter()
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    run_preflight_checks_inner(scan, dest_root, is_move, Some(required), true)
+}
+
+fn run_preflight_checks_inner(
+    scan: &CardScanResult,
+    dest_root: &Path,
+    is_move: bool,
+    required_override: Option<u64>,
+    probe_writable: bool,
+) -> PreflightReport {
     let source = Path::new(&scan.source_root);
     let source_readable = source.exists() && std::fs::read_dir(source).is_ok();
     let source_writable = if !source_readable {
         false
     } else if !is_move {
         !is_filesystem_readonly(source).unwrap_or(false)
-    } else {
+    } else if probe_writable {
         check_source_writable_for_move(source)
+    } else if is_filesystem_readonly(source) == Some(true) {
+        false
+    } else {
+        // No-probe preview: writability is unverified, but only a positive
+        // read-only signal blocks here; the real pipeline probes for real.
+        !is_filesystem_readonly(source).unwrap_or(false)
     };
 
-    let required_bytes: u64 = scan
-        .files
-        .iter()
-        .map(|f| {
-            f.estimated_dng_bytes
-                .unwrap_or(f.size_bytes)
-                .max(f.size_bytes)
-        })
-        .sum::<u64>()
-        .max(scan.total_bytes);
+    let required_bytes: u64 = match required_override {
+        Some(r) => r,
+        None => scan
+            .files
+            .iter()
+            .fold(0u64, |acc, f| {
+                acc.saturating_add(
+                    f.estimated_dng_bytes
+                        .unwrap_or(f.size_bytes)
+                        .max(f.size_bytes),
+                )
+            })
+            .max(scan.total_bytes),
+    };
     let safety_buffer_bytes = (required_bytes / 20).clamp(1_073_741_824, 10_737_418_240);
     let dest_trimmed = dest_root.to_string_lossy().trim().to_string();
     let dest_path = PathBuf::from(&dest_trimmed);
@@ -750,18 +860,91 @@ fn check_source_writable_for_move(dir: &Path) -> bool {
     if is_filesystem_readonly(dir) == Some(true) {
         return false;
     }
-    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(".truongsync_probe_{}_{}", std::process::id(), seq));
-    // Create a 0-byte file (no write_all) and treat StorageFull as writable so 100%-full SD cards work!
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(f) => {
-            drop(f);
-            let _ = std::fs::remove_file(&probe);
-            true
+    // Retry on AlreadyExists (stale probe from a crashed run / pid reuse):
+    // a leftover probe must not falsely report the card write-protected.
+    for _ in 0..3 {
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".truongsync_probe_{}_{}", std::process::id(), seq));
+        // Create a 0-byte file (no write_all) and treat StorageFull as writable so 100%-full SD cards work!
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(f) => {
+                drop(f);
+                for _ in 0..3 {
+                    if std::fs::remove_file(&probe).is_ok() || !probe.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                return true;
+            }
+            Err(e) if e.kind() == ErrorKind::StorageFull => return true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
         }
-        Err(e) if e.kind() == ErrorKind::StorageFull => true,
-        Err(_) => false,
     }
+    false
+}
+
+/// Lexically absolutized, dot-resolved path components for overlap checks
+/// (no filesystem access; case-folded on Windows).
+fn normalized_abs_components(p: &Path) -> Vec<String> {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    };
+    let mut out: Vec<String> = Vec::new();
+    for comp in abs.components() {
+        use std::path::Component;
+        match comp {
+            Component::RootDir => out.push("/".into()),
+            Component::Prefix(prefix) => {
+                out.push(prefix.as_os_str().to_string_lossy().into_owned())
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => {
+                let v = s.to_string_lossy().into_owned();
+                #[cfg(windows)]
+                out.push(v.to_lowercase());
+                #[cfg(not(windows))]
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = normalized_abs_components(a);
+    let cb = normalized_abs_components(b);
+    let (short, long) = if ca.len() <= cb.len() {
+        (&ca, &cb)
+    } else {
+        (&cb, &ca)
+    };
+    long.iter().take(short.len()).eq(short.iter())
+}
+
+fn suffix_dest_path(dest: &str, n: usize) -> String {
+    let p = Path::new(dest);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let parent = p.parent().map(|x| x.to_path_buf()).unwrap_or_default();
+    parent
+        .join(format!("{stem}_{n}{ext}"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Builds the full dry-run import plan mapping each scanned file to its final destination path.
@@ -815,6 +998,40 @@ pub fn build_import_plan_with_options(
     }
     if assignments.is_empty() {
         return Err(anyhow!("At least one shoot assignment is required."));
+    }
+    // Destination must not be inside (or contain) the source tree: copies would
+    // land back in the scanned tree and be re-imported forever.
+    let source_root = Path::new(&scan.source_root);
+    if paths_overlap(source_root, dest_root) {
+        return Err(anyhow!(
+            "Destination library root must not overlap the source folder ({}); choose a folder outside the card/source tree.",
+            source_root.display()
+        ));
+    }
+    // Assignment dates must parse and exist in this scan (typo dates must not
+    // silently drop files).
+    let scan_dates: std::collections::HashSet<&str> =
+        scan.date_groups.iter().map(|g| g.date.as_str()).collect();
+    for a in assignments {
+        for d in &a.dates {
+            let trimmed = d.trim();
+            if NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_err() {
+                return Err(anyhow!(
+                    "Shoot assignment date '{trimmed}' is not a valid YYYY-MM-DD date."
+                ));
+            }
+            if !scan_dates.contains(trimmed) {
+                return Err(anyhow!(
+                    "Shoot assignment date '{trimmed}' does not exist in the scanned card."
+                ));
+            }
+        }
+        let fd = a.folder_date.trim();
+        if !fd.is_empty() && NaiveDate::parse_from_str(fd, "%Y-%m-%d").is_err() {
+            return Err(anyhow!(
+                "Shoot assignment folder date '{fd}' is not a valid YYYY-MM-DD date."
+            ));
+        }
     }
     // Validate no duplicate/overlapping date assignments
     let has_catch_all = assignments.iter().any(|a| a.dates.is_empty());
@@ -875,6 +1092,16 @@ pub fn build_import_plan_with_options(
         };
         let dest_dir = resolve_destination_dir(&ctx);
         let shoot_root = resolve_shoot_root_dir(&ctx);
+        for comp in dest_dir.components() {
+            if let std::path::Component::Normal(s) = comp {
+                if s.len() > 255 {
+                    return Err(anyhow!(
+                        "Destination folder segment '{}' exceeds the 255-byte filesystem limit; shorten the shoot name, category, or template.",
+                        s.to_string_lossy()
+                    ));
+                }
+            }
+        }
         let will_convert_coolpix = f.is_coolpix_raw && convert_coolpix_to_dng;
         let final_filename = if will_convert_coolpix {
             coolpix_dng_filename(&safe_filename)
@@ -901,8 +1128,74 @@ pub fn build_import_plan_with_options(
             },
         });
     }
+    if items.is_empty() && !scan.files.is_empty() {
+        return Err(anyhow!(
+            "No scanned files match the shoot assignments ({} files on the card would be skipped).",
+            scan.files.len()
+        ));
+    }
+    // Deterministically de-duplicate planned destinations in scan order.
+    // A Coolpix RAW (.DNG) and its companion JPG sharing a stem get the same
+    // suffix so the pair keeps matching stems.
+    {
+        use std::collections::HashMap;
+        let dest_key = |d: &str| -> String {
+            #[cfg(windows)]
+            {
+                d.to_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                d.to_string()
+            }
+        };
+        let stem_key = |d: &str| -> String {
+            let p = Path::new(d);
+            let parent = p
+                .parent()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            #[cfg(windows)]
+            {
+                format!("{}|{}", parent.to_lowercase(), stem.to_lowercase())
+            }
+            #[cfg(not(windows))]
+            {
+                format!("{parent}|{stem}")
+            }
+        };
+        let mut seen_dest: HashMap<String, ()> = HashMap::new();
+        // Stem group -> last suffix assigned to a duplicate in that group.
+        // The first occurrence stays canonical; later duplicates (and their
+        // same-stem pair partners, e.g. Coolpix DNG + companion JPG) share
+        // the suffix so pairs keep matching stems.
+        let mut stem_assigned: HashMap<String, usize> = HashMap::new();
+        for item in items.iter_mut() {
+            let orig_dest = item.dest_path.clone();
+            let dkey = dest_key(&orig_dest);
+            let skey = stem_key(&orig_dest);
+            if seen_dest.contains_key(&dkey) {
+                let n = stem_assigned.get(&skey).copied().unwrap_or(0) + 1;
+                stem_assigned.insert(skey, n);
+                item.dest_path = suffix_dest_path(&orig_dest, n);
+                seen_dest.insert(dest_key(&item.dest_path), ());
+            } else if let Some(n) = stem_assigned.get(&skey).copied() {
+                item.dest_path = suffix_dest_path(&orig_dest, n);
+                seen_dest.insert(dest_key(&item.dest_path), ());
+            } else {
+                seen_dest.insert(dkey, ());
+            }
+        }
+    }
     Ok(items)
 }
+
+/// (src, dst, expect_companion, expected_dst_size, dst_is_duplicate_of_src)
+type PendingUnlink = (PathBuf, PathBuf, bool, u64, bool);
 
 /// Executes a multithreaded two-phase verified move (or copy) across `plan`.
 /// Uses per-transfer unique `.truongsync.part` files with RAII cleanup, shared destination
@@ -922,7 +1215,9 @@ where
 {
     let started = Instant::now();
     let files_total = plan.len();
-    let bytes_total: u64 = plan.iter().map(|p| p.size_bytes).sum();
+    let bytes_total: u64 = plan
+        .iter()
+        .fold(0u64, |acc, p| acc.saturating_add(p.size_bytes));
 
     let unique_dirs: HashSet<PathBuf> = plan
         .iter()
@@ -940,6 +1235,7 @@ where
     let bytes_done = Arc::new(AtomicU64::new(0));
     let bytes_moved = Arc::new(AtomicU64::new(0));
     let failures: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let warnings: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let dest_photos: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let dup_photos: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let shoot_roots_set: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -955,13 +1251,22 @@ where
 
     // Collect companion JPEG source paths referenced by Coolpix RAW->DNG items so Move mode
     // defers unlinking those companion JPEGs until all Coolpix conversions across all chunks finish.
-    let companion_sources: HashSet<String> = plan
+    // Map companion -> its RAW item so deferred unlink can be gated on that RAW's outcome.
+    let companion_to_raw: std::collections::HashMap<String, String> = plan
         .iter()
         .filter(|item| item.convert_coolpix_to_dng)
-        .filter_map(|item| item.companion_source_path.as_deref())
-        .map(|p| normalize_reservation_key(Path::new(p)))
+        .filter_map(|item| {
+            item.companion_source_path.as_deref().map(|c| {
+                (
+                    normalize_reservation_key(Path::new(c)),
+                    normalize_reservation_key(Path::new(&item.source_path)),
+                )
+            })
+        })
         .collect();
-    let mut deferred_companion_unlinks: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+    let companion_sources: HashSet<String> = companion_to_raw.keys().cloned().collect();
+    let succeeded_raws: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut deferred_companion_unlinks: Vec<(PathBuf, PathBuf, u64, bool)> = Vec::new();
 
     // Process in chunks of 64 so Move mode batches `sync_parent_dir` ONCE per unique dirty
     // destination directory per chunk before unlinking verified SD sources (up to 64x fewer
@@ -970,7 +1275,7 @@ where
         if cancel.is_cancelled() {
             break;
         }
-        let pending_unlinks: Mutex<Vec<(PathBuf, PathBuf, bool, u64)>> = Mutex::new(Vec::new());
+        let pending_unlinks: Mutex<Vec<PendingUnlink>> = Mutex::new(Vec::new());
         pool.install(|| {
             chunk.par_iter().for_each_init(
                 || vec![0u8; 2 * 1024 * 1024],
@@ -990,6 +1295,7 @@ where
                             cancel,
                             &reserved_dests,
                             io_buf,
+                            &warnings,
                         )
                     } else {
                         transfer_single_file(src, dst, deep_verify, cancel, &reserved_dests, io_buf)
@@ -998,6 +1304,9 @@ where
                     match outcome {
                         Ok(SingleOutcome::Transferred(final_dst, nbytes)) => {
                             shoot_roots_set.lock().insert(item.shoot_root.clone());
+                            if item.convert_coolpix_to_dng {
+                                succeeded_raws.lock().insert(normalize_reservation_key(src));
+                            }
                             let is_photo = matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg);
                             let bd = bytes_done.fetch_add(nbytes, Ordering::Relaxed) + nbytes;
                             let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1007,6 +1316,7 @@ where
                                     final_dst,
                                     is_photo,
                                     nbytes,
+                                    false,
                                 ));
                             } else {
                                 files_moved.fetch_add(1, Ordering::Relaxed);
@@ -1030,13 +1340,33 @@ where
                         }
                         Ok(SingleOutcome::SkippedDuplicate(final_dst)) => {
                             shoot_roots_set.lock().insert(item.shoot_root.clone());
+                            if item.convert_coolpix_to_dng {
+                                succeeded_raws.lock().insert(normalize_reservation_key(src));
+                            }
                             files_skipped.fetch_add(1, Ordering::Relaxed);
-                            let bd = bytes_done.load(Ordering::Relaxed);
+                            // Credit progress bytes (progress-only) so duplicate-heavy
+                            // runs can reach 100% instead of stalling at 0 bytes.
+                            let bd = bytes_done.fetch_add(item.size_bytes, Ordering::Relaxed)
+                                + item.size_bytes;
                             let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
                             if matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg) {
                                 let p = final_dst.to_string_lossy().to_string();
                                 dest_photos.lock().push(p.clone());
                                 dup_photos.lock().push(p);
+                            }
+                            // Move mode: a hash-verified duplicate's source can be
+                            // cleared like a transferred file (unless src==dst).
+                            if is_move
+                                && !cancel.is_cancelled()
+                                && !is_same_file_path(src, &final_dst)
+                            {
+                                pending_unlinks.lock().push((
+                                    src.to_path_buf(),
+                                    final_dst.clone(),
+                                    matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg),
+                                    item.size_bytes,
+                                    true,
+                                ));
                             }
                             emit_throttled(
                                 &last_emit,
@@ -1055,7 +1385,7 @@ where
                             let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
                             failures
                                 .lock()
-                                .push((item.source_path.clone(), err.to_string()));
+                                .push((item.source_path.clone(), format!("{err:#}")));
                             emit_throttled(
                                 &last_emit,
                                 &on_progress,
@@ -1072,11 +1402,11 @@ where
             );
         });
 
-        if is_move && !cancel.is_cancelled() {
+        if is_move {
             let unlinks = pending_unlinks.into_inner();
             if !unlinks.is_empty() {
                 let mut synced_dirs: HashMap<PathBuf, Result<(), String>> = HashMap::new();
-                for (_, final_dst, _, _) in &unlinks {
+                for (_, final_dst, _, _, _) in &unlinks {
                     if cancel.is_cancelled() {
                         break;
                     }
@@ -1086,12 +1416,28 @@ where
                         synced_dirs.insert(parent.to_path_buf(), res);
                     }
                 }
-                for (src, final_dst, is_photo, nbytes) in unlinks {
+                for (src, final_dst, is_photo, nbytes, is_dup) in unlinks {
                     if cancel.is_cancelled() {
-                        break;
+                        // Credit the verified destination copy (source retained);
+                        // entries must not vanish from moved/dest accounting.
+                        if is_photo {
+                            dest_photos
+                                .lock()
+                                .push(final_dst.to_string_lossy().to_string());
+                        }
+                        if !is_dup {
+                            files_moved.fetch_add(1, Ordering::Relaxed);
+                            bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
+                        }
+                        continue;
                     }
                     let parent = final_dst.parent().unwrap_or_else(|| Path::new("."));
                     if let Some(Err(sync_err)) = synced_dirs.get(parent) {
+                        if is_photo {
+                            dest_photos
+                                .lock()
+                                .push(final_dst.to_string_lossy().to_string());
+                        }
                         files_failed.fetch_add(1, Ordering::Relaxed);
                         failures.lock().push((
                             src.to_string_lossy().to_string(),
@@ -1117,10 +1463,10 @@ where
                     if !companion_sources.is_empty()
                         && companion_sources.contains(&normalize_reservation_key(&src))
                     {
-                        deferred_companion_unlinks.push((src, final_dst, nbytes));
+                        deferred_companion_unlinks.push((src, final_dst, nbytes, is_dup));
                         continue;
                     }
-                    if let Err(err) = std::fs::remove_file(&src) {
+                    if let Err(err) = remove_source_file(&src) {
                         files_failed.fetch_add(1, Ordering::Relaxed);
                         failures.lock().push((
                             src.to_string_lossy().to_string(),
@@ -1129,7 +1475,7 @@ where
                                 final_dst.display()
                             ),
                         ));
-                    } else {
+                    } else if !is_dup {
                         files_moved.fetch_add(1, Ordering::Relaxed);
                         bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
                     }
@@ -1138,12 +1484,30 @@ where
         }
     }
 
-    if is_move && !cancel.is_cancelled() {
-        for (src, final_dst, nbytes) in deferred_companion_unlinks {
+    if is_move {
+        for (src, final_dst, nbytes, is_dup) in deferred_companion_unlinks {
             if cancel.is_cancelled() {
-                break;
+                if !is_dup {
+                    files_moved.fetch_add(1, Ordering::Relaxed);
+                    bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
+                }
+                continue;
             }
-            if let Err(err) = std::fs::remove_file(&src) {
+            // Gate on the associated RAW outcome: never delete the companion
+            // source when its conversion failed (retry needs it for EXIF/WB).
+            let raw_ok = companion_to_raw
+                .get(&normalize_reservation_key(&src))
+                .is_none_or(|raw_key| succeeded_raws.lock().contains(raw_key));
+            if !raw_ok {
+                files_failed.fetch_add(1, Ordering::Relaxed);
+                failures.lock().push((
+                    src.to_string_lossy().to_string(),
+                    "Companion JPEG kept on card because its Coolpix RAW conversion did not succeed"
+                        .into(),
+                ));
+                continue;
+            }
+            if let Err(err) = remove_source_file(&src) {
                 files_failed.fetch_add(1, Ordering::Relaxed);
                 failures.lock().push((
                     src.to_string_lossy().to_string(),
@@ -1152,7 +1516,7 @@ where
                         final_dst.display()
                     ),
                 ));
-            } else {
+            } else if !is_dup {
                 files_moved.fetch_add(1, Ordering::Relaxed);
                 bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
             }
@@ -1164,18 +1528,21 @@ where
     let final_moved = files_moved.load(Ordering::Relaxed);
     let final_skipped = files_skipped.load(Ordering::Relaxed);
     let final_failed = files_failed.load(Ordering::Relaxed);
+    let progress_done = files_done.load(Ordering::Relaxed);
+    let progress_bytes = bytes_done.load(Ordering::Relaxed).min(bytes_total);
     on_progress(TransferProgress {
         files_total,
-        files_done: final_moved + final_skipped + final_failed,
+        files_done: progress_done,
         bytes_total,
-        bytes_done: total_bd,
+        bytes_done: progress_bytes,
         speed_bps: if elapsed_ms > 0 {
-            total_bd.saturating_mul(1000) / elapsed_ms
+            progress_bytes.saturating_mul(1000) / elapsed_ms
         } else {
             0
         },
         current_file: String::new(),
     });
+    let _ = (final_moved, final_skipped, final_failed);
 
     let mut shoot_roots: Vec<String> = shoot_roots_set.lock().iter().cloned().collect();
     shoot_roots.sort();
@@ -1195,6 +1562,7 @@ where
         .collect();
     let final_failures = failures.lock().clone();
 
+    let final_warnings = warnings.lock().clone();
     Ok(ImportExecutionResult {
         files_total,
         files_moved: files_moved.load(Ordering::Relaxed),
@@ -1206,6 +1574,7 @@ where
         dest_photo_paths,
         skipped_duplicate_photo_paths,
         failures: final_failures,
+        warnings: final_warnings,
     })
 }
 
@@ -1228,6 +1597,7 @@ fn emit_throttled<F>(
     }
     *guard = Instant::now();
     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    let bytes_done = bytes_done.min(bytes_total);
     on_progress(TransferProgress {
         files_total,
         files_done,
@@ -1261,7 +1631,12 @@ impl PartCleanup {
 impl Drop for PartCleanup {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+            for _ in 0..3 {
+                if std::fs::remove_file(&self.path).is_ok() || !self.path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
         }
     }
 }
@@ -1323,6 +1698,20 @@ fn hash_file_blake3(
 
 fn normalize_reservation_key(p: &Path) -> String {
     normalize_rel_path(&p.to_string_lossy()).to_lowercase()
+}
+
+fn suffixed_candidate(desired: &Path, idx: u32) -> PathBuf {
+    let stem = desired
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let ext = desired.extension().map(|e| e.to_string_lossy().to_string());
+    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
+    let name = match &ext {
+        Some(e) if !e.is_empty() => format!("{stem}_{idx}.{e}"),
+        _ => format!("{stem}_{idx}"),
+    };
+    parent.join(name)
 }
 
 fn reserve_unique_dest(desired: &Path, reserved: &Mutex<HashSet<String>>) -> Result<PathBuf> {
@@ -1408,11 +1797,25 @@ fn atomic_place_no_overwrite(part_path: &Path, final_dst: &Path) -> Result<bool>
                     || raw == libc::EPERM
                 {
                     let _rename_guard = EXFAT_RENAME_LOCK.lock();
-                    if final_dst.symlink_metadata().is_ok() {
-                        return Ok(false);
+                    // Claim the destination name with an owned placeholder so a
+                    // file created by another process/process-external actor in
+                    // the gap is never silently overwritten by the rename.
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(final_dst)
+                    {
+                        Ok(ph) => drop(ph),
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+                        Err(e) => return Err(e.into()),
                     }
-                    std::fs::rename(part_path, final_dst)?;
-                    Ok(true)
+                    match std::fs::rename(part_path, final_dst) {
+                        Ok(()) => Ok(true),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(final_dst);
+                            Err(e.into())
+                        }
+                    }
                 } else {
                     Err(e.into())
                 }
@@ -1436,25 +1839,73 @@ fn atomic_place_no_overwrite(part_path: &Path, final_dst: &Path) -> Result<bool>
             .chain(std::iter::once(0))
             .collect();
         // Omit MOVEFILE_REPLACE_EXISTING so existing files are NEVER overwritten; include WRITE_THROUGH for durability.
-        match unsafe {
-            MoveFileExW(
-                PCWSTR(src_w.as_ptr()),
-                PCWSTR(dst_w.as_ptr()),
-                MOVEFILE_WRITE_THROUGH,
-            )
-        } {
-            Ok(()) => Ok(true),
-            Err(e)
-                if e.code() == ERROR_ALREADY_EXISTS.to_hresult()
-                    || e.code() == ERROR_FILE_EXISTS.to_hresult() =>
-            {
-                Ok(false)
+        // Bounded retry for transient AV/indexer locks (ERROR_ACCESS_DENIED=5,
+        // SHARING_VIOLATION=32, LOCK_VIOLATION=33) like the external commit path.
+        for attempt in 0..4 {
+            match unsafe {
+                MoveFileExW(
+                    PCWSTR(src_w.as_ptr()),
+                    PCWSTR(dst_w.as_ptr()),
+                    MOVEFILE_WRITE_THROUGH,
+                )
+            } {
+                Ok(()) => return Ok(true),
+                Err(e)
+                    if e.code() == ERROR_ALREADY_EXISTS.to_hresult()
+                        || e.code() == ERROR_FILE_EXISTS.to_hresult() =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => {
+                    let code = e.code().0 as u32;
+                    if matches!(code, 5 | 32 | 33) && attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                        continue;
+                    }
+                    return Err(anyhow!(
+                        "MoveFileExW failed {} -> {}: {e}",
+                        part_path.display(),
+                        final_dst.display()
+                    ));
+                }
             }
-            Err(e) => Err(anyhow!(
-                "MoveFileExW failed {} -> {}: {e}",
-                part_path.display(),
-                final_dst.display()
-            )),
+        }
+        Ok(false)
+    }
+}
+
+/// Removes a verified source file. On Windows, camera-protected files carry
+/// the readonly attribute, which makes DeleteFile fail even though the copy
+/// is verified and the card is writable — clear readonly, then retry once.
+// Windows-only branch: `set_readonly(false)` here cannot make a Unix file
+// world-writable because the block is cfg(windows).
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_source_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            #[cfg(windows)]
+            {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    if meta.permissions().readonly() {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(path, perms);
+                        return std::fs::remove_file(path);
+                    }
+                }
+            }
+            Err(e)
         }
     }
 }
@@ -1507,30 +1958,44 @@ fn transfer_single_file(
         .with_context(|| format!("failed to stat source {}", src.display()))?;
     let src_len = src_meta.len();
     let src_mtime = src_meta.modified().ok();
+    if src_len == 0 {
+        return Err(anyhow!(
+            "source file {} is 0 bytes (interrupted write?); refusing to import an empty file",
+            src.display()
+        ));
+    }
 
-    // Check existing destination (duplicate vs collision)
-    if let Ok(dst_meta) = std::fs::metadata(dst) {
-        if dst_meta.is_file() && dst_meta.len() == src_len {
-            let same = if deep_verify || src_len > 0 {
-                let Some(src_h) = hash_file_blake3(src, cancel, false, buf)? else {
-                    return Ok(SingleOutcome::Cancelled);
-                };
-                let Some(dst_h) = hash_file_blake3(dst, cancel, false, buf)? else {
-                    return Ok(SingleOutcome::Cancelled);
-                };
-                src_h == dst_h
-            } else {
-                true
+    // Identity-aware duplicate check across the desired path AND suffixed
+    // candidates: re-imports must recognize copies placed by earlier runs
+    // instead of allocating a fresh `_N` every time.
+    {
+        let mut src_hash: Option<Option<blake3::Hash>> = None;
+        let mut candidate: Option<PathBuf> = Some(dst.to_path_buf());
+        for idx in 0..10_000u32 {
+            let Some(cand) = candidate.take() else { break };
+            let Ok(cand_meta) = std::fs::metadata(&cand) else {
+                break;
             };
-            if same {
-                return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
+            if cand_meta.is_file() && cand_meta.len() == src_len {
+                if src_hash.is_none() {
+                    src_hash = Some(hash_file_blake3(src, cancel, false, buf)?);
+                }
+                let Some(sh) = src_hash.as_ref().unwrap() else {
+                    return Ok(SingleOutcome::Cancelled);
+                };
+                let Some(ch) = hash_file_blake3(&cand, cancel, false, buf)? else {
+                    return Ok(SingleOutcome::Cancelled);
+                };
+                if *sh == ch {
+                    return Ok(SingleOutcome::SkippedDuplicate(cand));
+                }
             }
+            candidate = Some(suffixed_candidate(dst, idx + 1));
         }
     }
 
     let mut final_dst = reserve_unique_dest(dst, reserved_dests)?;
     let part_path = make_unique_part_path(&final_dst);
-    let mut cleanup = PartCleanup::new(part_path.clone());
 
     let mut reader =
         File::open(src).with_context(|| format!("failed to open source {}", src.display()))?;
@@ -1539,6 +2004,8 @@ fn transfer_single_file(
         .create_new(true)
         .open(&part_path)
         .with_context(|| format!("failed to create part file {}", part_path.display()))?;
+    // Arm cleanup only after we actually created the part file.
+    let mut cleanup = PartCleanup::new(part_path.clone());
 
     let mut copied = 0u64;
     let mut src_hasher = if deep_verify {
@@ -1574,6 +2041,9 @@ fn transfer_single_file(
     writer.sync_all()?;
     drop(writer);
     drop(reader);
+    if cancel.is_cancelled() {
+        return Ok(SingleOutcome::Cancelled);
+    }
 
     if copied != src_len {
         return Err(anyhow!(
@@ -1600,6 +2070,22 @@ fn transfer_single_file(
             cleanup.disarm();
             break;
         }
+        // The raced file may be an identical copy placed by a parallel run:
+        // recognize it as a duplicate instead of copying again to `_N`.
+        if let Ok(m) = std::fs::metadata(&final_dst) {
+            if m.is_file() && m.len() == src_len {
+                let same = match (
+                    hash_file_blake3(src, cancel, false, buf)?,
+                    hash_file_blake3(&final_dst, cancel, false, buf)?,
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => return Ok(SingleOutcome::Cancelled),
+                };
+                if same {
+                    return Ok(SingleOutcome::SkippedDuplicate(final_dst));
+                }
+            }
+        }
         final_dst = reserve_unique_dest(dst, reserved_dests)?;
     }
     if cleanup.armed {
@@ -1610,8 +2096,13 @@ fn transfer_single_file(
     }
 
     // Verify final destination exists with exact expected size before ever removing source!
-    let verified_len = std::fs::metadata(&final_dst)?.len();
-    if verified_len != src_len {
+    // On mismatch, remove our just-placed file so a corrupt copy never shadows
+    // the canonical destination name (retry would otherwise land on `_1`).
+    let verified = std::fs::metadata(&final_dst)
+        .map(|m| m.len() == src_len)
+        .unwrap_or(false);
+    if !verified {
+        let _ = std::fs::remove_file(&final_dst);
         return Err(anyhow!(
             "post-rename verification failed for {}",
             final_dst.display()
@@ -1621,6 +2112,7 @@ fn transfer_single_file(
     Ok(SingleOutcome::Transferred(final_dst, copied))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_single_coolpix_raw(
     src: &Path,
     dst: &Path,
@@ -1629,6 +2121,7 @@ fn convert_single_coolpix_raw(
     cancel: &CancellationToken,
     reserved_dests: &Mutex<HashSet<String>>,
     buf: &mut [u8],
+    warnings: &Mutex<Vec<(String, String)>>,
 ) -> Result<SingleOutcome> {
     if cancel.is_cancelled() {
         return Ok(SingleOutcome::Cancelled);
@@ -1649,15 +2142,30 @@ fn convert_single_coolpix_raw(
         .or_else(|| std::fs::metadata(src).ok().and_then(|m| m.modified().ok()));
 
     let part_path = make_unique_part_path(dst);
-    let mut cleanup = PartCleanup::new(part_path.clone());
 
     let mut writer = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&part_path)
         .with_context(|| format!("failed to create part file {}", part_path.display()))?;
+    let mut cleanup = PartCleanup::new(part_path.clone());
 
     let stats = convert_coolpix_raw_to_dng_writer(src, &companion_candidates, &mut writer)?;
+
+    if stats.companion_status != "full" && !companion_candidates.is_empty() {
+        warnings.lock().push((
+            src.to_string_lossy().to_string(),
+            format!(
+                "Coolpix conversion degraded: companion JPEG {} (EXIF/GPS/WB may be missing)",
+                stats.companion_status
+            ),
+        ));
+    } else if stats.wb_source == "hardcoded_daylight" {
+        warnings.lock().push((
+            src.to_string_lossy().to_string(),
+            "Coolpix conversion used fallback daylight white balance".into(),
+        ));
+    }
 
     if cancel.is_cancelled() {
         drop(writer);
@@ -1670,6 +2178,9 @@ fn convert_single_coolpix_raw(
     }
     writer.sync_all()?;
     drop(writer);
+    if cancel.is_cancelled() {
+        return Ok(SingleOutcome::Cancelled);
+    }
 
     // Check if an identical converted DNG already exists at `dst` (e.g. re-importing in Copy mode).
     if let Ok(dst_meta) = std::fs::metadata(dst) {
@@ -1712,16 +2223,23 @@ fn convert_single_coolpix_raw(
     }
 
     // Post-rename verification: confirm exact byte length and valid TIFF/DNG magic (`II\x2A\x00`).
-    let verified_len = std::fs::metadata(&final_dst)?.len();
+    // On failure remove our just-placed DNG so a corrupt file never shadows the
+    // canonical destination name.
+    let verified_len = std::fs::metadata(&final_dst).map(|m| m.len()).unwrap_or(0);
     if verified_len != stats.bytes_written {
+        let _ = std::fs::remove_file(&final_dst);
         return Err(anyhow!(
             "post-rename size verification failed for converted DNG {}",
             final_dst.display()
         ));
     }
     let mut magic = [0u8; 4];
-    File::open(&final_dst)?.read_exact(&mut magic)?;
-    if &magic != b"II\x2A\x00" {
+    let magic_ok = File::open(&final_dst)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"II\x2A\x00";
+    if !magic_ok {
+        let _ = std::fs::remove_file(&final_dst);
         return Err(anyhow!(
             "post-rename header verification failed for converted DNG {}",
             final_dst.display()

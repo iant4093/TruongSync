@@ -34,6 +34,38 @@ const MemoDriveBackupView = React.memo(DriveBackupView);
 const MemoActivityView = React.memo(ActivityView);
 const MemoSettingsView = React.memo(SettingsView);
 
+class ViewErrorBoundary extends React.Component<
+  { resetKey: string; children: React.ReactNode },
+  { error: Error | null }
+> {
+  state = { error: null as Error | null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidCatch(error: Error) {
+    console.error('View crashed:', error);
+  }
+  componentDidUpdate(prev: { resetKey: string }) {
+    if (this.state.error && prev.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="empty-state">
+          <h3>This view ran into a problem</h3>
+          <p>{this.state.error.message}</p>
+          <button type="button" className="button" onClick={() => window.location.reload()}>
+            Reload TruongSync
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const HeaderProgressBadge: React.FC = () => {
   const message = useSyncStore((s) => s.activeProgress?.message ?? null);
   if (!message) return null;
@@ -100,22 +132,22 @@ export const App: React.FC = () => {
             }}
           >
             <div style={{ display: activeNav === 'import' ? undefined : 'none' }}>
-              <MemoImportView />
+              <ViewErrorBoundary resetKey={activeNav}><MemoImportView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'geotag' ? undefined : 'none' }}>
-              <MemoGeotagView />
+              <ViewErrorBoundary resetKey={activeNav}><MemoGeotagView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'cloud' ? undefined : 'none' }}>
-              <MemoCloudSyncView />
+              <ViewErrorBoundary resetKey={activeNav}><MemoCloudSyncView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'backup' ? undefined : 'none' }}>
-              <MemoDriveBackupView />
+              <ViewErrorBoundary resetKey={activeNav}><MemoDriveBackupView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'activity' ? undefined : 'none' }}>
-              <MemoActivityView />
+              <ViewErrorBoundary resetKey={activeNav}><MemoActivityView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'settings' ? undefined : 'none' }}>
-              <MemoSettingsView />
+              <ViewErrorBoundary resetKey={activeNav}><MemoSettingsView /></ViewErrorBoundary>
             </div>
           </div>
         </div>

@@ -48,6 +48,12 @@ pub struct GeotagPlan {
     pub already_tagged_count: usize,
     pub out_of_range_count: usize,
     pub skipped_video_count: usize,
+    #[serde(default)]
+    pub no_timestamp_count: usize,
+    /// Non-fatal scan problems (unreadable subtrees, missing targets, skipped
+    /// unrecognized files) so an incomplete folder never looks fully scanned.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Strictly interpolates `(lat, lon, ele, nearest_delta_secs)` for `target_utc` inside `gpx`.
@@ -61,6 +67,7 @@ pub fn interpolate_strict_in_range(
 ) -> Option<(f64, f64, Option<f64>, i64)> {
     let max_gap_ms = max_gap_secs.max(0).saturating_mul(1000);
     let mut best: Option<(f64, f64, Option<f64>, i64)> = None;
+    let mut best_ms: i64 = i64::MAX;
 
     for seg in &gpx.segments {
         let pts = &seg.points;
@@ -73,6 +80,7 @@ pub fn interpolate_strict_in_range(
             continue;
         }
 
+        let mut cand_ms: i64 = 0;
         let candidate = if pts.len() == 1 {
             Some((first.lat, first.lon, first.ele, 0i64))
         } else {
@@ -112,13 +120,18 @@ pub fn interpolate_strict_in_range(
                             lon += 360.0;
                         }
 
+                        // Only interpolate elevation when BOTH endpoints have it;
+                        // a one-sided value must not be fabricated at any fraction.
                         let ele = match (p0.ele, p1.ele) {
                             (Some(e0), Some(e1)) => Some(e0 + (e1 - e0) * frac),
-                            (Some(e), None) | (None, Some(e)) => Some(e),
-                            (None, None) => None,
+                            _ => None,
                         };
                         let d0 = (target_utc - p0.time_utc).num_seconds().abs();
                         let d1 = (p1.time_utc - target_utc).num_seconds().abs();
+                        cand_ms = (target_utc - p0.time_utc)
+                            .num_milliseconds()
+                            .abs()
+                            .min((p1.time_utc - target_utc).num_milliseconds().abs());
                         Some((lat, lon, ele, d0.min(d1)))
                     }
                 }
@@ -126,8 +139,9 @@ pub fn interpolate_strict_in_range(
         };
 
         if let Some(cand) = candidate {
-            if best.is_none_or(|b| cand.3 < b.3) {
+            if best.is_none() || cand_ms < best_ms {
                 best = Some(cand);
+                best_ms = cand_ms;
             }
         }
     }
@@ -172,10 +186,45 @@ pub fn cr3_has_gps_box(path: &Path) -> bool {
             break;
         }
         if &box_type == b"moov" {
-            let moov_len = (box_size - header_len).min(8 * 1024 * 1024) as usize;
-            let mut buf = vec![0u8; moov_len];
-            if f.read_exact(&mut buf).is_ok() {
-                return scan_moov_for_cmt4_gps(&buf, &CANON_UUID);
+            // Seek-walk moov children by header only (no size cap on the whole
+            // moov): read just Canon uuid payloads and inspect their CMT4.
+            let moov_start = pos + header_len;
+            let moov_end = pos + box_size;
+            let mut cpos = moov_start;
+            while moov_end.saturating_sub(cpos) >= 8 {
+                if f.seek(SeekFrom::Start(cpos)).is_err() || f.read_exact(&mut hdr[..8]).is_err() {
+                    break;
+                }
+                let csize32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+                let ctype = [hdr[4], hdr[5], hdr[6], hdr[7]];
+                let (csize, chdr) = if csize32 == 1 {
+                    if moov_end.saturating_sub(cpos) < 16 || f.read_exact(&mut hdr[8..16]).is_err()
+                    {
+                        break;
+                    }
+                    (u64::from_be_bytes(hdr[8..16].try_into().unwrap()), 16u64)
+                } else if csize32 == 0 {
+                    (moov_end - cpos, 8u64)
+                } else {
+                    (csize32, 8u64)
+                };
+                if csize < chdr || cpos.checked_add(csize).is_none_or(|e| e > moov_end) {
+                    break;
+                }
+                if &ctype == b"uuid" && csize >= chdr + 16 {
+                    let mut uuid_bytes = [0u8; 16];
+                    if f.seek(SeekFrom::Start(cpos + chdr)).is_ok()
+                        && f.read_exact(&mut uuid_bytes).is_ok()
+                        && uuid_bytes == CANON_UUID
+                    {
+                        let payload_len = (csize - chdr - 16).min(16 * 1024 * 1024) as usize;
+                        let mut inner = vec![0u8; payload_len];
+                        if f.read_exact(&mut inner).is_ok() && scan_uuid_for_cmt4_gps(&inner) {
+                            return true;
+                        }
+                    }
+                }
+                cpos += csize;
             }
             return false;
         }
@@ -211,23 +260,13 @@ fn next_bmff_box(data: &[u8], pos: usize) -> Option<([u8; 4], usize, usize)> {
     Some((box_type, payload_start, end))
 }
 
-fn scan_moov_for_cmt4_gps(moov: &[u8], canon_uuid: &[u8; 16]) -> bool {
-    let mut p = 0usize;
-    while let Some((box_type, payload_start, end)) = next_bmff_box(moov, p) {
-        if &box_type == b"uuid"
-            && end.saturating_sub(payload_start) >= 16
-            && &moov[payload_start..payload_start + 16] == canon_uuid
-        {
-            let inner = &moov[payload_start + 16..end];
-            let mut q = 0usize;
-            while let Some((sub_type, sub_start, sub_end)) = next_bmff_box(inner, q) {
-                if &sub_type == b"CMT4" {
-                    return tiff_ifd_has_lat_lon(&inner[sub_start..sub_end]);
-                }
-                q = sub_end;
-            }
+fn scan_uuid_for_cmt4_gps(inner: &[u8]) -> bool {
+    let mut q = 0usize;
+    while let Some((sub_type, sub_start, sub_end)) = next_bmff_box(inner, q) {
+        if &sub_type == b"CMT4" && tiff_ifd_has_lat_lon(&inner[sub_start..sub_end]) {
+            return true;
         }
-        p = end;
+        q = sub_end;
     }
     false
 }
@@ -277,7 +316,9 @@ fn tiff_ifd_has_lat_lon(tiff: &[u8]) -> bool {
             break;
         }
         if let (Some(tag), Some(val_count)) = (r16(entry_off), r32(entry_off + 4)) {
-            if val_count > 0 {
+            // GPS lat/lon must be RATIONAL (type 5) with at least 3 components.
+            let is_rational3 = r16(entry_off + 2) == Some(5) && val_count >= 3;
+            if is_rational3 {
                 if tag == 0x0002 {
                     has_lat = true;
                 } else if tag == 0x0004 {
@@ -321,11 +362,21 @@ fn read_photo_exif_time_and_gps(
 
     let offset_for = |tag: ExifTag| -> Option<FixedOffset> {
         let candidates: &[ExifTag] = match tag {
-            ExifTag::DateTimeOriginal => {
-                &[ExifTag::OffsetTimeOriginal, ExifTag::OffsetTimeDigitized]
-            }
-            ExifTag::CreateDate => &[ExifTag::OffsetTimeDigitized, ExifTag::OffsetTimeOriginal],
-            _ => &[ExifTag::OffsetTime],
+            ExifTag::DateTimeOriginal => &[
+                ExifTag::OffsetTimeOriginal,
+                ExifTag::OffsetTimeDigitized,
+                ExifTag::OffsetTime,
+            ],
+            ExifTag::CreateDate => &[
+                ExifTag::OffsetTimeDigitized,
+                ExifTag::OffsetTimeOriginal,
+                ExifTag::OffsetTime,
+            ],
+            _ => &[
+                ExifTag::OffsetTime,
+                ExifTag::OffsetTimeOriginal,
+                ExifTag::OffsetTimeDigitized,
+            ],
         };
         candidates.iter().find_map(|&ot| match exif.get(ot) {
             Some(EntryValue::Text(s)) => parse_fixed_offset(s),
@@ -334,12 +385,25 @@ fn read_photo_exif_time_and_gps(
     };
 
     let mut dt_utc: Option<DateTime<Utc>> = None;
-    for tag in [ExifTag::DateTimeOriginal, ExifTag::CreateDate] {
+    for tag in [
+        ExifTag::DateTimeOriginal,
+        ExifTag::CreateDate,
+        ExifTag::ModifyDate,
+    ] {
         if let Some(val) = exif.get(tag) {
             let explicit_offset = offset_for(tag);
             match val {
                 EntryValue::DateTime(dt) => {
-                    dt_utc = Some(dt.with_timezone(&Utc));
+                    // nom-exif applies ONE global offset to all DateTime tags; when
+                    // a per-tag offset exists, rebuild from the naive wall time.
+                    dt_utc = explicit_offset
+                        .and_then(|off| {
+                            dt.naive_local()
+                                .and_local_timezone(off)
+                                .single()
+                                .map(|d| d.with_timezone(&Utc))
+                        })
+                        .or_else(|| Some(dt.with_timezone(&Utc)));
                     break;
                 }
                 EntryValue::NaiveDateTime(naive) => {
@@ -385,6 +449,36 @@ pub fn build_geotag_plan(
     overwrite_existing: bool,
     settings: &AppSettings,
 ) -> Result<GeotagPlan> {
+    build_geotag_plan_cancellable(
+        target_paths,
+        gpx,
+        clock_offset_secs,
+        max_gap_secs,
+        overwrite_existing,
+        settings,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+}
+
+pub fn build_geotag_plan_cancellable(
+    target_paths: &[String],
+    gpx: &ParsedGpx,
+    clock_offset_secs: i64,
+    max_gap_secs: i64,
+    overwrite_existing: bool,
+    settings: &AppSettings,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<GeotagPlan> {
+    // Validate offset BEFORE walking (invalid input pays no tree scan).
+    if !(-31_536_000..=31_536_000).contains(&clock_offset_secs) {
+        return Err(anyhow::anyhow!(
+            "Camera clock offset must be within ±365 days (±31,536,000 seconds)."
+        ));
+    }
+    let offset = Duration::try_seconds(clock_offset_secs)
+        .ok_or_else(|| anyhow::anyhow!("clock_offset_secs out of valid range"))?;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut unclassified_count: usize = 0;
     let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut files: Vec<(PathBuf, MediaKind)> = Vec::new();
     let mut push_unique = |path: PathBuf, kind: MediaKind| {
@@ -394,16 +488,29 @@ pub fn build_geotag_plan(
         }
     };
     for raw in target_paths {
+        if cancel.is_cancelled() {
+            anyhow::bail!("geotag plan cancelled");
+        }
         let p = Path::new(raw);
         if p.is_file() {
             if !is_mac_metadata_path(raw) {
-                if let Some(k) = classify_extension(p, settings) {
-                    push_unique(p.to_path_buf(), k);
+                match classify_extension(p, settings) {
+                    Some(k) => push_unique(p.to_path_buf(), k),
+                    None => unclassified_count += 1,
                 }
             }
         } else if p.is_dir() {
-            for entry in WalkDir::new(p).follow_links(false).into_iter().flatten() {
-                if !entry.file_type().is_file() {
+            for entry in WalkDir::new(p).follow_links(false).into_iter() {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        warnings.push(format!("could not read part of {}: {err}", p.display()));
+                        continue;
+                    }
+                };
+                if !(entry.file_type().is_file()
+                    || (entry.path_is_symlink() && entry.path().is_file()))
+                {
                     continue;
                 }
                 let fp = entry.path();
@@ -411,20 +518,23 @@ pub fn build_geotag_plan(
                 if is_mac_metadata_path(&rel) {
                     continue;
                 }
-                if let Some(k) = classify_extension(fp, settings) {
-                    push_unique(fp.to_path_buf(), k);
+                match classify_extension(fp, settings) {
+                    Some(k) => push_unique(fp.to_path_buf(), k),
+                    None => unclassified_count += 1,
                 }
             }
+        } else {
+            warnings.push(format!("target not found or not a file/folder: {raw}"));
         }
     }
-
-    if !(-31_536_000..=31_536_000).contains(&clock_offset_secs) {
-        return Err(anyhow::anyhow!(
-            "Camera clock offset must be within ±365 days (±31,536,000 seconds)."
+    if unclassified_count > 0 {
+        warnings.push(format!(
+            "{unclassified_count} file(s) skipped (unrecognized extension)"
         ));
     }
-    let offset = Duration::try_seconds(clock_offset_secs)
-        .ok_or_else(|| anyhow::anyhow!("clock_offset_secs out of valid range"))?;
+    if cancel.is_cancelled() {
+        anyhow::bail!("geotag plan cancelled");
+    }
     let mut items: Vec<PhotoGpsMatch> = files
         .par_iter()
         .map_init(MediaParser::new, |parser, (path, kind)| {
@@ -548,6 +658,13 @@ pub fn build_geotag_plan(
         .iter()
         .filter(|i| i.status == MatchStatus::SkippedVideo)
         .count();
+    let no_timestamp_count = items
+        .iter()
+        .filter(|i| i.status == MatchStatus::NoTimestamp)
+        .count();
+    if cancel.is_cancelled() {
+        anyhow::bail!("geotag plan cancelled");
+    }
 
     Ok(GeotagPlan {
         gpx_files: gpx.files.clone(),
@@ -560,6 +677,8 @@ pub fn build_geotag_plan(
         already_tagged_count,
         out_of_range_count,
         skipped_video_count,
+        no_timestamp_count,
+        warnings,
     })
 }
 

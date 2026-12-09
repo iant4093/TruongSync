@@ -51,6 +51,8 @@ export const SettingsView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
   const bootstrap = useSyncStore((s) => s.bootstrap);
   const tools = useSyncStore((s) => s.tools);
+  const toolsError = useSyncStore((s) => s.toolsError);
+  const init = useSyncStore((s) => s.init);
   const toolsReady = useSyncStore((s) => s.toolsChecked || s.tools !== null);
   const refreshSettings = useSyncStore((s) => s.refreshSettings);
   const refreshTools = useSyncStore((s) => s.refreshTools);
@@ -69,6 +71,7 @@ export const SettingsView: React.FC = () => {
   const [threadsText, setThreadsText] = useState('8');
   const [staleDaysText, setStaleDaysText] = useState('7');
   const [autostart, setAutostart] = useState(false);
+  const [autostartKnown, setAutostartKnown] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [osAutoLaunchBusy, setOsAutoLaunchBusy] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -112,12 +115,35 @@ export const SettingsView: React.FC = () => {
   }, [settings]);
 
   useEffect(() => {
-    if (!isTauri()) return;
-    void isAutostartEnabled().then(setAutostart).catch(() => {});
+    if (!isTauri()) {
+      setAutostartKnown(true);
+      return;
+    }
+    let cancelled = false;
+    void isAutostartEnabled()
+      .then((v) => {
+        if (!cancelled) {
+          setAutostart(v);
+          setAutostartKnown(true);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) notifyError(err, 'Could not read launch-at-login state');
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (!draft) {
-    return <div className="settings-view muted">Loading settings…</div>;
+    return (
+      <div className="settings-view muted">
+        Loading settings…{' '}
+        <button type="button" className="button" onClick={() => void init()}>
+          Retry
+        </button>
+      </div>
+    );
   }
 
   const handleSave = async () => {
@@ -180,9 +206,14 @@ export const SettingsView: React.FC = () => {
           .map((s) => s.trim())
           .filter(Boolean),
       };
+      const dirtyAtStart = new Set(dirtyFieldsRef.current);
       await api.saveSettings(next);
-      dirtyRef.current = false;
-      dirtyFieldsRef.current.clear();
+      // Only clear dirty state captured at save start; edits made during the
+      // flight (programmatic) remain dirty instead of being silently dropped.
+      dirtyFieldsRef.current = new Set(
+        [...dirtyFieldsRef.current].filter((f) => !dirtyAtStart.has(f)),
+      );
+      dirtyRef.current = dirtyFieldsRef.current.size > 0;
       await refreshSettings();
       await refreshProfiles();
       await refreshTools();
@@ -236,6 +267,7 @@ export const SettingsView: React.FC = () => {
         }
       />
 
+      <fieldset disabled={saving} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       {/* Desktop, Tray & Auto-Open */}
       <SectionTitle>Startup &amp; Automatic Detection</SectionTitle>
       <div className="card">
@@ -244,7 +276,7 @@ export const SettingsView: React.FC = () => {
             label="Start TruongSync in the menu bar / tray at login"
             description="Keeps SD card detection and scheduled backups running quietly in the background."
             checked={autostart}
-            disabled={autostartBusy}
+            disabled={autostartBusy || !autostartKnown}
             onChange={(v) => void handleAutostartToggle(v)}
           />
           <ToggleRow
@@ -513,12 +545,14 @@ export const SettingsView: React.FC = () => {
             <div className="settings-field" style={{ marginBottom: 0 }}>
               <span className="row-between">
                 <span>Custom ExifTool Path (Advanced)</span>
-                <Badge tone={!toolsReady ? 'muted' : tools?.exiftool.available ? 'ok' : 'danger'}>
+                <Badge tone={!toolsReady ? 'muted' : tools?.exiftool.available ? 'ok' : toolsError ? 'warn' : 'danger'}>
                   {!toolsReady
                     ? 'Checking…'
                     : tools?.exiftool.available
                       ? `${tools.exiftool.bundled ? 'Built-in · ' : ''}v${tools.exiftool.version}`
-                      : 'Missing'}
+                      : toolsError
+                        ? 'Check failed'
+                        : 'Missing'}
                 </Badge>
               </span>
               <input
@@ -534,14 +568,16 @@ export const SettingsView: React.FC = () => {
             <div className="settings-field" style={{ marginBottom: 0 }}>
               <span className="row-between">
                 <span>Custom rclone Path (Advanced)</span>
-                <Badge tone={!toolsReady ? 'muted' : tools?.rclone.available ? 'ok' : 'danger'}>
+                <Badge tone={!toolsReady ? 'muted' : tools?.rclone.available ? 'ok' : toolsError ? 'warn' : 'danger'}>
                   {!toolsReady
                     ? 'Checking…'
                     : tools?.rclone.available
                       ? tools.rclone.bundled
                         ? 'Built-in'
                         : 'Found'
-                      : 'Missing'}
+                      : toolsError
+                        ? 'Check failed'
+                        : 'Missing'}
                 </Badge>
               </span>
               <input
@@ -643,6 +679,7 @@ export const SettingsView: React.FC = () => {
           )}
         </div>
       </div>
+      </fieldset>
     </div>
   );
 };

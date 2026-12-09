@@ -5,16 +5,20 @@ use unicode_normalization::UnicodeNormalization;
 /// Normalizes a relative path into OS-agnostic forward-slash NFC form so macOS and Windows
 /// share identical keys in `sync_manifest` and verification diffs.
 pub fn normalize_rel_path(path: &str) -> String {
-    if path.is_ascii() {
-        if !path.contains('\\') {
-            return path.trim_start_matches('/').to_string();
-        }
-        return path.replace('\\', "/").trim_start_matches('/').to_string();
-    }
-    path.replace('\\', "/")
-        .trim_start_matches('/')
-        .nfc()
-        .collect()
+    // Segment-wise canonicalization: unify separators, drop empty and `.` segments
+    // (so `./a`, `a//b`, `a/./b`, trailing `/` all key as `a/b`). `..` segments are
+    // preserved here so callers can quarantine them rather than silently flattening.
+    let joined = path.replace('\\', "/");
+    let joined = if joined.is_ascii() {
+        joined
+    } else {
+        joined.nfc().collect::<String>()
+    };
+    joined
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Returns `true` if `path` represents OS junk/trash/AppleDouble metadata that must never be
@@ -27,7 +31,13 @@ pub fn is_mac_metadata_path(path: &str) -> bool {
             || seg.starts_with("._")
             || seg.starts_with(".truongsync_probe_")
             || seg.eq_ignore_ascii_case(".Trash")
+            || seg.to_ascii_lowercase().starts_with(".trash-")
             || seg.eq_ignore_ascii_case(".Trashes")
+            || seg.eq_ignore_ascii_case(".AppleDouble")
+            || seg.eq_ignore_ascii_case("RECYCLER")
+            || seg.eq_ignore_ascii_case(".thumbnails")
+            || seg.eq_ignore_ascii_case("ehthumbs.db")
+            || seg.eq_ignore_ascii_case("ehthumbs_vista.db")
             || seg.eq_ignore_ascii_case(".Spotlight-V100")
             || seg.eq_ignore_ascii_case(".DocumentRevisions-V100")
             || seg.eq_ignore_ascii_case(".fseventsd")
@@ -52,9 +62,16 @@ pub fn default_backup_exclude_patterns() -> Vec<String> {
         "*.lrcat-wal".into(),
         "*.lrcat-shm".into(),
         "*.lrcat.lock".into(),
+        "*.lrcat-journal".into(),
         "*.lrdata".into(),
         "*.cosessiondb".into(),
+        "*.cosessiondb-wal".into(),
+        "*.cosessiondb-shm".into(),
+        "*.cosessiondb-journal".into(),
         "*.cocatalogdb".into(),
+        "*.cocatalogdb-wal".into(),
+        "*.cocatalogdb-shm".into(),
+        "*.cocatalogdb-journal".into(),
     ]
 }
 
@@ -98,14 +115,27 @@ pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
         return false;
     }
     for raw in patterns {
-        let pat = raw.trim().replace('\\', "/");
-        let pat = pat.trim_matches('/');
+        let pat_owned = raw.trim().replace('\\', "/");
+        let pat_owned: String = pat_owned.trim_matches('/').nfc().collect();
+        let pat = pat_owned.as_str();
         if pat.is_empty() {
             continue;
         }
         if pat.contains('/') {
             if wildcard_match_ci(pat, &norm) {
                 return true;
+            }
+            // Slash patterns also exclude everything under a matched ancestor dir
+            // (e.g. `2026/Private` excludes `2026/Private/IMG.jpg`).
+            let mut prefix = String::new();
+            for seg in norm.split('/') {
+                if !prefix.is_empty() && wildcard_match_ci(pat, &prefix) {
+                    return true;
+                }
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
             }
         } else if norm.split('/').any(|seg| wildcard_match_ci(pat, seg)) {
             return true;
@@ -189,6 +219,55 @@ pub struct AppSettings {
     pub backup_exclude_patterns: Vec<String>,
 }
 
+impl AppSettings {
+    /// Normalizes values that must never fall through to unsafe behavior when
+    /// settings JSON is corrupt, hand-edited, or version-skewed:
+    /// - `transfer_mode`: only the exact (trimmed, case-insensitive) `"move"` stays
+    ///   move; everything else (including garbage/empty) becomes the safe `"copy"`.
+    /// - Extension lists: trim, strip a leading `.`, lowercase, drop empties/dupes.
+    /// - Empty/all-blank backup exclusions restore the catalog-protecting defaults
+    ///   so mutable editor catalogs can never be unprotected by accident.
+    /// - Thread count and stale-warning days are clamped to sane ranges.
+    pub fn sanitized(mut self) -> Self {
+        let mode = self.transfer_mode.trim().to_ascii_lowercase();
+        self.transfer_mode = if mode == "move" {
+            "move".into()
+        } else {
+            "copy".into()
+        };
+        let norm_exts = |list: &mut Vec<String>| {
+            let mut seen = std::collections::HashSet::new();
+            list.retain_mut(|e| {
+                let v = e.trim().trim_start_matches('.').to_ascii_lowercase();
+                if v.is_empty() || !seen.insert(v.clone()) {
+                    return false;
+                }
+                *e = v;
+                true
+            });
+        };
+        norm_exts(&mut self.raw_extensions);
+        norm_exts(&mut self.jpeg_extensions);
+        norm_exts(&mut self.video_extensions);
+        if self
+            .backup_exclude_patterns
+            .iter()
+            .all(|p| p.trim().is_empty())
+        {
+            self.backup_exclude_patterns = default_backup_exclude_patterns();
+        }
+        if self.import_threads == 0 {
+            self.import_threads = 8;
+        }
+        self.import_threads = self.import_threads.clamp(1, 64);
+        self.stale_warning_days = self.stale_warning_days.clamp(1, 3650);
+        if self.default_max_gps_gap_secs <= 0 {
+            self.default_max_gps_gap_secs = 900;
+        }
+        self
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -268,6 +347,14 @@ fn default_cloud_direction() -> String {
     "two_way_additive".into()
 }
 
+fn default_cloud_stale_days() -> i64 {
+    7
+}
+
+fn default_external_stale_days() -> i64 {
+    14
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudProfile {
     pub id: String,
@@ -292,6 +379,7 @@ pub struct CloudProfile {
     pub pending_upload_count: i64,
     pub pending_download_count: i64,
     pub pending_bytes: i64,
+    #[serde(default = "default_cloud_stale_days")]
     pub stale_after_days: i64,
 }
 
@@ -304,6 +392,7 @@ pub struct ExternalProfile {
     pub volume_label: String,
     pub relative_dest_path: String,
     /// `two_way_additive` | `push_only`
+    #[serde(default = "default_cloud_direction")]
     pub direction: String,
     pub enabled: bool,
     /// `manual` | `on_connect` | `interval` | `daily`
@@ -319,6 +408,7 @@ pub struct ExternalProfile {
     pub pending_push_count: i64,
     pub pending_pull_count: i64,
     pub pending_bytes: i64,
+    #[serde(default = "default_external_stale_days")]
     pub stale_after_days: i64,
 }
 

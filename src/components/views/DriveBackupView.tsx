@@ -50,6 +50,8 @@ function externalVerifyStamp(p: ExternalProfile): string {
   return JSON.stringify([
     p.last_sync_at,
     p.last_verify_at,
+    p.last_status,
+    p.last_error,
     p.pending_push_count,
     p.pending_pull_count,
     p.pending_bytes,
@@ -58,9 +60,9 @@ function externalVerifyStamp(p: ExternalProfile): string {
 
 function driveActionLabel(direction: string): string {
   switch (direction) {
-    case 'push':
+    case 'upload':
       return 'Copy to Drive';
-    case 'pull':
+    case 'download':
       return 'Copy from Drive';
     case 'backfill_replace':
       return 'GPS Update';
@@ -118,12 +120,9 @@ export const DriveBackupView: React.FC = () => {
   };
 
   const openNewProfile = () => {
-    const firstExt = volumes.find((v) => !v.has_dcim);
-    openEditor({
-      ...BLANK_EXTERNAL,
-      volume_uuid: firstExt?.volume_uuid ?? '',
-      volume_label: firstExt?.label ?? '',
-    });
+    // Never preselect an arbitrary drive: the user must explicitly pick the
+    // exact volume chip so a profile cannot silently bind to the wrong drive.
+    openEditor({ ...BLANK_EXTERNAL });
   };
 
   const setProfileBusy = (id: string, kind: 'verify' | 'sync' | null) => {
@@ -137,17 +136,37 @@ export const DriveBackupView: React.FC = () => {
     });
   };
 
-  const matchVolume = (p: ExternalProfile) =>
-    volumes.find((v) =>
-      p.volume_uuid
-        ? v.volume_uuid.toLowerCase() === p.volume_uuid.toLowerCase()
-        : Boolean(p.volume_label) && v.label.toLowerCase() === p.volume_label.toLowerCase(),
+  const matchVolume = (p: ExternalProfile) => {
+    const uuid = p.volume_uuid.trim();
+    const label = p.volume_label.trim();
+    const matches = volumes.filter((v) =>
+      uuid
+        ? v.volume_uuid.trim().toLowerCase() === uuid.toLowerCase()
+        : Boolean(label) && v.label.trim().toLowerCase() === label.toLowerCase(),
     );
+    return matches.length === 1 ? matches[0] : undefined;
+  };
 
   const handleSave = async () => {
     if (!editing) return;
     if (!editing.name.trim() || !editing.local_root.trim() || !editing.volume_label.trim()) {
       notifyError('Name, local root, and target external drive are required.');
+      return;
+    }
+    if (!editing.volume_uuid.trim()) {
+      notifyError('Pick the exact connected drive from the list before saving (label-only matching can grab the wrong drive).');
+      return;
+    }
+    if (!editing.relative_dest_path.trim()) {
+      notifyError('Backup folder path on the drive is required.');
+      return;
+    }
+    if (
+      editing.relative_dest_path.trim().startsWith('/') ||
+      editing.relative_dest_path.trim().startsWith('\\') ||
+      editing.relative_dest_path.split(/[\\/]/).some((s) => s === '..')
+    ) {
+      notifyError('Backup folder path must be relative to the drive root and contain no ".." segments.');
       return;
     }
     if (editing.schedule_mode === 'daily') {
@@ -172,6 +191,10 @@ export const DriveBackupView: React.FC = () => {
       const savedId = editing.id;
       await api.saveExternalProfile({
         ...editing,
+        local_root: editing.local_root.trim(),
+        volume_uuid: editing.volume_uuid.trim(),
+        volume_label: editing.volume_label.trim(),
+        relative_dest_path: editing.relative_dest_path.trim(),
         schedule_value: editing.schedule_value.trim(),
         stale_after_days: parsedDays,
       });
@@ -194,10 +217,12 @@ export const DriveBackupView: React.FC = () => {
     setProfileBusy(profileId, 'verify');
     try {
       const rep = await api.verifyExternal(profileId, deepMd5);
-      await refreshProfiles();
-      const freshProfile = useSyncStore
-        .getState()
-        .externalProfiles.find((e) => e.id === profileId);
+      const refreshed = await refreshProfiles();
+      const direct = await api.listExternalProfiles().catch(() => null);
+      const freshProfile =
+        direct?.find((e) => e.id === profileId) ??
+        refreshed?.externalProfiles.find((e) => e.id === profileId) ??
+        useSyncStore.getState().externalProfiles.find((e) => e.id === profileId);
       const checkedMs = Date.parse(rep.checked_at);
       const syncMs = freshProfile?.last_sync_at ? Date.parse(freshProfile.last_sync_at) : Number.NaN;
       const verifyMs = freshProfile?.last_verify_at
@@ -250,21 +275,31 @@ export const DriveBackupView: React.FC = () => {
     setProfileBusy(profile.id, 'sync');
     try {
       const res = await api.syncExternal(profile.id, restoreMode);
+      const conflicts = res.conflicts_count ?? 0;
       const summary = `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.pushed_count} pushed, ↓${res.pulled_count} pulled (${formatBytes(res.bytes_transferred)})`;
       if (res.failed_count > 0) {
         notifyError(`${summary} — ${res.failed_count} file(s) failed (see Activity for details).`);
+      } else if (conflicts > 0) {
+        notifyInfo(`${summary} — ${conflicts} conflict(s) were skipped and need review (run Check to see them).`);
       } else {
         notifySuccess(`${summary}.`);
       }
-      setReports((prev) => {
-        const next = { ...prev };
-        delete next[profile.id];
-        return next;
-      });
+      if (conflicts === 0) {
+        setReports((prev) => {
+          const next = { ...prev };
+          delete next[profile.id];
+          return next;
+        });
+      }
       await refreshProfiles();
       await refreshJobs();
     } catch (err) {
-      notifyError(err, 'External drive sync failed');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('follow-up pass has been queued')) {
+        notifyInfo('A sync is already running for this drive; your pass was queued and will run automatically.');
+      } else {
+        notifyError(err, 'External drive sync failed');
+      }
     } finally {
       setProfileBusy(profile.id, null);
     }
@@ -332,6 +367,7 @@ export const DriveBackupView: React.FC = () => {
         <div className="card" style={{ marginBottom: 18 }}>
           <div className="card-body stack-md">
             <strong>{editing.id ? 'Edit Backup Drive' : 'Add External Backup Drive'}</strong>
+            <fieldset disabled={Boolean(editing.id && busyMap[editing.id])} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
             <div className="grid-2">
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span>Name</span>
@@ -516,11 +552,12 @@ export const DriveBackupView: React.FC = () => {
               onChange={(v) => setEditing({ ...editing, write_marker_file: v })}
             />
 
+            </fieldset>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="button" onClick={() => setEditing(null)}>
                 Cancel
               </button>
-              <button type="button" className="button button-primary" onClick={() => void handleSave()}>
+              <button type="button" className="button button-primary" disabled={Boolean(editing.id && busyMap[editing.id])} onClick={() => void handleSave()}>
                 Save Backup Drive
               </button>
             </div>

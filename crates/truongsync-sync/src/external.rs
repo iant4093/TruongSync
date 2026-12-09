@@ -49,6 +49,8 @@ pub struct ExternalSyncResult {
     pub pushed_count: usize,
     pub backfill_replaced_count: usize,
     pub failed_count: usize,
+    #[serde(default)]
+    pub conflicts_count: usize,
     pub bytes_transferred: u64,
     pub duration_ms: u64,
     pub failures: Vec<(String, String)>,
@@ -129,6 +131,9 @@ fn scan_dir(
             || matches_exclude_patterns(&rel, exclude_patterns)
             || lower_rel.ends_with(".truongsync.part")
             || lower_rel.ends_with(".partial")
+            || lower_rel.ends_with(".crdownload")
+            || lower_rel.ends_with(".download")
+            || lower_rel.ends_with(".aria2")
             || lower_rel.ends_with("_exiftool_tmp")
             || (ignore_root_markers && is_timestamped_marker_filename(&rel))
         {
@@ -161,16 +166,80 @@ fn scan_dir(
 
 pub fn resolve_external_target(profile: &ExternalProfile) -> Option<(DetectedVolume, PathBuf)> {
     let vol = find_mounted_volume(&profile.volume_uuid, &profile.volume_label)?;
-    let rel = profile
-        .relative_dest_path
-        .trim()
-        .trim_start_matches(['/', '\\']);
-    let dest = if rel.is_empty() {
-        PathBuf::from(&vol.mount_path)
-    } else {
-        join_rel_path(Path::new(&vol.mount_path), rel)
-    };
+    let rel = profile.relative_dest_path.trim();
+    // Reject empty/traversal/drive-prefixed destinations instead of silently
+    // flattening them onto the volume root or a different folder.
+    if rel.is_empty() {
+        return None;
+    }
+    if crate::cloud::validate_relative_segments(rel, "Folder Path").is_err() {
+        return None;
+    }
+    if rel.starts_with(['/', '\\']) {
+        return None;
+    }
+    let dest = join_rel_path(Path::new(&vol.mount_path), rel);
     Some((vol, dest))
+}
+
+/// True when either path is equal to or a descendant of the other (compared on
+/// canonical-or-lexically-normalized absolute components).
+fn roots_overlap(a: &Path, b: &Path) -> bool {
+    fn norm_components(p: &Path) -> Vec<String> {
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(p)
+        };
+        // Canonicalize the longest existing ancestor, then append the rest.
+        let mut ancestor = abs.as_path();
+        let mut rest: Vec<String> = Vec::new();
+        loop {
+            if ancestor.exists() {
+                break;
+            }
+            match ancestor.file_name() {
+                Some(name) => {
+                    rest.push(name.to_string_lossy().into_owned());
+                    ancestor = ancestor.parent().unwrap_or(Path::new("/"));
+                }
+                None => break,
+            }
+        }
+        let base = std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        let mut out: Vec<String> = Vec::new();
+        for comp in base.components() {
+            use std::path::Component;
+            match comp {
+                Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
+                Component::RootDir => out.push("/".into()),
+                Component::Prefix(pfx) => out.push(pfx.as_os_str().to_string_lossy().into_owned()),
+                _ => {}
+            }
+        }
+        for seg in rest.iter().rev() {
+            if seg == ".." {
+                out.pop();
+            } else if seg != "." {
+                out.push(seg.clone());
+            }
+        }
+        #[cfg(windows)]
+        {
+            out = out.into_iter().map(|s| s.to_lowercase()).collect();
+        }
+        out
+    }
+    let ca = norm_components(a);
+    let cb = norm_components(b);
+    let (short, long) = if ca.len() <= cb.len() {
+        (&ca, &cb)
+    } else {
+        (&cb, &ca)
+    };
+    long.iter().take(short.len()).eq(short.iter())
 }
 
 struct ExternalVerifyContext {
@@ -286,11 +355,18 @@ fn verify_external_roots_inner(
     restore_mode: bool,
     cancel: &CancellationToken,
 ) -> Result<ExternalVerifyContext> {
+    if roots_overlap(local_root, ext_root) {
+        return Err(anyhow!(
+            "Local root {} overlaps the external backup destination {}; refusing to sync (would copy the backup into itself).",
+            local_root.display(),
+            ext_root.display()
+        ));
+    }
     let ext_root_exists = ext_root.exists();
     let exclude_patterns = db
         .load_settings()
-        .map(|s| s.backup_exclude_patterns)
-        .unwrap_or_default();
+        .context("failed to load settings for external verify")?
+        .backup_exclude_patterns;
     let scan_cancel = cancel.child_token();
     let (local_res, ext_res) = std::thread::scope(|s| {
         let sc_local = scan_cancel.clone();
@@ -351,17 +427,30 @@ fn verify_external_roots_inner(
             .push(k.clone());
     }
 
-    // Only prune stale manifest rows when ext_root actually exists (never wipe tombstones on renamed folder!)
-    if ext_root_exists {
-        let stale_manifest: Vec<String> = manifest
+    // Compute stale-prune candidates now, execute after the loop with the
+    // other writes (sync only, never restore, never for exclude-hidden keys).
+    // Lowercase-aware so case-only renames keep tombstones.
+    let stale_manifest_prune: Vec<String> = if ext_root_exists && !restore_mode {
+        let local_lower: HashSet<String> = local_map.keys().map(|k| k.to_lowercase()).collect();
+        let ext_lower: HashSet<String> = ext_map.keys().map(|k| k.to_lowercase()).collect();
+        manifest
             .keys()
-            .filter(|k| !local_map.contains_key(*k) && !ext_map.contains_key(*k))
+            .filter(|k| {
+                let lk = k.to_lowercase();
+                !local_lower.contains(&lk)
+                    && !ext_lower.contains(&lk)
+                    && !matches_exclude_patterns(k, &exclude_patterns)
+                    && !truongsync_db::models::is_mac_metadata_path(k)
+            })
             .cloned()
-            .collect();
-        if !stale_manifest.is_empty() {
-            let _ = db.prune_manifest_entries("external", &profile.id, &stale_manifest);
-        }
-    }
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let manifest_lower: HashMap<String, String> = manifest
+        .keys()
+        .map(|k| (k.to_lowercase(), k.clone()))
+        .collect();
 
     let mut keys: Vec<&String> = local_map
         .keys()
@@ -386,12 +475,20 @@ fn verify_external_roots_inner(
         }
         match (local_map.get(rel), ext_map.get(rel)) {
             (Some(l), Some(e)) => {
-                if intentional_by_rel.contains_key(rel) || (deep_md5 && l.size == e.size) {
+                let manifest_confirms = manifest.get(rel).is_some_and(|m| {
+                    m.size_bytes == l.size as i64
+                        && m.mtime_unix == l.mtime_unix
+                        && m.state == "synced"
+                });
+                if intentional_by_rel.contains_key(rel)
+                    || (deep_md5 && l.size == e.size)
+                    || (l.size == e.size && !manifest_confirms)
+                {
                     md5_targets.insert(l.abs_path.as_path());
                     md5_targets.insert(e.abs_path.as_path());
                 }
             }
-            (Some(l), None) if deep_md5 => {
+            (Some(l), None) => {
                 if let Some(ext_variant) = ext_lower_groups.get(&lower).and_then(|v| v.first()) {
                     let e = &ext_map[ext_variant];
                     if l.size == e.size {
@@ -400,7 +497,7 @@ fn verify_external_roots_inner(
                     }
                 }
             }
-            (None, Some(e)) if deep_md5 => {
+            (None, Some(e)) => {
                 if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
                     let l = &local_map[loc_variant];
                     if l.size == e.size {
@@ -491,6 +588,14 @@ fn verify_external_roots_inner(
         let loc = local_map.get(rel);
         let ext = ext_map.get(rel);
 
+        // Ext-side-only duplicates are irrelevant to a push_only profile that
+        // will never touch them; don't pin it at needs_review forever.
+        if ext_exact_dups.contains(rel)
+            && loc.is_none()
+            && !(profile.direction == "two_way_additive" || restore_mode)
+        {
+            continue;
+        }
         if local_exact_dups.contains(rel) || ext_exact_dups.contains(rel) {
             conflicts.push(SyncDiffItem {
                 rel_path: rel.clone(),
@@ -507,7 +612,10 @@ fn verify_external_roots_inner(
         let lower = rel.to_lowercase();
         let loc_bucket_len = local_lower_groups.get(&lower).map_or(0, Vec::len);
         let ext_bucket_len = ext_lower_groups.get(&lower).map_or(0, Vec::len);
-        if loc_bucket_len > 1 || ext_bucket_len > 1 {
+        if loc_bucket_len > 1
+            || (ext_bucket_len > 1
+                && (profile.direction == "two_way_additive" || restore_mode || loc_bucket_len > 0))
+        {
             conflicts.push(SyncDiffItem {
                 rel_path: rel.clone(),
                 direction: "conflict".into(),
@@ -526,18 +634,38 @@ fn verify_external_roots_inner(
                 if let Some(ext_variant) = ext_lower_groups.get(&lower).and_then(|v| v.first()) {
                     if handled_case_buckets.insert(lower) {
                         let e = &ext_map[ext_variant];
+                        if intentional_by_rel.contains_key(rel) {
+                            conflicts.push(SyncDiffItem {
+                                rel_path: rel.clone(),
+                                direction: "conflict".into(),
+                                local_bytes: Some(l.size),
+                                remote_bytes: Some(e.size),
+                                note: Some(
+                                    "Pending GPS update on a case-variant path needs manual review"
+                                        .into(),
+                                ),
+                            });
+                            continue;
+                        }
                         let same = if l.size != e.size {
                             false
-                        } else if deep_md5 {
+                        } else {
                             match (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)) {
                                 (Ok(lm), Ok(em)) => lm == em,
                                 _ => false,
                             }
-                        } else {
-                            true
                         };
                         if same {
                             up_to_date_count += 1;
+                            confirmed_both.push(ManifestEntry {
+                                profile_kind: "external".into(),
+                                profile_id: profile.id.clone(),
+                                rel_path: ext_variant.clone(),
+                                size_bytes: l.size as i64,
+                                md5_hash: None,
+                                mtime_unix: l.mtime_unix,
+                                state: "synced".into(),
+                            });
                         } else {
                             conflicts.push(SyncDiffItem {
                                 rel_path: rel.clone(),
@@ -565,18 +693,38 @@ fn verify_external_roots_inner(
                 if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
                     if handled_case_buckets.insert(lower) {
                         let l = &local_map[loc_variant];
+                        if intentional_by_rel.contains_key(loc_variant.as_str()) {
+                            conflicts.push(SyncDiffItem {
+                                rel_path: rel.clone(),
+                                direction: "conflict".into(),
+                                local_bytes: Some(l.size),
+                                remote_bytes: Some(e.size),
+                                note: Some(
+                                    "Pending GPS update on a case-variant path needs manual review"
+                                        .into(),
+                                ),
+                            });
+                            continue;
+                        }
                         let same = if l.size != e.size {
                             false
-                        } else if deep_md5 {
+                        } else {
                             match (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)) {
                                 (Ok(lm), Ok(em)) => lm == em,
                                 _ => false,
                             }
-                        } else {
-                            true
                         };
                         if same {
                             up_to_date_count += 1;
+                            confirmed_both.push(ManifestEntry {
+                                profile_kind: "external".into(),
+                                profile_id: profile.id.clone(),
+                                rel_path: rel.clone(),
+                                size_bytes: l.size as i64,
+                                md5_hash: None,
+                                mtime_unix: l.mtime_unix,
+                                state: "synced".into(),
+                            });
                         } else {
                             conflicts.push(SyncDiffItem {
                                 rel_path: rel.clone(),
@@ -592,9 +740,10 @@ fn verify_external_roots_inner(
                     continue;
                 }
 
-                let was_synced = manifest.contains_key(rel);
-                if was_synced && !restore_mode {
-                    new_tombstones.push(rel.clone());
+                let was_synced_key = manifest_lower.get(&lower).cloned();
+                let was_synced = was_synced_key.is_some();
+                if let (Some(stored_key), false) = (&was_synced_key, restore_mode) {
+                    new_tombstones.push(stored_key.clone());
                     tombstoned_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "tombstone_restore".into(),
@@ -622,26 +771,44 @@ fn verify_external_roots_inner(
             }
             (Some(l), Some(e)) => {
                 if let Some((ids, pre_set, post_md5)) = intentional_by_rel.get(rel) {
-                    if let (Ok(ext_md5), Ok(loc_md5)) =
-                        (lookup_md5(&e.abs_path), lookup_md5(&l.abs_path))
-                    {
-                        if ext_md5.eq_ignore_ascii_case(post_md5) {
-                            auto_applied_update_ids.extend(ids.iter().cloned());
-                        } else if pre_set.contains(&ext_md5.to_ascii_lowercase())
-                            && loc_md5.eq_ignore_ascii_case(post_md5)
-                        {
-                            pending_bytes = pending_bytes.saturating_add(l.size);
-                            backfill_updates.push(SyncDiffItem {
-                                rel_path: rel.clone(),
-                                direction: "backfill_replace".into(),
-                                local_bytes: Some(l.size),
-                                remote_bytes: Some(e.size),
-                                note: Some(
-                                    "Safe GPS backfill update (external matches pre-tag MD5)"
-                                        .into(),
-                                ),
-                            });
-                            continue;
+                    let loc_ok = lookup_md5(&l.abs_path);
+                    let ext_ok = lookup_md5(&e.abs_path);
+                    let local_is_post = loc_ok
+                        .as_ref()
+                        .map(|m| m.eq_ignore_ascii_case(post_md5))
+                        .unwrap_or(false);
+                    if local_is_post {
+                        match ext_ok.as_deref() {
+                            Ok(ext_md5) if ext_md5.eq_ignore_ascii_case(post_md5) => {
+                                auto_applied_update_ids.extend(ids.iter().cloned());
+                            }
+                            Ok(ext_md5) if pre_set.contains(&ext_md5.to_ascii_lowercase()) => {
+                                pending_bytes = pending_bytes.saturating_add(l.size);
+                                backfill_updates.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "backfill_replace".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(e.size),
+                                    note: Some(
+                                        "Safe GPS backfill update (external matches pre-tag MD5)"
+                                            .into(),
+                                    ),
+                                });
+                                continue;
+                            }
+                            _ => {
+                                conflicts.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "conflict".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(e.size),
+                                    note: Some(
+                                        "Pending GPS update cannot be safely applied (external changed since tagging)"
+                                            .into(),
+                                    ),
+                                });
+                                continue;
+                            }
                         }
                     }
                 }
@@ -667,7 +834,33 @@ fn verify_external_roots_inner(
                         }
                     }
                 } else {
-                    true
+                    // Quick mode: trust size only when the manifest confirms the
+                    // file is unchanged since the last confirmed sync; otherwise
+                    // hash-compare instead of sealing a same-size edit as synced.
+                    let manifest_confirms = manifest.get(rel).is_some_and(|m| {
+                        m.size_bytes == l.size as i64
+                            && m.mtime_unix == l.mtime_unix
+                            && m.state == "synced"
+                    });
+                    if manifest_confirms {
+                        true
+                    } else {
+                        match (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)) {
+                            (Ok(lm), Ok(em)) => lm == em,
+                            (Err(err), _) => {
+                                hash_error_note = Some(format!(
+                                    "Failed reading local file for MD5 verification: {err}"
+                                ));
+                                false
+                            }
+                            (_, Err(err)) => {
+                                hash_error_note = Some(format!(
+                                    "Failed reading external file for MD5 verification: {err}"
+                                ));
+                                false
+                            }
+                        }
+                    }
                 };
 
                 if content_same {
@@ -710,15 +903,21 @@ fn verify_external_roots_inner(
         }
     }
 
+    if !stale_manifest_prune.is_empty() {
+        db.prune_manifest_entries("external", &profile.id, &stale_manifest_prune)
+            .context("failed to prune stale manifest entries")?;
+    }
     if !confirmed_both.is_empty() {
-        let _ = db.upsert_manifest_entries(&confirmed_both);
+        db.upsert_manifest_entries(&confirmed_both)
+            .context("failed to persist manifest entries")?;
     }
     if !new_tombstones.is_empty() {
-        let _ = db.mark_local_tombstones("external", &profile.id, &new_tombstones);
+        db.mark_local_tombstones("external", &profile.id, &new_tombstones)
+            .context("failed to persist tombstones")?;
     }
     if !auto_applied_update_ids.is_empty() {
-        let _ =
-            db.mark_intentional_updates_applied(&auto_applied_update_ids, "external", &profile.id);
+        db.mark_intentional_updates_applied(&auto_applied_update_ids, "external", &profile.id)
+            .context("failed to mark intentional updates applied")?;
     }
 
     let status = if !conflicts.is_empty() {
@@ -730,7 +929,7 @@ fn verify_external_roots_inner(
     };
 
     if !restore_mode {
-        let _ = db.update_external_freshness(
+        db.update_external_freshness(
             &profile.id,
             false,
             true,
@@ -739,7 +938,8 @@ fn verify_external_roots_inner(
             (to_push.len() + backfill_updates.len()) as i64,
             to_pull.len() as i64,
             pending_bytes as i64,
-        );
+        )
+        .context("failed to persist external freshness")?;
     }
 
     let report = ExternalVerifyReport {
@@ -765,6 +965,37 @@ fn verify_external_roots_inner(
         ext_map,
         intentional_by_rel,
     })
+}
+
+/// Deletes stale `.ts-ext.<pid>.<seq>.truongsync.part` files whose pid is not
+/// the current process. Best-effort: any failure is silently skipped.
+fn sweep_stale_ext_parts(root: &Path) {
+    if !root.is_dir() {
+        return;
+    }
+    let my_pid = std::process::id().to_string();
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .max_depth(8)
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(".ts-ext.") else {
+            continue;
+        };
+        if !rest.ends_with(".truongsync.part") {
+            continue;
+        }
+        let pid_part = rest.split('.').next().unwrap_or("");
+        if pid_part == my_pid {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
 }
 
 struct ExtPartGuard {
@@ -1053,7 +1284,15 @@ fn capture_mount_identity(mount_path: &Path, volume_label: &str) -> Result<Optio
     #[cfg(windows)]
     {
         let _ = mount_meta;
-        Ok(query_windows_volume_guid(mount_path).map(MountIdentity::WindowsVolumeGuid))
+        // Fail closed: without a GUID there is no identity to recheck against,
+        // and a same-letter volume swap would be undetectable.
+        match query_windows_volume_guid(mount_path) {
+            Some(g) => Ok(Some(MountIdentity::WindowsVolumeGuid(g))),
+            None => Err(anyhow!(
+                "External drive '{}' volume identity could not be read; refusing to sync without mount verification.",
+                volume_label
+            )),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1065,6 +1304,7 @@ fn capture_mount_identity(mount_path: &Path, volume_label: &str) -> Result<Optio
 #[allow(clippy::too_many_arguments)]
 fn atomic_copy_preserve_mtime(
     dst_root: &Path,
+    src_root: &Path,
     src: &Path,
     dst: &Path,
     allow_overwrite: bool,
@@ -1075,8 +1315,21 @@ fn atomic_copy_preserve_mtime(
     cancel: &CancellationToken,
 ) -> Result<(u64, i64)> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    // Ancestor validation is per-file, never cached-skipped: a parent swapped
+    // for a symlink mid-run must not redirect later copies outside the root.
+    crate::cloud::ensure_no_symlink_ancestors(dst_root, dst)?;
+    crate::cloud::ensure_no_symlink_ancestors(src_root, src)?;
+    if src
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(anyhow!(
+            "Refusing to read symlink source: {}",
+            src.display()
+        ));
+    }
     if !skip_parent_setup {
-        crate::cloud::ensure_no_symlink_ancestors(dst_root, dst)?;
         std::fs::create_dir_all(parent)?;
     } else if let Ok(meta) = dst.symlink_metadata() {
         if meta.file_type().is_symlink() {
@@ -1099,7 +1352,10 @@ fn atomic_copy_preserve_mtime(
         ));
     }
 
-    let meta = std::fs::metadata(src)?;
+    // Open first, then stat the handle: size/mtime describe the bytes we read,
+    // not whatever the path pointed at before opening.
+    let mut r = File::open(src)?;
+    let meta = r.metadata()?;
     let expected = meta.len();
     let mtime = meta.modified().ok();
     let mtime_unix = mtime
@@ -1113,13 +1369,13 @@ fn atomic_copy_preserve_mtime(
         std::process::id(),
         seq
     ));
-    let mut guard = ExtPartGuard::new(part.clone());
 
-    let mut r = File::open(src)?;
     let mut w = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&part)?;
+    // Arm cleanup only after we actually created the part file.
+    let mut guard = ExtPartGuard::new(part.clone());
     use md5::Digest;
     let mut copied = 0u64;
     let mut hasher = expected_src_md5.map(|_| md5::Md5::new());
@@ -1161,6 +1417,19 @@ fn atomic_copy_preserve_mtime(
                 src.display()
             ));
         }
+    }
+    // Detect same-size in-place mutation during the copy via the open handle.
+    {
+        let after = r.metadata()?;
+        if after.len() != expected || after.modified().ok() != mtime {
+            return Err(anyhow!(
+                "source changed during copy (size/mtime): {}",
+                src.display()
+            ));
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Sync cancelled."));
     }
     if let Some(pre_set) = expected_dst_pre_md5s {
         let live_dst_md5 = compute_file_md5_with_buf(dst, buf)?;
@@ -1277,6 +1546,10 @@ where
 {
     let started = Instant::now();
     check_mount_device_identity(mount_guard)?;
+    // Sweep orphaned `.ts-ext.*.truongsync.part` files from crashed/killed
+    // runs (scans ignore them, disk fills silently otherwise).
+    sweep_stale_ext_parts(local_root);
+    sweep_stale_ext_parts(ext_root);
     if !local_root.is_dir() {
         if !restore_mode {
             return Err(anyhow!(
@@ -1480,6 +1753,7 @@ where
                 let skip_parent = ensure_parent_cached(local_root, &dst, &validated_local_parents);
                 match atomic_copy_preserve_mtime(
                     local_root,
+                    ext_root,
                     &src,
                     &dst,
                     false,
@@ -1544,6 +1818,7 @@ where
                 let skip_parent = ensure_parent_cached(ext_root, &dst, &validated_ext_parents);
                 match atomic_copy_preserve_mtime(
                     ext_root,
+                    local_root,
                     &src,
                     &dst,
                     false,
@@ -1619,6 +1894,7 @@ where
                 // Stream-verify copied bytes == post_md5 AND re-verify dst == pre_set right before commit!
                 match atomic_copy_preserve_mtime(
                     ext_root,
+                    local_root,
                     &src,
                     &dst,
                     true,
@@ -1658,6 +1934,43 @@ where
         );
     });
 
+    // Disconnect/cancel/final-identity checks come BEFORE manifest/applied
+    // persistence: files committed during a swap window must not be blessed
+    // as synced. On any of these failures, persist partial freshness first so
+    // pending counts reflect work already done, then return the error.
+    let write_partial_freshness = |msg: &str| {
+        let transferred = bytes.load(Ordering::Relaxed);
+        let rem_push = if restore_mode {
+            (report.to_push.len() + report.backfill_updates.len()) as i64
+        } else {
+            push_failures.load(Ordering::Relaxed) as i64
+        };
+        let rem_pull = pull_failures.load(Ordering::Relaxed) as i64;
+        let rem_bytes = report.pending_bytes.saturating_sub(transferred);
+        let _ = db.update_external_freshness(
+            &profile.id,
+            false,
+            true,
+            "partial",
+            Some(msg),
+            rem_push,
+            rem_pull,
+            rem_bytes as i64,
+        );
+    };
+    if let Some(err_msg) = disconnect_err.lock().take() {
+        write_partial_freshness(&err_msg);
+        return Err(anyhow!(err_msg));
+    }
+    if cancel.is_cancelled() {
+        write_partial_freshness("Sync cancelled.");
+        return Err(anyhow!("Sync cancelled."));
+    }
+    if let Err(e) = check_mount_device_identity(mount_guard) {
+        write_partial_freshness(&e.to_string());
+        return Err(e);
+    }
+
     // Record manifest ONLY for files that actually transferred cleanly (reusing copied size & mtime)
     let ok_entries: Vec<ManifestEntry> = succeeded_rels
         .lock()
@@ -1672,37 +1985,39 @@ where
             state: "synced".into(),
         })
         .collect();
-    let _ = db.upsert_manifest_entries(&ok_entries);
+    if let Err(e) = db.upsert_manifest_entries(&ok_entries) {
+        write_partial_freshness(&format!("failed to record manifest: {e}"));
+        return Err(e).context("failed to persist external manifest entries");
+    }
 
     let applied_ids = applied_update_ids.lock().clone();
     if !applied_ids.is_empty() {
-        let _ = db.mark_intentional_updates_applied(&applied_ids, "external", &profile.id);
+        if let Err(e) = db.mark_intentional_updates_applied(&applied_ids, "external", &profile.id) {
+            write_partial_freshness(&format!("failed to record GPS backfills: {e}"));
+            return Err(e).context("failed to mark GPS backfills applied");
+        }
     }
 
-    if let Some(err_msg) = disconnect_err.lock().take() {
-        return Err(anyhow!(err_msg));
-    }
+    let mut failed_list = failures.lock().clone();
 
-    if cancel.is_cancelled() {
-        return Err(anyhow!("Sync cancelled."));
-    }
-
-    // Mandatory final unthrottled mount identity check before declaring sync complete
-    check_mount_device_identity(mount_guard)?;
-
-    let failed_list = failures.lock().clone();
-    let failed_count = failed_list.len();
-
-    // Update timestamped marker file inside `ext_root` ONLY when writable, zero failures, and opted in
-    if failed_count == 0
+    // Update timestamped marker file inside `ext_root` ONLY when writable, zero
+    // failures, no conflicts, and opted in. Marker errors count as failures.
+    if failed_list.is_empty()
+        && report.conflicts.is_empty()
         && !restore_mode
         && profile.write_marker_file
         && ext_writable
         && ext_root.is_dir()
         && check_mount_device_identity(mount_guard).is_ok()
     {
-        let _ = update_last_sync_marker_file(ext_root);
+        if let Err(e) = update_last_sync_marker_file(ext_root) {
+            failed_list.push((
+                "Last Sync marker".into(),
+                format!("failed to write sync marker: {e:#}"),
+            ));
+        }
     }
+    let failed_count = failed_list.len();
 
     let rem_push = if restore_mode {
         (report.to_push.len() + report.backfill_updates.len()) as i64
@@ -1710,15 +2025,24 @@ where
         push_failures.load(Ordering::Relaxed) as i64
     };
     let rem_pull = pull_failures.load(Ordering::Relaxed) as i64;
+    let transferred = bytes.load(Ordering::Relaxed);
     let rem_bytes: u64 = if restore_mode {
         report
             .to_push
             .iter()
             .chain(report.backfill_updates.iter())
             .filter_map(|i| i.local_bytes)
-            .sum()
-    } else if failed_count > 0 {
-        report.pending_bytes
+            .sum::<u64>()
+            .saturating_add(
+                report
+                    .to_pull
+                    .iter()
+                    .filter_map(|i| i.remote_bytes)
+                    .sum::<u64>()
+                    .saturating_sub(transferred),
+            )
+    } else if failed_count > 0 || !report.conflicts.is_empty() {
+        report.pending_bytes.saturating_sub(transferred)
     } else {
         0
     };
@@ -1734,12 +2058,18 @@ where
     };
     let err_msg = if failed_count > 0 {
         Some(format!("{failed_count} file(s) failed to copy"))
+    } else if !report.conflicts.is_empty() {
+        Some(format!(
+            "{} file(s) need review (conflicts)",
+            report.conflicts.len()
+        ))
     } else {
         None
     };
+    let synced = failed_count == 0 && report.conflicts.is_empty() && !restore_mode;
     db.update_external_freshness(
         &profile.id,
-        failed_count == 0 && !restore_mode,
+        synced,
         true,
         status,
         err_msg.as_deref(),
@@ -1754,6 +2084,7 @@ where
         pushed_count: pushed.load(Ordering::Relaxed),
         backfill_replaced_count: backfilled.load(Ordering::Relaxed),
         failed_count,
+        conflicts_count: report.conflicts.len(),
         bytes_transferred: bytes.load(Ordering::Relaxed),
         duration_ms: started.elapsed().as_millis() as u64,
         failures: failed_list,

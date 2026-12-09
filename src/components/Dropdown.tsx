@@ -25,9 +25,11 @@ export function Dropdown<T extends string | number>({
   disabled?: boolean;
 }) {
   const id = useId();
+  const triggerId = `${id}-trigger`;
   const activeNav = useSyncStore((s) => s.activeNav);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLUListElement>(null);
+  const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState<CSSProperties>({});
@@ -39,7 +41,17 @@ export function Dropdown<T extends string | number>({
     setOpen(false);
   }, [activeNav]);
 
+  useEffect(() => {
+    if (disabled || options.length === 0) setOpen(false);
+  }, [disabled, options.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current[active]?.scrollIntoView({ block: 'nearest' });
+  }, [open, active]);
+
   const choose = (index: number) => {
+    if (disabled) return;
     const option = options[index];
     if (option && option[0] !== value) onChange(option[0]);
     setOpen(false);
@@ -123,10 +135,13 @@ export function Dropdown<T extends string | number>({
     <div className={`dropdown ${className}`}>
       <button
         ref={trigger}
+        id={triggerId}
         type="button"
         className="button dropdown-trigger"
         role="combobox"
         aria-label={label}
+        aria-haspopup="listbox"
+        aria-activedescendant={open ? `${id}-opt-${active}` : undefined}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         disabled={disabled || options.length === 0}
@@ -145,9 +160,14 @@ export function Dropdown<T extends string | number>({
             {options.map(([key, text], index) => (
               <li
                 key={String(key)}
+                id={`${id}-opt-${index}`}
+                ref={(el) => {
+                  optionRefs.current[index] = el;
+                }}
                 role="option"
                 aria-selected={key === value}
                 className={index === active ? 'is-highlighted' : undefined}
+                onMouseEnter={() => setActive(index)}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => choose(index)}
               >

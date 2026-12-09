@@ -69,6 +69,15 @@ pub fn normalize_import_volume_arg(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Atomically persists the seen-mounts set (temp file + rename in same dir).
+fn write_seen_atomic(path: &std::path::Path, set: &HashSet<String>) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string(set).unwrap_or_default())
+        .context("failed to write seen-mounts temp file")?;
+    std::fs::rename(&tmp, path).context("failed to persist seen-mounts file")?;
+    Ok(())
+}
+
 fn seen_mounts_file() -> PathBuf {
     let paths = truongsync_db::models::StoragePaths::from_data_dir(
         truongsync_db::models::StoragePaths::default_data_dir(),
@@ -101,10 +110,8 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
             // Seed currently-mounted DCIM cards so already-inserted cards don't false-trigger on next mount event
             let seen_file = seen_mounts_file();
             let current_keys = snapshot_current_dcim_keys();
-            let _ = std::fs::write(
-                &seen_file,
-                serde_json::to_string(&current_keys).unwrap_or_default(),
-            );
+            write_seen_atomic(&seen_file, &current_keys)
+                .context("failed to seed seen-mounts file")?;
 
             let exe =
                 std::env::current_exe().context("failed to resolve TruongSync executable path")?;
@@ -147,6 +154,7 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                 .context("failed to invoke launchctl bootstrap")?;
             if !boot_out.status.success() {
                 let stderr = String::from_utf8_lossy(&boot_out.stderr).trim().to_string();
+                let _ = std::fs::remove_file(&plist_path);
                 anyhow::bail!("macOS LaunchAgent failed to load: {stderr}");
             }
             Ok(format!(
@@ -154,9 +162,19 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                 plist_path.display()
             ))
         } else {
-            let _ = std::process::Command::new("/bin/launchctl")
+            let boot_out = std::process::Command::new("/bin/launchctl")
                 .args(["bootout", &service_target])
-                .output();
+                .output()
+                .context("failed to invoke launchctl bootout")?;
+            if !boot_out.status.success() {
+                let stderr = String::from_utf8_lossy(&boot_out.stderr).to_ascii_lowercase();
+                let not_loaded = stderr.contains("no such process")
+                    || stderr.contains("not loaded")
+                    || stderr.contains("could not find");
+                if !not_loaded {
+                    anyhow::bail!("macOS LaunchAgent failed to unload: {}", stderr.trim());
+                }
+            }
             if plist_path.exists() {
                 std::fs::remove_file(&plist_path)?;
             }
@@ -265,9 +283,15 @@ fn set_windows_autoplay_registry(enabled: bool) -> Result<String> {
     } else {
         unsafe {
             let hk = to_wide(&handler_key);
-            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(hk.as_ptr()));
+            let r = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(hk.as_ptr()));
+            if r.0 != 0 && r.0 != 2 {
+                anyhow::bail!("RegDeleteTreeW failed for AutoPlay handler: {r:?}");
+            }
             let pk = to_wide(prog_key);
-            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(pk.as_ptr()));
+            let r = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(pk.as_ptr()));
+            if r.0 != 0 && r.0 != 2 {
+                anyhow::bail!("RegDeleteTreeW failed for AutoPlay ProgID: {r:?}");
+            }
             let val_name = to_wide("TruongSyncImportHandler");
             for evt in events {
                 let ev_key = to_wide(&format!(r"{base}\EventHandlers\{evt}"));
@@ -281,7 +305,11 @@ fn set_windows_autoplay_registry(enabled: bool) -> Result<String> {
                 )
                 .is_ok()
                 {
-                    let _ = RegDeleteValueW(h, PCWSTR(val_name.as_ptr()));
+                    let rv = RegDeleteValueW(h, PCWSTR(val_name.as_ptr()));
+                    if rv.0 != 0 && rv.0 != 2 {
+                        let _ = RegCloseKey(h);
+                        anyhow::bail!("RegDeleteValueW failed for AutoPlay event handler: {rv:?}");
+                    }
                     let _ = RegCloseKey(h);
                 }
             }
@@ -293,23 +321,37 @@ fn set_windows_autoplay_registry(enabled: bool) -> Result<String> {
 /// Fast headless check invoked by macOS LaunchAgent (`truongsync --check-mounts`).
 /// Respects `settings.auto_open_on_sd_insert`, tracks `(mount_path, volume_uuid)` pairs, and
 /// returns `Some(mount_path)` if a brand-new camera card arrived.
-pub fn check_new_sd_card_for_launch_agent() -> Option<String> {
+pub fn check_new_sd_card_for_launch_agent() -> Vec<String> {
     let paths = truongsync_db::models::StoragePaths::from_data_dir(
         truongsync_db::models::StoragePaths::default_data_dir(),
     );
     let _ = paths.ensure_dirs();
     // Open SQLite strictly read-only so `--check-mounts` NEVER mutates or marks active GUI jobs interrupted!
+    // On any DB/settings failure default to NOT launching (never override an
+    // explicit user opt-out on error).
     let auto_open_enabled = truongsync_db::DbHandle::open_readonly(&paths.db_path)
         .ok()
         .and_then(|db| db.load_settings().ok())
         .map(|s| s.auto_open_on_sd_insert)
-        .unwrap_or(true);
+        .unwrap_or(false);
+
+    #[cfg(target_os = "macos")]
+    {
+        // Enumeration failure must not poison the seen set.
+        if std::fs::read_dir("/Volumes").is_err() {
+            return Vec::new();
+        }
+    }
 
     let seen_file = seen_mounts_file();
-    let prev: HashSet<String> = std::fs::read_to_string(&seen_file)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let (prev, seen_corrupt) = match std::fs::read_to_string(&seen_file) {
+        Ok(s) => match serde_json::from_str::<HashSet<String>>(&s) {
+            Ok(set) => (set, false),
+            Err(_) => (HashSet::new(), true),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashSet::new(), false),
+        Err(_) => (HashSet::new(), true),
+    };
 
     let vols = truongsync_ingest::volumes::list_mounted_volumes();
     let current_dcim: Vec<(String, String)> = vols
@@ -318,29 +360,72 @@ pub fn check_new_sd_card_for_launch_agent() -> Option<String> {
         .map(|v| (format!("{}|{}", v.mount_path, v.volume_uuid), v.mount_path))
         .collect();
     let current_set: HashSet<String> = current_dcim.iter().map(|(k, _)| k.clone()).collect();
-    // Always sync `seen_mounts_file` even when auto-open is temporarily disabled, so re-enabling
-    // auto-open never triggers a spurious launch for an already-mounted card.
-    let _ = std::fs::write(
-        &seen_file,
-        serde_json::to_string(&current_set).unwrap_or_default(),
-    );
 
-    if !auto_open_enabled {
-        return None;
+    if seen_corrupt {
+        // Fail closed: baseline current cards as seen, launch nothing.
+        let _ = write_seen_atomic(&seen_file, &current_set);
+        return Vec::new();
     }
 
-    current_dcim
-        .into_iter()
-        .find(|(k, _)| !prev.contains(k))
-        .map(|(_, mount_path)| mount_path)
+    let new_mounts: Vec<String> = current_dcim
+        .iter()
+        .filter(|(k, _)| !prev.contains(k))
+        .map(|(_, m)| m.clone())
+        .collect();
+
+    if !auto_open_enabled {
+        // Mark everything seen so re-enabling never spuriously launches.
+        if write_seen_atomic(&seen_file, &current_set).is_err() {
+            return Vec::new();
+        }
+        return Vec::new();
+    }
+
+    // Persist prev ∪ current-minus-new: new mounts are marked seen only after
+    // a successful launch (record_launch_agent_seen), never before.
+    let new_keys: HashSet<&String> = current_dcim
+        .iter()
+        .filter(|(k, _)| !prev.contains(k))
+        .map(|(k, _)| k)
+        .collect();
+    let persist: HashSet<String> = current_set
+        .iter()
+        .filter(|k| !new_keys.contains(k))
+        .cloned()
+        .collect();
+    if write_seen_atomic(&seen_file, &persist).is_err() {
+        return Vec::new();
+    }
+    new_mounts
+}
+
+/// Records successfully launched mounts in the seen file (called by the
+/// `--check-mounts` entry point only after `launch_gui_for_volume` succeeds).
+pub fn record_launch_agent_seen(mounts: &[String]) {
+    if mounts.is_empty() {
+        return;
+    }
+    let seen_file = seen_mounts_file();
+    let mut set: HashSet<String> = std::fs::read_to_string(&seen_file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    // Re-derive keys for the launched mounts from current volumes.
+    let vols = truongsync_ingest::volumes::list_mounted_volumes();
+    for v in vols.iter().filter(|v| v.has_dcim) {
+        if mounts.iter().any(|m| m == &v.mount_path) {
+            set.insert(format!("{}|{}", v.mount_path, v.volume_uuid));
+        }
+    }
+    let _ = write_seen_atomic(&seen_file, &set);
 }
 
 /// Detaches and launches the main TruongSync GUI app for `mount_path` so the LaunchAgent
 /// helper process can exit immediately (preventing warm-handoff double-consumption and
 /// preventing `launchctl bootout` from killing a running GUI instance).
-pub fn launch_gui_for_volume(mount_path: &str) {
+pub fn launch_gui_for_volume(mount_path: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return false;
     };
     #[cfg(target_os = "macos")]
     {
@@ -352,17 +437,19 @@ pub fn launch_gui_for_volume(mount_path: &str) {
             .filter(|p| p.extension().is_some_and(|e| e == "app"))
         {
             // Wait for `/usr/bin/open` to finish handing off to LaunchServices before helper exits
-            let _ = std::process::Command::new("/usr/bin/open")
+            return std::process::Command::new("/usr/bin/open")
                 .arg("-a")
                 .arg(app_bundle)
                 .args(["--args", "--import-volume", mount_path])
-                .status();
-            return;
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
         }
     }
-    let _ = std::process::Command::new(exe)
+    std::process::Command::new(exe)
         .args(["--import-volume", mount_path])
-        .spawn();
+        .spawn()
+        .is_ok()
 }
 
 #[cfg(test)]

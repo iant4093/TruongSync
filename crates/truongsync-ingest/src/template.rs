@@ -117,13 +117,41 @@ pub fn sanitize_segment(input: &str) -> String {
     while s.ends_with('.') || s.ends_with(' ') {
         s.pop();
     }
-    let trimmed_dots = s.trim_start_matches(['.', ' ']).trim().to_string();
+    // Loop: Unicode trimming can expose a new leading dot (e.g. ".<NBSP>.name").
+    let mut trimmed_dots = s.trim_start_matches(['.', ' ']).trim().to_string();
+    while trimmed_dots.starts_with('.') {
+        trimmed_dots = trimmed_dots
+            .trim_start_matches(['.', ' '])
+            .trim()
+            .to_string();
+    }
     s = trimmed_dots;
+    while s.ends_with('.') || s.ends_with(' ') {
+        s.pop();
+    }
     if s.is_empty() || s == "." || s == ".." {
         return "Untitled".into();
     }
     if is_windows_reserved_name(&s) {
         s.insert(0, '_');
+    }
+    // Cap at the 255-byte component limit on a char boundary, then re-clean
+    // trailing dots/spaces and reserved-name shape exposed by truncation.
+    if s.len() > 255 {
+        let mut cut = 255;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        while s.ends_with('.') || s.ends_with(' ') {
+            s.pop();
+        }
+        if s.is_empty() {
+            return "Untitled".into();
+        }
+        if is_windows_reserved_name(&s) {
+            s.insert(0, '_');
+        }
     }
     if truongsync_db::models::is_mac_metadata_path(&s) {
         s = format!("Shoot_{}", s.trim_start_matches(['.', '_']));

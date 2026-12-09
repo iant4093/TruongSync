@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isTauri } from '../lib/tauri';
+import { notifyError } from '../store/feedback';
 
 export const isWindowsPlatform = (): boolean =>
   typeof navigator !== 'undefined' && /Win/.test(navigator.platform);
@@ -9,7 +10,10 @@ type AppWindow = ReturnType<typeof getCurrentWindow>;
 const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
   if (!isTauri()) return;
   try {
-    void fn(getCurrentWindow()).catch(() => {});
+    void fn(getCurrentWindow()).catch((err) => {
+      console.error('Window action failed:', err);
+      notifyError(err, 'Window action failed');
+    });
   } catch {
     // ignore outside Tauri
   }
@@ -30,20 +34,24 @@ const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> =
 );
 
 let sharedMaximized = false;
+let sharedFullscreen = false;
 const listeners = new Set<(m: boolean) => void>();
 let initialized = false;
+let syncSeq = 0;
 
 export function ensureWindowStateWatcher(): void {
   if (initialized || !isTauri()) return;
-  initialized = true;
   const sync = () => {
+    const mySeq = ++syncSeq;
     try {
       const win = getCurrentWindow();
       void Promise.all([
-        win.isMaximized().catch(() => false),
-        win.isFullscreen().catch(() => false),
+        win.isMaximized().catch(() => sharedMaximized),
+        win.isFullscreen().catch(() => sharedFullscreen),
       ]).then(([m, fs]) => {
+        if (mySeq !== syncSeq) return;
         sharedMaximized = m;
+        sharedFullscreen = fs;
         document.documentElement.classList.toggle('is-maximized', m);
         document.documentElement.classList.toggle('is-fullscreen', fs);
         listeners.forEach((fn) => fn(m));
@@ -54,9 +62,17 @@ export function ensureWindowStateWatcher(): void {
   };
   sync();
   try {
-    void getCurrentWindow().onResized(sync).catch(() => {});
+    void getCurrentWindow()
+      .onResized(sync)
+      .then(() => {
+        initialized = true;
+      })
+      .catch((err) => {
+        initialized = false;
+        console.error('Window resize watcher failed to register:', err);
+      });
   } catch {
-    // ignore
+    initialized = false;
   }
 }
 
@@ -88,7 +104,7 @@ export const WindowsCaptionButtons: React.FC = () => {
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
-      <button type="button" className="caption-button caption-close" aria-label="Close" onClick={run((w) => w.hide())}>
+      <button type="button" className="caption-button caption-close" aria-label="Hide to tray (TruongSync keeps running)" title="Hide to tray — TruongSync keeps running" onClick={run((w) => w.hide())}>
         <Glyph kind="close" />
       </button>
     </div>

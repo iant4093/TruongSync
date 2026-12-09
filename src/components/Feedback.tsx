@@ -6,11 +6,12 @@ import { TOAST_ERROR_MS, TOAST_MS, useFeedback, type Toast } from '../store/feed
 const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
   const dismiss = useFeedback((s) => s.dismiss);
   const hovered = useRef(false);
+  const focused = useRef(false);
   useEffect(() => {
     let timer: number;
     const arm = () => {
       timer = window.setTimeout(() => {
-        if (hovered.current) arm();
+        if (hovered.current || focused.current) arm();
         else dismiss(toast.id);
       }, toast.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
     };
@@ -26,6 +27,12 @@ const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
       }}
       onMouseLeave={() => {
         hovered.current = false;
+      }}
+      onFocus={() => {
+        focused.current = true;
+      }}
+      onBlur={() => {
+        focused.current = false;
       }}
     >
       <span className="toast-text">{toast.message}</span>
@@ -57,8 +64,9 @@ const ConfirmDialog: React.FC = () => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
+        event.stopPropagation();
         answer(false);
-      } else if (event.key === 'Tab') {
+      } else if (event.key === 'Tab' && isTopEscapeLayer(layer)) {
         const focusables = [cancelRef.current, confirmRef.current].filter(
           (el): el is HTMLButtonElement => Boolean(el),
         );
@@ -114,7 +122,7 @@ export const FeedbackHost: React.FC = () => {
   const toasts = useFeedback((s) => s.toasts);
   return (
     <>
-      <div className="toast-stack" aria-live="polite">
+      <div className="toast-stack">
         {toasts.map((t) => (
           <ToastItem key={t.id} toast={t} />
         ))}
@@ -127,14 +135,19 @@ export const FeedbackHost: React.FC = () => {
 export const StatusBanner: React.FC = () => {
   const latest = useFeedback((s) => s.toasts[s.toasts.length - 1]);
   const dismiss = useFeedback((s) => s.dismiss);
+  const dismissedUpTo = useRef(0);
+  const visible = latest && latest.id > dismissedUpTo.current ? latest : null;
   const dismissLatest = useCallback(() => {
-    if (latest) dismiss(latest.id);
-  }, [latest, dismiss]);
+    if (visible) {
+      dismissedUpTo.current = visible.id;
+      dismiss(visible.id);
+    }
+  }, [visible, dismiss]);
   return (
-    <div className="status-banner-slot" aria-live="polite">
-      {latest && (
-        <div key={latest.id} className={`status-banner status-${latest.tone}`} title={latest.message}>
-          <span className="status-banner-text">{latest.message}</span>
+    <div className="status-banner-slot">
+      {visible && (
+        <div key={visible.id} className={`status-banner status-${visible.tone}`} title={visible.message}>
+          <span className="status-banner-text">{visible.message}</span>
           <button type="button" className="status-banner-close" aria-label="Dismiss" onClick={dismissLatest}>
             <X size={12} />
           </button>

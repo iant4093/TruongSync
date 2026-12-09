@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   Activity,
   CloudUpload,
@@ -31,13 +31,41 @@ export const Sidebar: React.FC = () => {
   const cloudProfiles = useSyncStore((s) => s.cloudProfiles);
   const hasActiveJob = useSyncStore((s) => s.activeProgress !== null);
   const tools = useSyncStore((s) => s.tools);
-  const toolsReady = useSyncStore((s) => s.toolsChecked || s.tools !== null);
+  const toolsError = useSyncStore((s) => s.toolsError);
+  const toolsChecked = useSyncStore((s) => s.toolsChecked);
+  const refreshTools = useSyncStore((s) => s.refreshTools);
+  const toolsReady = toolsChecked || tools !== null;
 
+  // Revalidate tools when the tray app window regains focus/visibility.
+  useEffect(() => {
+    const onShow = () => {
+      if (document.visibilityState === 'visible') void refreshTools();
+    };
+    document.addEventListener('visibilitychange', onShow);
+    window.addEventListener('focus', onShow);
+    return () => {
+      document.removeEventListener('visibilitychange', onShow);
+      window.removeEventListener('focus', onShow);
+    };
+  }, [refreshTools]);
+
+  const sdReady = volumes.filter((v) => v.has_dcim && v.writable).length;
   const sdCount = volumes.filter((v) => v.has_dcim).length;
   const driveConnected = Boolean(tools?.rclone.available && tools?.rclone_config_exists);
-  const staleCloud = cloudProfiles.some(
-    (p) => p.last_status === 'failed' || p.last_status === 'behind' || p.last_status === 'needs_review',
-  );
+  const isStale = (p: (typeof cloudProfiles)[number]) => {
+    if (
+      p.last_status === 'failed' ||
+      p.last_status === 'behind' ||
+      p.last_status === 'needs_review' ||
+      p.last_status === 'partial'
+    ) {
+      return true;
+    }
+    if (!p.last_sync_at) return true;
+    const ageMs = Date.now() - Date.parse(p.last_sync_at);
+    return Number.isFinite(ageMs) && ageMs >= p.stale_after_days * 86_400_000;
+  };
+  const staleCloud = cloudProfiles.some(isStale);
 
   return (
     <aside className="app-sidebar">
@@ -70,7 +98,13 @@ export const Sidebar: React.FC = () => {
         >
           <div className="resource-row">
             <span>SD Cards</span>
-            <span>{sdCount > 0 ? `${sdCount} ready` : 'None'}</span>
+            <span>
+              {sdReady > 0
+                ? `${sdReady} ready`
+                : sdCount > 0
+                  ? `${sdCount} (read-only)`
+                  : 'None'}
+            </span>
           </div>
           <div className="resource-row">
             <span>Drive</span>
@@ -80,7 +114,15 @@ export const Sidebar: React.FC = () => {
                 aria-hidden="true"
               />
               <span>
-                {!toolsReady ? 'Checking…' : driveConnected ? (staleCloud ? 'Pending' : 'Ready') : 'Not linked'}
+                {!toolsReady
+                  ? 'Checking…'
+                  : toolsError && !tools
+                    ? 'Check failed'
+                    : driveConnected
+                      ? staleCloud
+                        ? 'Pending'
+                        : 'Ready'
+                      : 'Not linked'}
               </span>
             </span>
           </div>

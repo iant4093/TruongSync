@@ -24,7 +24,7 @@ interface ContextMenuItem {
   danger?: boolean;
   disabled?: boolean;
   dividerBefore?: boolean;
-  onSelect: () => void | Promise<void>;
+  onSelect: () => void | Promise<unknown>;
 }
 
 interface MenuState {
@@ -174,12 +174,15 @@ export const ContextMenuHost: React.FC = () => {
       const volPath = volEl?.dataset.contextVolumePath;
       const volLabel = volEl?.dataset.contextVolumeLabel || volPath || 'Drive';
       if (volPath) {
+        const anyJobRunning = Object.keys(store.activeJobs).length > 0;
         items.push({
           id: 'scan-volume',
           label: `Scan "${volLabel}"`,
           icon: <HardDriveDownload size={13} />,
           dividerBefore: items.length > 0,
+          disabled: anyJobRunning,
           onSelect: () => {
+            if (Object.keys(useSyncStore.getState().activeJobs).length > 0) return;
             store.setActiveNav('import');
             store.setPendingAutoImportPath(volPath);
           },
@@ -188,7 +191,15 @@ export const ContextMenuHost: React.FC = () => {
           id: 'eject-volume',
           label: `Safely Eject "${volLabel}"`,
           icon: <EjectIcon size={13} />,
+          disabled: anyJobRunning,
           onSelect: async () => {
+            if (Object.keys(useSyncStore.getState().activeJobs).length > 0) {
+              notifyError(
+                new Error('A job is running; wait for it to finish before ejecting.'),
+                'Cannot eject now',
+              );
+              return;
+            }
             try {
               await api.cancelActiveJob('card-scan').catch(() => false);
               await api.ejectVolume(volPath);
@@ -338,6 +349,7 @@ export const ContextMenuHost: React.FC = () => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
+        event.stopPropagation();
         close();
       }
     };
@@ -372,7 +384,7 @@ export const ContextMenuHost: React.FC = () => {
       className="context-menu"
       role="menu"
       aria-label="Context menu"
-      style={{ left: pos.left, top: pos.top }}
+      style={{ left: pos.left, top: pos.top, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
       onContextMenu={(e) => e.preventDefault()}
     >
       {menu.items.map((item) => (

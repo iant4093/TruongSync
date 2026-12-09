@@ -21,6 +21,7 @@ interface SyncStore {
   activeNav: NavTab;
   bootstrapped: boolean;
   toolsChecked: boolean;
+  toolsError: string | null;
   bootstrap: BootstrapInfo | null;
   tools: ToolsStatus | null;
   settings: AppSettings | null;
@@ -44,16 +45,21 @@ interface SyncStore {
   setInspectorJobId: (id: string | null) => void;
 
   init: () => Promise<void>;
-  refreshVolumes: () => Promise<void>;
-  refreshProfiles: () => Promise<void>;
-  refreshJobs: () => Promise<void>;
-  refreshTools: () => Promise<void>;
-  refreshSettings: () => Promise<void>;
+  refreshVolumes: () => Promise<boolean>;
+  refreshProfiles: () => Promise<{
+    cloudProfiles: CloudProfile[];
+    externalProfiles: ExternalProfile[];
+    presets: ImportPreset[];
+  } | null>;
+  refreshJobs: () => Promise<boolean>;
+  refreshTools: () => Promise<boolean>;
+  refreshSettings: () => Promise<boolean>;
   checkForUpdates: () => Promise<void>;
   installUpdate: () => Promise<void>;
 }
 
 let listenersAttached = false;
+let liveAutoImportSeen = false;
 let initInFlight: Promise<void> | null = null;
 let volumesSeq = 0;
 let toolsSeq = 0;
@@ -70,6 +76,7 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
   activeNav: 'import',
   bootstrapped: false,
   toolsChecked: false,
+  toolsError: null,
   bootstrap: null,
   tools: null,
   settings: null,
@@ -95,9 +102,12 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
   setActiveProgress: (p) =>
     set((state) => {
       if (!p) {
-        return { activeJobs: {}, activeProgress: null };
+        // No per-job removal API: clearing here previously wiped ALL jobs.
+        return state;
       }
-      const next = { ...state.activeJobs, [p.job_id]: p };
+      const next = { ...state.activeJobs };
+      delete next[p.job_id];
+      next[p.job_id] = p;
       return { activeJobs: next, activeProgress: p };
     }),
   setPendingAutoImportPath: (path) => set({ pendingAutoImportPath: path }),
@@ -114,11 +124,12 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
     initInFlight = (async () => {
       // Attach and await event listeners FIRST so bootstrap IPC never races or drops live SD/update events
       if (!listenersAttached) {
-        listenersAttached = true;
-        await Promise.all([
+        const listenResults = await Promise.allSettled([
           listen<JobProgressEvent>('job-progress', (ev) => {
             set((state) => {
-              const next = { ...state.activeJobs, [ev.payload.job_id]: ev.payload };
+              const next = { ...state.activeJobs };
+              delete next[ev.payload.job_id];
+              next[ev.payload.job_id] = ev.payload;
               return { activeJobs: next, activeProgress: ev.payload };
             });
           }),
@@ -130,11 +141,13 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
             get().setActiveNav(ev.payload);
           }),
           listen<DetectedVolume>('auto-import-volume', (ev) => {
+            liveAutoImportSeen = true;
             get().setActiveNav('import');
             set({ pendingAutoImportPath: ev.payload.mount_path });
             notifyInfo(`SD card detected: ${ev.payload.label}`);
           }),
           listen<string>('auto-import-volume-path', (ev) => {
+            liveAutoImportSeen = true;
             get().setActiveNav('import');
             set({ pendingAutoImportPath: ev.payload });
           }),
@@ -165,7 +178,9 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
                 return { activeJobs: next, activeProgress: latestProgress(next) };
               }
               if (!finishedId) {
-                return { activeJobs: {}, activeProgress: null };
+                // Null payload = unknown/fallback job finished: refresh-only,
+                // never wipe unrelated running jobs' progress.
+                return state;
               }
               return state;
             });
@@ -181,7 +196,19 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
           listen<UpdateDownloadProgress>('desktop-update-progress', (ev) => {
             set({ updateProgress: ev.payload });
           }),
-        ]).catch(() => {});
+        ]);
+        const failedListeners = listenResults.filter(
+          (r) => r.status === 'rejected',
+        ).length;
+        if (failedListeners === 0) {
+          listenersAttached = true;
+        } else {
+          listenersAttached = false;
+          notifyError(
+            new Error(`${failedListeners} background listener(s) failed to start; live updates may be missing`),
+            'Startup listeners failed',
+          );
+        }
       }
 
       // Fire slow OS probes (exiftool/rclone subprocesses & diskutil volume scan) concurrently
@@ -192,12 +219,15 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
         .checkTools()
         .then((tools) => {
           if (initToolsSeq === toolsSeq) {
-            set({ tools, toolsChecked: true });
+            set({ tools, toolsChecked: true, toolsError: null });
           }
         })
-        .catch(() => {
+        .catch((err) => {
           if (initToolsSeq === toolsSeq) {
-            set({ toolsChecked: true });
+            set({
+              toolsChecked: true,
+              toolsError: err instanceof Error ? err.message : String(err),
+            });
           }
         });
       const initVolumesSeq = ++volumesSeq;
@@ -208,7 +238,12 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
             set({ volumes });
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (initVolumesSeq === volumesSeq) {
+            volumesSeq = initVolumesSeq - 1;
+          }
+          notifyError(err, 'Failed to list drives');
+        });
 
       const initSettingsSeq = ++settingsSeq;
       const initProfilesSeq = ++profilesSeq;
@@ -225,7 +260,11 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
 
       const initialVol =
         fastResults[0].status === 'fulfilled' ? fastResults[0].value.initial_import_volume : null;
-      const patch: Partial<SyncStore> = { bootstrapped: true };
+      // Only latch bootstrapped when settings loaded; otherwise a later
+      // init() call retries the failed slices instead of locking in emptiness.
+      const patch: Partial<SyncStore> = {
+        bootstrapped: fastResults[1].status === 'fulfilled',
+      };
       if (fastResults[0].status === 'fulfilled') patch.bootstrap = fastResults[0].value;
       if (fastResults[1].status === 'fulfilled' && initSettingsSeq === settingsSeq) {
         patch.settings = fastResults[1].value;
@@ -241,7 +280,8 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
 
       set((state) => ({
         ...patch,
-        pendingAutoImportPath: state.pendingAutoImportPath ?? initialVol,
+        pendingAutoImportPath:
+          state.pendingAutoImportPath ?? (liveAutoImportSeen ? null : initialVol),
       }));
 
       const firstFailure = fastResults.find((r) => r.status === 'rejected');
@@ -258,88 +298,128 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
   },
 
   refreshVolumes: async () => {
-    if (!isTauri()) return;
+    if (!isTauri()) return false;
     const seq = ++volumesSeq;
     try {
       const volumes = await api.listVolumes();
       if (seq === volumesSeq) {
         set({ volumes });
+        return true;
       }
+      return false;
     } catch {
-      // ignore transient volume poll error
+      if (seq === volumesSeq) volumesSeq = seq - 1;
+      return false;
     }
   },
 
   refreshProfiles: async () => {
-    if (!isTauri()) return;
+    if (!isTauri()) return null;
     const seq = ++profilesSeq;
     const [cloudRes, extRes, presetRes] = await Promise.allSettled([
       api.listCloudProfiles(),
       api.listExternalProfiles(),
       api.listImportPresets(),
     ]);
-    if (seq !== profilesSeq) return;
+    if (seq !== profilesSeq) return null;
+    const allFailed =
+      cloudRes.status === 'rejected' &&
+      extRes.status === 'rejected' &&
+      presetRes.status === 'rejected';
+    if (allFailed) {
+      profilesSeq = seq - 1;
+      notifyError(new Error('Failed to load profiles'), 'Refresh failed');
+      return null;
+    }
     const patch: Partial<SyncStore> = {};
     if (cloudRes.status === 'fulfilled') patch.cloudProfiles = cloudRes.value;
     if (extRes.status === 'fulfilled') patch.externalProfiles = extRes.value;
     if (presetRes.status === 'fulfilled') patch.presets = presetRes.value;
     set(patch);
+    const st = get();
+    return {
+      cloudProfiles: patch.cloudProfiles ?? st.cloudProfiles,
+      externalProfiles: patch.externalProfiles ?? st.externalProfiles,
+      presets: patch.presets ?? st.presets,
+    };
   },
 
   refreshJobs: async () => {
-    if (!isTauri()) return;
+    if (!isTauri()) return false;
     const seq = ++jobsSeq;
     try {
       const jobs = await api.listJobs(100);
-      if (seq === jobsSeq) {
-        set((state) => {
-          const finishedIds = new Set(
-            jobs.filter((j) => j.status !== 'running').map((j) => j.id),
-          );
-          let pruned = false;
-          const nextActive = { ...state.activeJobs };
-          for (const id of Object.keys(nextActive)) {
-            if (finishedIds.has(id)) {
-              delete nextActive[id];
-              pruned = true;
-            }
+      if (seq !== jobsSeq) return false;
+      set((state) => {
+        const finishedIds = new Set(
+          jobs.filter((j) => j.status !== 'running').map((j) => j.id),
+        );
+        const runningIds = new Set(
+          jobs.filter((j) => j.status === 'running').map((j) => j.id),
+        );
+        let pruned = false;
+        const nextActive = { ...state.activeJobs };
+        for (const id of Object.keys(nextActive)) {
+          const orphaned =
+            jobs.length < 100 && !runningIds.has(id) && !id.startsWith('bg-');
+          if (finishedIds.has(id) || orphaned) {
+            delete nextActive[id];
+            pruned = true;
           }
-          if (pruned) {
-            return { jobs, activeJobs: nextActive, activeProgress: latestProgress(nextActive) };
-          }
-          return { jobs };
-        });
-      }
-    } catch {
-      // ignore
+        }
+        if (pruned) {
+          return { jobs, activeJobs: nextActive, activeProgress: latestProgress(nextActive) };
+        }
+        return { jobs };
+      });
+      return true;
+    } catch (err) {
+      if (seq === jobsSeq) jobsSeq = seq - 1;
+      notifyError(err, 'Failed to refresh job history');
+      return false;
     }
   },
 
   refreshTools: async () => {
-    if (!isTauri()) return;
+    if (!isTauri()) return false;
     const seq = ++toolsSeq;
     try {
       const tools = await api.checkTools();
       if (seq === toolsSeq) {
-        set({ tools, toolsChecked: true });
+        set({ tools, toolsChecked: true, toolsError: null });
+        return true;
       }
-    } catch {
+      return false;
+    } catch (err) {
       if (seq === toolsSeq) {
-        set({ toolsChecked: true });
+        toolsSeq = seq - 1;
+        set({
+          toolsChecked: true,
+          toolsError: err instanceof Error ? err.message : String(err),
+        });
+        notifyError(err, 'Tool check failed');
       }
+      return false;
     }
   },
 
   refreshSettings: async () => {
-    if (!isTauri()) return;
+    if (!isTauri()) return false;
     const seq = ++settingsSeq;
     try {
       const settings = await api.getSettings();
       if (seq === settingsSeq) {
-        set({ settings });
+        const current = get().settings;
+        if (!current || JSON.stringify(current) !== JSON.stringify(settings)) {
+          set({ settings });
+        }
+        return true;
       }
-    } catch {
-      // ignore
+      return false;
+    } catch (err) {
+      if (seq === settingsSeq) settingsSeq = seq - 1;
+      notifyError(err, 'Failed to reload settings');
+      return false;
     }
   },
 

@@ -4,31 +4,45 @@
 use std::process::{Child, Command, Stdio};
 
 pub fn is_on_battery() -> bool {
+    on_battery().unwrap_or(false)
+}
+
+/// Battery state when detectable: `Some(true)` on battery, `Some(false)` on AC,
+/// `None` when detection failed/unknown (callers that must respect a
+/// no-battery-sync policy should treat `None` as blocked).
+pub fn on_battery() -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/pmset")
+        let out = Command::new("/usr/bin/pmset")
             .args(["-g", "batt"])
             .output()
-            .ok()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .to_ascii_lowercase()
-                    .contains("'battery power'")
-            })
-            .unwrap_or(false)
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if text.contains("'battery power'") {
+            Some(true)
+        } else if text.contains("'ac power'") {
+            Some(false)
+        } else {
+            None
+        }
     }
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
         let mut status = SYSTEM_POWER_STATUS::default();
         if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
-            return status.ACLineStatus == 0;
+            // ACLineStatus: 0 = offline/battery, 1 = online/AC, 255 = unknown.
+            return match status.ACLineStatus {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            };
         }
-        false
+        None
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        false
+        None
     }
 }
 
@@ -55,6 +69,7 @@ impl SleepGuard {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
+                .map_err(|e| tracing::warn!(error = %e, "caffeinate spawn failed; sleep prevention unavailable"))
                 .ok();
             Self { child }
         }
@@ -84,10 +99,14 @@ impl SleepGuard {
                 if unsafe { PowerSetRequest(h, PowerRequestSystemRequired) }.is_ok() {
                     Some(h.0 as isize)
                 } else {
+                    tracing::warn!("PowerSetRequest failed; sleep prevention unavailable");
                     let _ = unsafe { CloseHandle(h) };
                     None
                 }
             });
+            if handle.is_none() {
+                tracing::warn!("PowerCreateRequest failed; sleep prevention unavailable");
+            }
             Self { handle }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]

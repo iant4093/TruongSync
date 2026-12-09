@@ -52,10 +52,22 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main_window(app),
             "import" => {
+                if app
+                    .try_state::<crate::commands::AppState>()
+                    .is_some_and(|st| st.is_quiescing())
+                {
+                    return;
+                }
                 show_main_window(app);
                 let _ = app.emit("navigate-tab", "import");
             }
             "sync_cloud" => {
+                if app
+                    .try_state::<crate::commands::AppState>()
+                    .is_some_and(|st| st.is_quiescing())
+                {
+                    return;
+                }
                 show_main_window(app);
                 let _ = app.emit("navigate-tab", "cloud");
                 let app_clone = app.clone();
@@ -64,11 +76,25 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             "quit" => {
+                let Some(state) = app.try_state::<crate::commands::AppState>() else {
+                    app.exit(0);
+                    return;
+                };
+                if state.is_update_running() {
+                    return;
+                }
+                // Set the shutdown flag synchronously so no new jobs can start
+                // in the gap before the wait thread runs.
+                state.begin_shutdown();
                 let app_quit = app.clone();
                 std::thread::spawn(move || {
                     if let Some(state) = app_quit.try_state::<crate::commands::AppState>() {
-                        state.begin_shutdown();
-                        state.cancel_all_and_wait(std::time::Duration::from_secs(2));
+                        let drained = state.cancel_all_and_wait(std::time::Duration::from_secs(2));
+                        if !drained {
+                            tracing::warn!(
+                                "tray quit: some jobs did not stop within 2s; exiting anyway"
+                            );
+                        }
                     }
                     app_quit.exit(0);
                 });

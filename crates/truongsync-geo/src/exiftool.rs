@@ -185,12 +185,11 @@ pub fn is_safe_photo_target(path: &Path) -> bool {
     if !check_ext(path) {
         return false;
     }
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        if !check_ext(&canon) {
-            return false;
-        }
+    // Fail closed: an unresolvable path must not pass as a safe photo target.
+    match std::fs::canonicalize(path) {
+        Ok(canon) => check_ext(&canon),
+        Err(_) => false,
     }
-    true
 }
 
 /// Locates the `exiftool` binary (user override -> bundled resource -> Homebrew/common -> PATH).
@@ -199,19 +198,30 @@ pub fn resolve_exiftool_binary(override_path: Option<&str>) -> Option<PathBuf> {
 }
 
 fn is_interactive_windows_exiftool(path: &Path) -> bool {
-    path.file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase().contains("(-k)"))
-        .unwrap_or(false)
+    let name_is_interactive = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase().contains("(-k)"))
+            .unwrap_or(false)
+    };
+    if name_is_interactive(path) {
+        return true;
+    }
+    // Also inspect the canonical target name (symlink-to-(-k) build).
+    std::fs::canonicalize(path).is_ok_and(|c| name_is_interactive(&c))
 }
 
-fn resolve_exiftool_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
+/// All ExifTool candidates in preference order. An explicit override is
+/// authoritative: when set but invalid, the list is empty (no silent fallback
+/// to a different binary than the user configured).
+fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     if let Some(p) = override_path.filter(|s| !s.trim().is_empty()) {
         let pb = PathBuf::from(p.trim());
         if pb.is_file() && !is_interactive_windows_exiftool(&pb) {
-            return Some((pb, false));
+            return vec![(pb, false)];
         }
+        return Vec::new();
     }
-
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             #[cfg(windows)]
@@ -229,22 +239,20 @@ fn resolve_exiftool_with_origin(override_path: Option<&str>) -> Option<(PathBuf,
             ];
             for cand in bundled_candidates {
                 if cand.is_file() {
-                    return Some((cand, true));
+                    out.push((cand, true));
                 }
             }
         }
     }
-
     #[cfg(target_os = "macos")]
     {
         for p in ["/opt/homebrew/bin/exiftool", "/usr/local/bin/exiftool"] {
             let pb = PathBuf::from(p);
             if pb.is_file() {
-                return Some((pb, false));
+                out.push((pb, false));
             }
         }
     }
-
     let names: &[&str] = if cfg!(windows) {
         &["exiftool.exe"]
     } else {
@@ -255,16 +263,21 @@ fn resolve_exiftool_with_origin(override_path: Option<&str>) -> Option<(PathBuf,
             for name in names {
                 let cand = dir.join(name);
                 if cand.is_file() {
-                    return Some((cand, false));
+                    out.push((cand, false));
                 }
             }
         }
     }
-    None
+    out
+}
+
+fn resolve_exiftool_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
+    exiftool_candidates(override_path).into_iter().next()
 }
 
 pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
-    let Some((bin, bundled)) = resolve_exiftool_with_origin(override_path) else {
+    let candidates = exiftool_candidates(override_path);
+    let Some((bin, bundled)) = candidates.first().cloned() else {
         return ToolAvailability {
             available: false,
             bundled: false,
@@ -272,8 +285,41 @@ pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
             version: None,
         };
     };
+    // Probe candidates in order until one answers `-ver` (a broken first
+    // candidate must not shadow working fallbacks when no override is set).
+    let mut last_bin = bin.clone();
+    let mut last_bundled = bundled;
+    let mut found: Option<(PathBuf, bool, String)> = None;
+    for (cand_bin, cand_bundled) in &candidates {
+        last_bin = cand_bin.clone();
+        last_bundled = *cand_bundled;
+        if let Some(version) = probe_exiftool_version(cand_bin) {
+            found = Some((cand_bin.clone(), *cand_bundled, version));
+            break;
+        }
+        if override_path.is_some_and(|s| !s.trim().is_empty()) {
+            break; // explicit override is authoritative
+        }
+    }
+    match found {
+        Some((bin, bundled, version)) => ToolAvailability {
+            available: true,
+            bundled,
+            path: Some(bin.to_string_lossy().to_string()),
+            version: Some(version),
+        },
+        None => ToolAvailability {
+            available: false,
+            bundled: last_bundled,
+            path: Some(last_bin.to_string_lossy().to_string()),
+            version: None,
+        },
+    }
+}
+
+fn probe_exiftool_version(bin: &Path) -> Option<String> {
     let version = (|| -> Option<String> {
-        let mut child = new_exiftool_cmd(&bin)
+        let mut child = new_exiftool_cmd(bin)
             .args(["-config", "", "-ver"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -288,6 +334,8 @@ pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
                     if !status.success() {
                         return None;
                     }
+                    // Kill any descendants still holding stdout before draining.
+                    job_guard.terminate_and_close();
                     let mut out = String::new();
                     if let Some(mut stdout) = child.stdout.take() {
                         let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
@@ -304,16 +352,16 @@ pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
-                Err(_) => return None,
+                Err(_) => {
+                    job_guard.terminate_and_close();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
             }
         }
     })();
-    ToolAvailability {
-        available: version.is_some(),
-        bundled,
-        path: Some(bin.to_string_lossy().to_string()),
-        version,
-    }
+    version
 }
 
 pub fn compute_file_md5_with_buf(path: &Path, buf: &mut [u8]) -> Result<String> {
@@ -552,7 +600,10 @@ where
             }
         };
         if !canon_path.is_file() || !is_safe_photo_target(&canon_path) {
-            skipped_count += 1;
+            failures.push((
+                item.path.clone(),
+                "Refused: not a regular photo file (allowlist/symlink target check)".into(),
+            ));
             emit_progress(&item.filename);
             continue;
         }
@@ -567,6 +618,7 @@ where
         }
 
         let (Some(lat), Some(lon)) = (item.lat, item.lon) else {
+            failures.push((item.path.clone(), "Missing GPS coordinates".into()));
             emit_progress(&item.filename);
             continue;
         };
@@ -741,14 +793,49 @@ where
                     Ok(_) => {
                         skipped_count += 1;
                     }
-                    Err(e) => failures.push((item.path.clone(), e.to_string())),
+                    Err(e) => {
+                        // File was already rewritten on disk; a transient read
+                        // failure (AV/indexer lock) must not lose the backfill
+                        // record — retry the hash a few times before failing.
+                        let mut retried = Err(e);
+                        for _ in 0..3 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            match compute_file_md5_with_buf(&canon_path, &mut md5_buf) {
+                                Ok(h) => {
+                                    retried = Ok(h);
+                                    break;
+                                }
+                                Err(e2) => retried = Err(e2),
+                            }
+                        }
+                        match retried {
+                            Ok(post_md5) if post_md5 != pre => {
+                                let rec = GeotagWriteRecord {
+                                    path: item.path.clone(),
+                                    pre_md5: pre,
+                                    post_md5,
+                                };
+                                on_updated(&rec);
+                                updated_records.push(rec);
+                                tagged_count += 1;
+                            }
+                            Ok(_) => skipped_count += 1,
+                            Err(e) => failures.push((item.path.clone(), e.to_string())),
+                        }
+                    }
                 }
             } else {
                 tagged_count += 1;
             }
-        } else if combined.contains("1 image files unchanged")
-            || combined.contains("1 files failed condition")
-        {
+        } else if combined.contains("1 files failed condition") {
+            // The `-if` MIME guard refused this Matched item (e.g. renamed video
+            // or corrupt container) — surface it as a failure, not a benign skip.
+            in_flight = None;
+            failures.push((
+                item.path.clone(),
+                "ExifTool refused the file (MIME type is not an image)".into(),
+            ));
+        } else if combined.contains("1 image files unchanged") {
             in_flight = None;
             skipped_count += 1;
         } else {
@@ -829,7 +916,13 @@ where
     if let Some((item_path, canon_path, maybe_pre_md5)) = in_flight {
         let mut tmp_os = canon_path.as_os_str().to_os_string();
         tmp_os.push("_exiftool_tmp");
-        let _ = std::fs::remove_file(PathBuf::from(tmp_os));
+        let tmp_path = PathBuf::from(tmp_os);
+        for _ in 0..3 {
+            if std::fs::remove_file(&tmp_path).is_ok() || !tmp_path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         if let Some(pre_md5) = maybe_pre_md5 {
             if let Ok(post_md5) = compute_file_md5_with_buf(&canon_path, &mut md5_buf) {
                 if post_md5 != pre_md5 {
@@ -846,16 +939,12 @@ where
             }
         }
     }
-    // Only join pipe reader threads on clean exit; after a force kill, detaching prevents
-    // any chance of hanging if an OS descendant briefly retained an inherited pipe handle.
-    if !force_killed {
-        if let Some(handle) = stdout_handle {
-            let _ = handle.join();
-        }
-        if let Some(handle) = stderr_handle {
-            let _ = handle.join();
-        }
-    }
+    // Detach pipe reader threads instead of joining: a descendant retaining an
+    // inherited pipe after the child exits would otherwise block the worker
+    // forever (receivers are already dropped, so threads exit on pipe EOF).
+    let _ = stdout_handle;
+    let _ = stderr_handle;
+    let _ = force_killed;
 
     Ok(WorkerOutcome {
         tagged_count,
@@ -897,14 +986,34 @@ where
         }
         let path = Path::new(&item.path);
         if !is_safe_photo_target(path) {
-            // Hard refusal: never touch videos or non-photo files even if IPC payload claims otherwise
-            skipped_count += 1;
+            // Hard refusal: never touch videos or non-photo files even if IPC payload claims otherwise.
+            // A Matched item refused here is a failure with a reason, not a benign skip.
+            failures.push((
+                item.path.clone(),
+                "Refused: not a regular photo file (allowlist/symlink target check)".into(),
+            ));
             continue;
         }
         let (Some(lat), Some(lon)) = (item.lat, item.lon) else {
-            skipped_count += 1;
+            failures.push((item.path.clone(), "Missing GPS coordinates".into()));
             continue;
         };
+        if let Some(ele) = item.ele {
+            if !ele.is_finite() || !(-1000.0..=10_000.0).contains(&ele) {
+                failures.push((item.path.clone(), format!("Invalid GPS altitude ({ele})")));
+                continue;
+            }
+        }
+        match &item.capture_time_utc {
+            Some(ts) if chrono::DateTime::parse_from_rfc3339(ts).is_ok() => {}
+            _ => {
+                failures.push((
+                    item.path.clone(),
+                    "Missing or invalid capture timestamp".into(),
+                ));
+                continue;
+            }
+        }
         if !lat.is_finite()
             || !lon.is_finite()
             || !(-90.0..=90.0).contains(&lat)
@@ -1040,11 +1149,54 @@ where
         }
     }
 
-    if !any_worker_ok {
-        if let Some((_, first_err)) = failed_shards.into_iter().next() {
-            return Err(first_err);
+    // Respawn retry: items skipped because their worker died mid-shard get one
+    // fresh-worker attempt (the item that killed the worker keeps its failure).
+    {
+        let retry_paths: std::collections::HashSet<String> = failures
+            .iter()
+            .filter(|(_, m)| m.starts_with("Skipped after ExifTool"))
+            .map(|(p, _)| p.clone())
+            .collect();
+        if !retry_paths.is_empty() && !cancel.is_cancelled() {
+            let retry_owned: Vec<PhotoGpsMatch> = items
+                .iter()
+                .filter(|i| retry_paths.contains(&i.path))
+                .cloned()
+                .collect();
+            failures.retain(|(p, m)| {
+                !(retry_paths.contains(p) && m.starts_with("Skipped after ExifTool"))
+            });
+            let retry_refs: Vec<&PhotoGpsMatch> = retry_owned.iter().collect();
+            match run_exiftool_worker(
+                &bin,
+                &retry_refs,
+                total,
+                bump_mtime,
+                cancel,
+                &done_counter,
+                &progress_gate,
+                &needs_md5,
+                &on_progress,
+                &on_updated,
+            ) {
+                Ok(out) => {
+                    any_worker_ok = true;
+                    tagged_count += out.tagged_count;
+                    skipped_count += out.skipped_count;
+                    was_cancelled |= out.was_cancelled;
+                    updated_records.extend(out.updated_records);
+                    failures.extend(out.failures);
+                }
+                Err(e) => {
+                    for it in &retry_owned {
+                        failures.push((it.path.clone(), e.to_string()));
+                    }
+                }
+            }
         }
-    } else if !failed_shards.is_empty() {
+    }
+
+    if !failed_shards.is_empty() {
         for (sh, err) in failed_shards {
             let msg = err.to_string();
             for item in sh {
@@ -1067,6 +1219,7 @@ where
         }
     }
 
+    let _ = any_worker_ok;
     Ok(GeotagExecutionResult {
         tagged_count,
         skipped_count,

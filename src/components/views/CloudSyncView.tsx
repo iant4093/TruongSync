@@ -53,6 +53,8 @@ function cloudVerifyStamp(p: CloudProfile): string {
     p.direction,
     p.last_sync_at,
     p.last_verify_at,
+    p.last_status,
+    p.last_error,
     p.pending_upload_count,
     p.pending_download_count,
     p.pending_bytes,
@@ -95,7 +97,7 @@ export const CloudSyncView: React.FC = () => {
   const [oauthClientSecret, setOauthClientSecret] = useState('');
   const [showAdvancedOauth, setShowAdvancedOauth] = useState(false);
   const [oauthBusy, setOauthBusy] = useState(false);
-  const [busyMap, setBusyMap] = useState<Record<string, 'verify' | 'sync'>>({});
+  const [busyMap, setBusyMap] = useState<Record<string, 'verify' | 'sync' | 'restore'>>({});
   const [verifyReports, setVerifyReports] = useState<Record<string, CloudVerifyReport>>({});
   const [reportSyncStamps, setReportSyncStamps] = useState<Record<string, string>>({});
 
@@ -128,7 +130,7 @@ export const CloudSyncView: React.FC = () => {
       remote_name: tools?.rclone_remotes[0] ?? 'gdrive',
     });
 
-  const setProfileBusy = (id: string, kind: 'verify' | 'sync' | null) => {
+  const setProfileBusy = (id: string, kind: 'verify' | 'sync' | 'restore' | null) => {
     setBusyMap((prev) => {
       if (!kind) {
         const next = { ...prev };
@@ -227,8 +229,12 @@ export const CloudSyncView: React.FC = () => {
     setProfileBusy(profileId, 'verify');
     try {
       const rep = await api.verifyCloud(profileId, deepMd5);
-      await refreshProfiles();
-      const freshProfile = useSyncStore.getState().cloudProfiles.find((c) => c.id === profileId);
+      const refreshed = await refreshProfiles();
+      const direct = await api.listCloudProfiles().catch(() => null);
+      const freshProfile =
+        direct?.find((c) => c.id === profileId) ??
+        refreshed?.cloudProfiles.find((c) => c.id === profileId) ??
+        useSyncStore.getState().cloudProfiles.find((c) => c.id === profileId);
       const checkedMs = Date.parse(rep.checked_at);
       const syncMs = freshProfile?.last_sync_at ? Date.parse(freshProfile.last_sync_at) : Number.NaN;
       const verifyMs = freshProfile?.last_verify_at
@@ -246,11 +252,18 @@ export const CloudSyncView: React.FC = () => {
         const dupCount = rep.cross_path_duplicates?.length ?? 0;
         const dupSuffix =
           dupCount > 0 ? `, ${dupCount} duplicate${dupCount === 1 ? '' : 's'} already on Drive (skipped)` : '';
-        notifySuccess(
-          isPushOnly
-            ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} to upload${dupSuffix}.`
-            : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} upload, ↓${rep.missing_on_local.length} download${dupSuffix}.`,
-        );
+        const conflictSuffix =
+          rep.conflicts.length > 0
+            ? ` ${rep.conflicts.length} conflict(s) need review.`
+            : '';
+        const verifiedMsg = isPushOnly
+          ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} to upload${dupSuffix}.${conflictSuffix}`
+          : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} upload, ↓${rep.missing_on_local.length} download${dupSuffix}.${conflictSuffix}`;
+        if (rep.conflicts.length > 0) {
+          notifyInfo(verifiedMsg);
+        } else {
+          notifySuccess(verifiedMsg);
+        }
       } else {
         setVerifyReports((prev) => {
           const next = { ...prev };
@@ -277,7 +290,7 @@ export const CloudSyncView: React.FC = () => {
       );
       if (!ok) return;
     }
-    setProfileBusy(profile.id, 'sync');
+    setProfileBusy(profile.id, restoreMode ? 'restore' : 'sync');
     try {
       const res = await api.syncCloud(profile.id, restoreMode);
       const isPushOnly = profile.direction === 'push_only';
@@ -311,7 +324,12 @@ export const CloudSyncView: React.FC = () => {
       await refreshProfiles();
       await refreshJobs();
     } catch (err) {
-      notifyError(err, restoreMode ? 'Restore failed' : 'Google Drive sync failed');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('follow-up pass has been queued')) {
+        notifyInfo('A sync is already running for this profile; your pass was queued and will run automatically.');
+      } else {
+        notifyError(err, restoreMode ? 'Restore failed' : 'Google Drive sync failed');
+      }
     } finally {
       setProfileBusy(profile.id, null);
     }
@@ -509,6 +527,7 @@ export const CloudSyncView: React.FC = () => {
         <div className="card" style={{ marginBottom: 18 }}>
           <div className="card-body stack-md">
             <strong>{editing.id ? 'Edit Backup Folder' : 'Add Google Drive Backup Folder'}</strong>
+            <fieldset disabled={Boolean(editing.id && busyMap[editing.id])} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
             <div className="grid-2">
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span>Name</span>
@@ -651,11 +670,12 @@ export const CloudSyncView: React.FC = () => {
               checked={editing.enabled}
               onChange={(v) => setEditing({ ...editing, enabled: v })}
             />
+            </fieldset>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="button" onClick={() => setEditing(null)}>
                 Cancel
               </button>
-              <button type="button" className="button button-primary" onClick={() => void handleSaveProfile()}>
+              <button type="button" className="button button-primary" disabled={Boolean(editing.id && busyMap[editing.id])} onClick={() => void handleSaveProfile()}>
                 Save Backup Folder
               </button>
             </div>
@@ -737,7 +757,7 @@ export const CloudSyncView: React.FC = () => {
                       disabled={isBusy}
                       onClick={() => void handleSync(p, true)}
                     >
-                      <CloudDownload size={14} /> Restore Missing…
+                      <CloudDownload size={14} /> {busyKind === 'restore' ? 'Restoring…' : 'Restore Missing…'}
                     </button>
                     <button
                       type="button"

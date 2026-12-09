@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Activity, RefreshCw, X } from 'lucide-react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { api, formatBytes, formatRelativeAge } from '../../lib/tauri';
+import { notifyError } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { JobItemRecord } from '../../types/api';
 import { Badge, EmptyState, SectionTitle, SegmentedControl, ViewHeader } from '../ui';
@@ -39,6 +40,8 @@ function jobStatusLabel(status: string): string {
       return 'Cancelled';
     case 'running':
       return 'Running';
+    case 'interrupted':
+      return 'Interrupted';
     default:
       return status;
   }
@@ -53,6 +56,31 @@ export const ActivityView: React.FC = () => {
   const setInspectorJobId = useSyncStore((s) => s.setInspectorJobId);
 
   const [filter, setFilter] = useState<'all' | 'pipeline' | 'geotag' | 'cloud' | 'external'>('all');
+  const [refreshing, setRefreshing] = useState(false);
+
+  const handleRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await refreshJobs();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleCancel = async (jobId: string) => {
+    try {
+      const ok = await api.cancelActiveJob(jobId);
+      if (!ok) {
+        notifyError(
+          new Error('No matching running job could be cancelled (it may have just finished).'),
+          'Cancel failed',
+        );
+      }
+    } catch (err) {
+      notifyError(err, 'Cancel failed');
+    }
+  };
 
   const filtered = jobs.filter((j) => {
     if (filter === 'all') return true;
@@ -67,8 +95,8 @@ export const ActivityView: React.FC = () => {
         title="Activity & History"
         subtitle="Live transfer progress and history of all your imports, GPS tagging runs, Google Drive syncs, and external drive backups."
         actions={
-          <button type="button" className="button" onClick={() => void refreshJobs()}>
-            <RefreshCw size={14} /> Refresh
+          <button type="button" className="button" disabled={refreshing} onClick={() => void handleRefresh()}>
+            <RefreshCw size={14} /> {refreshing ? 'Refreshing…' : 'Refresh'}
           </button>
         }
       />
@@ -111,7 +139,7 @@ export const ActivityView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-danger"
-                  onClick={() => void api.cancelActiveJob(prog.job_id)}
+                  onClick={() => void handleCancel(prog.job_id)}
                 >
                   Cancel Job
                 </button>
@@ -133,7 +161,10 @@ export const ActivityView: React.FC = () => {
           ]}
           onChange={setFilter}
         />
-        <span className="muted tabular">{filtered.length} run(s)</span>
+        <span className="muted tabular">
+          {filtered.length} run(s)
+          {jobs.length >= 100 ? ' · showing newest 100' : ''}
+        </span>
       </div>
 
       {filtered.length === 0 ? (
@@ -178,6 +209,9 @@ export const ActivityView: React.FC = () => {
                     <strong>{j.title}</strong>
                     <Badge tone={tone}>{jobStatusLabel(j.status)}</Badge>
                     <Badge>{jobKindLabel(j.kind)}</Badge>
+                    {j.status === 'running' && !activeJobs[j.id] && (
+                      <Badge tone="warn">No live progress</Badge>
+                    )}
                   </div>
                   <div className="muted tabular">
                     {formatRelativeAge(j.started_at).label} · {j.files_done} done
@@ -186,6 +220,18 @@ export const ActivityView: React.FC = () => {
                     {j.bytes_done > 0 ? ` · ${formatBytes(j.bytes_done)}` : ''}
                   </div>
                 </div>
+                {j.status === 'running' && !activeJobs[j.id] && (
+                  <button
+                    type="button"
+                    className="button button-danger"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleCancel(j.id);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                )}
                 <span className="muted">Details →</span>
               </div>
             );
@@ -208,6 +254,9 @@ export const JobInspectorDrawer: React.FC = () => {
   const inspectorJobId = useSyncStore((s) => s.inspectorJobId);
   const setInspectorJobId = useSyncStore((s) => s.setInspectorJobId);
   const [items, setItems] = useState<JobItemRecord[]>([]);
+  const [itemsFor, setItemsFor] = useState<string | null>(null);
+  const [itemsError, setItemsError] = useState<string | null>(null);
+  const [itemsRetry, setItemsRetry] = useState(0);
 
   const selectedJob =
     activeNav === 'activity' ? (jobs.find((j) => j.id === inspectorJobId) ?? null) : null;
@@ -215,26 +264,50 @@ export const JobInspectorDrawer: React.FC = () => {
 
   useEffect(() => {
     setItems([]);
+    setItemsFor(null);
+    setItemsError(null);
   }, [inspectorJobId]);
 
   useEffect(() => {
     if (!inspectorJobId) {
       setItems([]);
+      setItemsFor(null);
       return;
     }
     let cancelled = false;
+    const forId = inspectorJobId;
     void api
-      .listJobItems(inspectorJobId, 300)
+      .listJobItems(forId, 300)
       .then((res) => {
-        if (!cancelled) setItems(res);
+        if (!cancelled) {
+          setItems(res);
+          setItemsFor(forId);
+          setItemsError(null);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setItems([]);
+      .catch((err) => {
+        if (!cancelled) {
+          setItems([]);
+          setItemsFor(forId);
+          setItemsError(err instanceof Error ? err.message : String(err));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [inspectorJobId, selectedJob?.status, selectedJob?.files_done, selectedJob?.files_failed]);
+  }, [inspectorJobId, itemsRetry, selectedJob?.status, selectedJob?.files_done, selectedJob?.files_failed]);
+
+  const summaryNotes: string[] = React.useMemo(() => {
+    if (!selectedJob?.summary_json) return [];
+    try {
+      const parsed = JSON.parse(selectedJob.summary_json) as { notes?: unknown };
+      return Array.isArray(parsed.notes)
+        ? parsed.notes.filter((n): n is string => typeof n === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  }, [selectedJob?.summary_json]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -242,6 +315,7 @@ export const JobInspectorDrawer: React.FC = () => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
+        event.stopPropagation();
         setInspectorJobId(null);
       }
     };
@@ -314,9 +388,31 @@ export const JobInspectorDrawer: React.FC = () => {
               {selectedJob.error_message}
             </div>
           )}
-          {items.length > 0 && (
+          {summaryNotes.length > 0 && (
+            <div className="stack muted" style={{ fontSize: 12 }}>
+              {summaryNotes.map((n, i) => (
+                <div key={i}>• {n}</div>
+              ))}
+            </div>
+          )}
+          {itemsFor !== selectedJob.id ? (
+            <div className="muted">Loading file log…</div>
+          ) : itemsError ? (
+            <div className="error-banner" style={{ marginBottom: 0 }}>
+              Failed to load file log: {itemsError}{' '}
+              <button type="button" className="button" onClick={() => setItemsRetry((n) => n + 1)}>
+                Retry
+              </button>
+            </div>
+          ) : items.length > 0 ? (
             <div>
-              <SectionTitle>File Log ({items.length})</SectionTitle>
+              <SectionTitle>
+                File Log ({items.length}
+                {selectedJob.files_failed > items.length
+                  ? ` of ${selectedJob.files_failed} failed — showing first ${items.length}`
+                  : ''}
+                )
+              </SectionTitle>
               <div className="stack">
                 {items.map((it) => (
                   <div key={it.id} className="panel" style={{ padding: 8, fontSize: 11 }}>
@@ -334,7 +430,7 @@ export const JobInspectorDrawer: React.FC = () => {
                 ))}
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

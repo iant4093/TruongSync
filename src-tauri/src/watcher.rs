@@ -14,7 +14,7 @@ use truongsync_ingest::volumes::{list_mounted_volumes, DetectedVolume};
 use crate::commands::{
     run_locked_cloud_sync_background, run_locked_external_sync_background, AppState,
 };
-use crate::power::is_on_battery;
+use crate::power::on_battery;
 use crate::tray::show_main_window;
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,16 +53,60 @@ fn fast_volumes_dir_snapshot() -> Vec<String> {
     names
 }
 
+/// Seeds `deferred_on_connect` for enabled on-connect external profiles whose
+/// drive is already mounted (startup baseline / reseed after a failed first
+/// enumeration), so their scheduled check/sync runs without needing a replug.
+async fn seed_on_connect_deferred(app: &AppHandle, vols: &[DetectedVolume]) {
+    if vols.is_empty() {
+        return;
+    }
+    let app_snap = app.clone();
+    let vols_owned: Vec<DetectedVolume> = vols.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(state) = app_snap.try_state::<AppState>() else {
+            return;
+        };
+        let Ok(profiles) = state.db.list_external_profiles() else {
+            return;
+        };
+        let mut def = state.deferred_on_connect.lock();
+        for p in profiles
+            .iter()
+            .filter(|p| p.enabled && p.schedule_mode == "on_connect")
+        {
+            if vols_owned
+                .iter()
+                .any(|v| external_profile_matches_volume(p, v))
+            {
+                def.insert(p.id.clone());
+            }
+        }
+    })
+    .await;
+}
+
 /// Starts the background volume watcher that detects newly inserted SD cards (`DCIM/`)
 /// and known external backup drives across macOS and Windows.
 /// On macOS, fast-checks `/Volumes` directory entries before invoking `diskutil info -plist`
 /// so idle polling never wakes sleeping external HDDs or burns CPU.
 pub fn start_volume_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let initial = tokio::task::spawn_blocking(list_mounted_volumes)
-            .await
-            .unwrap_or_default();
-        let mut seen: HashSet<(String, String)> = initial.iter().map(volume_key).collect();
+        let initial_res = tokio::task::spawn_blocking(list_mounted_volumes).await;
+        let mut reseed_pending = false;
+        let initial_vols: Vec<DetectedVolume> = match initial_res {
+            Ok(v) => v,
+            Err(_) => {
+                reseed_pending = true;
+                Vec::new()
+            }
+        };
+        let mut seen: HashMap<(String, String), bool> = initial_vols
+            .iter()
+            .map(|v| (volume_key(v), v.has_dcim))
+            .collect();
+        if !reseed_pending {
+            seed_on_connect_deferred(&app, &initial_vols).await;
+        }
         #[cfg(target_os = "macos")]
         let mut last_dir_snap = fast_volumes_dir_snapshot();
         #[cfg(target_os = "macos")]
@@ -83,27 +127,45 @@ pub fn start_volume_watcher(app: AppHandle) {
                 last_full_poll = Instant::now();
             }
 
-            let current = tokio::task::spawn_blocking(list_mounted_volumes)
-                .await
-                .unwrap_or_default();
-            let current_keys: HashSet<(String, String)> = current.iter().map(volume_key).collect();
+            let current = match tokio::task::spawn_blocking(list_mounted_volumes).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let current_map: HashMap<(String, String), bool> = current
+                .iter()
+                .map(|v| (volume_key(v), v.has_dcim))
+                .collect();
 
-            if current_keys != seen {
+            if reseed_pending {
+                // First successful enumeration after a failed startup poll:
+                // baseline only (seed deferred, no arrival actions).
+                seed_on_connect_deferred(&app, &current).await;
+                seen = current_map;
+                reseed_pending = false;
+                let _ = app.emit("volumes-changed", &current);
+                continue;
+            }
+
+            if current_map != seen {
                 let newly_arrived: Vec<DetectedVolume> = current
                     .iter()
-                    .filter(|v| !seen.contains(&volume_key(v)))
+                    .filter(|v| !seen.contains_key(&volume_key(v)))
+                    .cloned()
+                    .collect();
+                let dcim_newly: Vec<DetectedVolume> = current
+                    .iter()
+                    .filter(|v| v.has_dcim && seen.get(&volume_key(v)).copied() == Some(false))
                     .cloned()
                     .collect();
 
-                seen = current_keys;
                 let _ = app.emit("volumes-changed", &current);
 
                 let app_snap = app.clone();
                 let meta = tokio::task::spawn_blocking(move || {
                     let state = app_snap.try_state::<AppState>()?;
-                    let settings = state.db.load_settings().unwrap_or_default();
-                    let ext_profiles = state.db.list_external_profiles().unwrap_or_default();
-                    let on_batt = is_on_battery();
+                    let settings = state.db.load_settings().ok()?;
+                    let ext_profiles = state.db.list_external_profiles().ok()?;
+                    let on_batt = on_battery();
                     Some((settings, ext_profiles, on_batt))
                 })
                 .await
@@ -111,9 +173,11 @@ pub fn start_volume_watcher(app: AppHandle) {
                 .flatten();
 
                 let Some((settings, ext_profiles, on_batt)) = meta else {
+                    // Do not commit `seen`: next poll re-derives these arrivals.
                     continue;
                 };
-                let battery_blocked = !settings.sync_on_battery && on_batt;
+                seen = current_map;
+                let battery_blocked = !settings.sync_on_battery && on_batt != Some(false);
 
                 let disconnected_profiles: Vec<String> = ext_profiles
                     .iter()
@@ -163,6 +227,9 @@ pub fn start_volume_watcher(app: AppHandle) {
                                 .try_state::<AppState>()
                                 .is_some_and(|st| st.is_quiescing())
                             {
+                                if let Some(st) = app.try_state::<AppState>() {
+                                    st.deferred_on_connect.lock().insert(profile.id.clone());
+                                }
                                 continue;
                             }
                             if battery_blocked {
@@ -170,20 +237,32 @@ pub fn start_volume_watcher(app: AppHandle) {
                                     st.deferred_on_connect.lock().insert(profile.id.clone());
                                 }
                             } else {
-                                if let Some(st) = app.try_state::<AppState>() {
-                                    st.deferred_on_connect.lock().remove(&profile.id);
-                                }
                                 let app_clone = app.clone();
                                 let pid = profile.id.clone();
                                 let do_sync = profile.schedule_action == "sync";
                                 tauri::async_runtime::spawn(async move {
-                                    let _ = run_locked_external_sync_background(
+                                    let ok = run_locked_external_sync_background(
                                         &app_clone, &pid, do_sync, false,
                                     )
                                     .await;
+                                    if !ok {
+                                        if let Some(st) = app_clone.try_state::<AppState>() {
+                                            st.deferred_on_connect.lock().insert(pid);
+                                        }
+                                    }
                                 });
                             }
                         }
+                    }
+                }
+
+                // DCIM appeared on an already-seen volume (mount-in-progress race
+                // at first enumeration): auto-open only, no backup re-trigger.
+                for vol in dcim_newly {
+                    if settings.auto_open_on_sd_insert {
+                        show_main_window(&app);
+                        let _ = app.emit("navigate-tab", "import");
+                        let _ = app.emit("auto-import-volume", &vol);
                     }
                 }
             }
@@ -244,7 +323,7 @@ pub fn start_background_scheduler(app: AppHandle) {
         loop {
             let app_tick = app.clone();
             let tick = tokio::task::spawn_blocking(move || {
-                let on_batt = is_on_battery();
+                let on_batt = on_battery();
                 let Some(state) = app_tick.try_state::<AppState>() else {
                     return (on_batt, None);
                 };
@@ -254,19 +333,21 @@ pub fn start_background_scheduler(app: AppHandle) {
                 (on_batt, Some((settings, cloud, ext)))
             })
             .await
-            .unwrap_or((false, None));
+            .unwrap_or((None, None));
 
             let (on_batt, maybe_data) = tick;
-            if last_battery != Some(on_batt) {
-                last_battery = Some(on_batt);
-                let _ = app.emit("battery-changed", on_batt);
+            if let Some(b) = on_batt {
+                if last_battery != Some(b) {
+                    last_battery = Some(b);
+                    let _ = app.emit("battery-changed", b);
+                }
             }
 
             if let Some((settings, cloud_profiles, ext_profiles)) = maybe_data {
                 let quiescing = app
                     .try_state::<AppState>()
                     .is_some_and(|st| st.is_quiescing());
-                let battery_blocked = !settings.sync_on_battery && on_batt;
+                let battery_blocked = !settings.sync_on_battery && on_batt != Some(false);
 
                 if !battery_blocked && !quiescing {
                     let now_utc = Utc::now();
@@ -293,8 +374,12 @@ pub fn start_background_scheduler(app: AppHandle) {
                         let due = match p.schedule_mode.as_str() {
                             "startup" => !startup_done.lock().contains(&key),
                             "interval" => {
-                                let hours: i64 =
-                                    p.schedule_value.trim().parse().unwrap_or(6).max(1);
+                                let hours: i64 = p
+                                    .schedule_value
+                                    .trim()
+                                    .parse::<i64>()
+                                    .unwrap_or(6)
+                                    .clamp(1, 168);
                                 is_interval_due(latest_ref, now_utc, hours)
                             }
                             "daily" => is_daily_due(
@@ -364,8 +449,12 @@ pub fn start_background_scheduler(app: AppHandle) {
                                 && match p.schedule_mode.as_str() {
                                     "on_connect" => was_deferred,
                                     "interval" => {
-                                        let hours: i64 =
-                                            p.schedule_value.trim().parse().unwrap_or(12).max(1);
+                                        let hours: i64 = p
+                                            .schedule_value
+                                            .trim()
+                                            .parse::<i64>()
+                                            .unwrap_or(12)
+                                            .clamp(1, 168);
                                         is_interval_due(latest_ref, now_utc, hours)
                                     }
                                     "daily" => is_daily_due(
@@ -386,14 +475,29 @@ pub fn start_background_scheduler(app: AppHandle) {
                         .collect();
 
                     if !ext_candidates.is_empty() {
-                        let mounted_vols = tokio::task::spawn_blocking(list_mounted_volumes)
-                            .await
-                            .unwrap_or_default();
+                        let mounted_res = tokio::task::spawn_blocking(list_mounted_volumes).await;
+                        let poll_failed = mounted_res.is_err();
+                        let mounted_vols = mounted_res.unwrap_or_default();
 
                         if app
                             .try_state::<AppState>()
                             .is_some_and(|st| st.is_quiescing())
                         {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            continue;
+                        }
+                        if poll_failed {
+                            // Skip this tick's external spawns; never purge
+                            // deferred state on a failed enumeration.
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            continue;
+                        }
+                        // Battery may have changed during the (slow) volume poll.
+                        let batt_now = tokio::task::spawn_blocking(on_battery)
+                            .await
+                            .unwrap_or(None);
+                        if !settings.sync_on_battery && batt_now != Some(false) {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
                             continue;
                         }
 
@@ -402,9 +506,9 @@ pub fn start_background_scheduler(app: AppHandle) {
                                 .iter()
                                 .any(|v| external_profile_matches_volume(&p, v));
                             if was_deferred && !connected {
-                                if let Some(st) = app.try_state::<AppState>() {
-                                    st.deferred_on_connect.lock().remove(&p.id);
-                                }
+                                // The volume watcher owns disconnect purging
+                                // (transition-based); a single scheduler miss
+                                // may be transient enumeration failure.
                                 continue;
                             }
                             if due && connected {

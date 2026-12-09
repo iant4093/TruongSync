@@ -24,13 +24,19 @@ export const QuickSetupCard: React.FC<{
   const [dismissed, setDismissed] = useState(
     () => typeof localStorage !== 'undefined' && localStorage.getItem('ts_hide_quick_setup') === '1',
   );
+  const [picking, setPicking] = useState(false);
 
   // Wait until the initial tool probe settles before deciding whether to show Quick Setup,
   // avoiding a layout-shift flash on cold launch for already-configured users.
   if (dismissed || !settings || (!toolsChecked && !tools)) return null;
 
   const hasLibraryRoot = Boolean(settings.default_import_root.trim());
-  const hasCloud = Boolean(tools?.rclone_config_exists && cloudProfiles.length > 0);
+  const hasCloud = Boolean(
+    tools?.rclone_config_exists &&
+      cloudProfiles.some(
+        (p) => p.enabled && (tools?.rclone_remotes ?? []).includes(p.remote_name.trim().replace(/:$/, '')),
+      ),
+  );
   const hasExternal = externalProfiles.length > 0;
   const hasGpxFolder = Boolean(settings.watched_gpx_folder);
   const toolsReady = Boolean(tools?.exiftool.available && tools?.rclone.available);
@@ -39,28 +45,54 @@ export const QuickSetupCard: React.FC<{
   if (hasLibraryRoot && hasCloud) return null;
 
   const pickLibraryRoot = async () => {
-    const dir = await pickDirectory('Choose Your Photo Library Root Folder');
-    if (!dir) return;
+    if (picking) return;
+    setPicking(true);
     try {
-      await api.saveSettings({ ...settings, default_import_root: dir });
-      await refreshSettings();
+      const dir = await pickDirectory('Choose Your Photo Library Root Folder');
+      if (!dir) return;
+      // Re-read the freshest settings AFTER the picker: spreading the render-time
+      // snapshot would silently revert concurrent Settings edits.
+      const fresh = useSyncStore.getState().settings ?? settings;
+      await api.saveSettings({ ...fresh, default_import_root: dir });
+      const refreshed = await refreshSettings();
       await refreshProfiles();
       onRootPicked?.(dir);
-      notifySuccess(`Default library root saved: ${dir}`);
+      if (refreshed && useSyncStore.getState().settings?.default_import_root === dir) {
+        notifySuccess(`Default library root saved: ${dir}`);
+      } else {
+        notifyError(
+          new Error(`Saved, but the app failed to reload settings (still showing the old root).`),
+          'Saved with refresh failure',
+        );
+      }
     } catch (err) {
       notifyError(err, 'Could not save library root');
+    } finally {
+      setPicking(false);
     }
   };
 
   const pickGpxFolder = async () => {
-    const dir = await pickDirectory('Choose Your Watched GPX Folder');
-    if (!dir) return;
+    if (picking) return;
+    setPicking(true);
     try {
-      await api.saveSettings({ ...settings, watched_gpx_folder: dir });
-      await refreshSettings();
-      notifySuccess(`Watched GPX folder saved: ${dir}`);
+      const dir = await pickDirectory('Choose Your Watched GPX Folder');
+      if (!dir) return;
+      const fresh = useSyncStore.getState().settings ?? settings;
+      await api.saveSettings({ ...fresh, watched_gpx_folder: dir });
+      const refreshed = await refreshSettings();
+      if (refreshed && useSyncStore.getState().settings?.watched_gpx_folder === dir) {
+        notifySuccess(`Watched GPX folder saved: ${dir}`);
+      } else {
+        notifyError(
+          new Error('Saved, but the app failed to reload settings.'),
+          'Saved with refresh failure',
+        );
+      }
     } catch (err) {
       notifyError(err, 'Could not save GPX folder');
+    } finally {
+      setPicking(false);
     }
   };
 
@@ -108,7 +140,7 @@ export const QuickSetupCard: React.FC<{
                 </div>
               </div>
             </div>
-            <button type="button" className={`button ${hasLibraryRoot ? '' : 'button-primary'}`} onClick={() => void pickLibraryRoot()}>
+            <button type="button" className={`button ${hasLibraryRoot ? '' : 'button-primary'}`} disabled={picking} onClick={() => void pickLibraryRoot()}>
               {hasLibraryRoot ? 'Change' : 'Choose Folder'}
             </button>
           </div>
@@ -153,7 +185,7 @@ export const QuickSetupCard: React.FC<{
               </div>
             </div>
             <div className="row">
-              <button type="button" className="button" onClick={() => void pickGpxFolder()}>
+              <button type="button" className="button" disabled={picking} onClick={() => void pickGpxFolder()}>
                 <MapPin size={13} /> {hasGpxFolder ? 'GPS Folder Set' : 'GPS Folder'}
               </button>
               <button type="button" className="button" onClick={() => setActiveNav('backup')}>

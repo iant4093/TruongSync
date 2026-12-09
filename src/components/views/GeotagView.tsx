@@ -84,17 +84,25 @@ export const GeotagView: React.FC = () => {
     clockParsed >= -86400 &&
     clockParsed <= 86400;
   const clockOffsetSecs = clockOffsetValid ? clockParsed : 0;
-  const maxGapParsed = Number(maxGapText.trim());
+  const maxGapTrim = maxGapText.trim();
+  const maxGapParsed = Number(maxGapTrim);
   const maxGapValid =
-    Number.isInteger(maxGapParsed) && maxGapParsed >= 1 && maxGapParsed <= 1440;
+    /^[+-]?\d+$/.test(maxGapTrim) &&
+    Number.isInteger(maxGapParsed) &&
+    maxGapParsed >= 1 &&
+    maxGapParsed <= 1440;
   const maxGapMins = maxGapValid ? maxGapParsed : 15;
 
   const [plan, setPlan] = useState<GeotagPlan | null>(null);
   const [previewSignature, setPreviewSignature] = useState<string | null>(null);
-  const [filter, setFilter] = useState<'all' | 'matched' | 'out_of_range' | 'skipped_video'>('all');
+  const [filter, setFilter] = useState<
+    'all' | 'matched' | 'already_tagged' | 'out_of_range' | 'no_timestamp' | 'skipped_video'
+  >('all');
   const [loading, setLoading] = useState(false);
   const [writing, setWriting] = useState(false);
   const [result, setResult] = useState<GeotagExecutionResult | null>(null);
+  const [resultBackfill, setResultBackfill] = useState(true);
+  const signatureRef = useRef('');
 
   useEffect(() => {
     if (settings && !userEditedGapRef.current) {
@@ -108,23 +116,19 @@ export const GeotagView: React.FC = () => {
         targetFolder: targetFolder.trim(),
         gpxFiles,
         clockOffsetSecs,
-        maxGapMins,
+        // Invalid gap text must mark the plan stale, not silently mean 15.
+        maxGapMins: maxGapValid ? maxGapMins : `invalid:${maxGapTrim}`,
         overwriteExisting,
       }),
-    [targetFolder, gpxFiles, clockOffsetSecs, maxGapMins, overwriteExisting],
+    [targetFolder, gpxFiles, clockOffsetSecs, maxGapMins, maxGapValid, maxGapTrim, overwriteExisting],
   );
+  useEffect(() => {
+    signatureRef.current = currentSignature;
+  }, [currentSignature]);
   const isPlanStale = Boolean(plan && previewSignature !== currentSignature);
 
-  const pickTargetFolder = async () => {
-    const dir = await pickDirectory('Select Shoot Folder to Geotag');
-    if (!dir) return;
+  const fetchSuggestionsFor = async (dir: string) => {
     const seq = ++folderScanSeqRef.current;
-    previewSeqRef.current += 1;
-    setLoading(false);
-    setTargetFolder(dir);
-    setPlan(null);
-    setResult(null);
-    setSuggestions([]);
     try {
       const scan = await api.scanCard(dir);
       if (folderScanSeqRef.current !== seq) return;
@@ -137,6 +141,24 @@ export const GeotagView: React.FC = () => {
     } catch {
       if (folderScanSeqRef.current === seq) setSuggestions([]);
     }
+  };
+
+  const pickTargetFolder = async () => {
+    let dir: string | null;
+    try {
+      dir = await pickDirectory('Select Shoot Folder to Geotag');
+    } catch (err) {
+      notifyError(err, 'Could not open folder picker');
+      return;
+    }
+    if (!dir) return;
+    previewSeqRef.current += 1;
+    setLoading(false);
+    setTargetFolder(dir);
+    setPlan(null);
+    setResult(null);
+    setSuggestions([]);
+    await fetchSuggestionsFor(dir);
   };
 
   const handlePreview = async () => {
@@ -180,18 +202,27 @@ export const GeotagView: React.FC = () => {
       notifyError('Geotag settings changed since the last preview. Run Match & Preview again before writing.');
       return;
     }
+    const sigAtStart = currentSignature;
+    const itemsAtStart = plan.items;
+    const backfillAtStart = recordBackfill;
     const ok = await confirmAction(
       `Add GPS locations to ${plan.matched_count} photo(s)?`,
       `Save GPS to ${plan.matched_count} Photos`,
       `Updates RAW and JPEG photos only (${plan.skipped_video_count} videos and ${plan.out_of_range_count} unmatched photos will not be modified).`,
     );
     if (!ok) return;
+    if (signatureRef.current !== sigAtStart || !clockOffsetValid || !maxGapValid) {
+      notifyError('Geotag settings changed since the last preview. Run Match & Preview again before writing.');
+      return;
+    }
     previewSeqRef.current += 1;
     setLoading(false);
     setWriting(true);
+    setResult(null);
     try {
-      const res = await api.runGeotag(plan.items, recordBackfill);
+      const res = await api.runGeotag(itemsAtStart, backfillAtStart);
       setResult(res);
+      setResultBackfill(backfillAtStart);
       // Invalidate the preview plan after writing so clicking Write GPS again cannot double-tag
       // or overwrite backfill pre_md5 hashes with already-tagged file hashes.
       if (res.tagged_count > 0) {
@@ -200,17 +231,25 @@ export const GeotagView: React.FC = () => {
       }
       if (res.cancelled) {
         notifyInfo(
-          `Geotagging cancelled after tagging ${res.tagged_count} photo(s).`,
+          `Geotagging cancelled after tagging ${res.tagged_count} photo(s) (${res.failed_count} failure(s)).`,
         );
       } else if (res.failed_count > 0) {
         notifyError(
           `Geotagging finished with ${res.failed_count} failure(s) (${res.tagged_count} photo(s) tagged).`,
+        );
+      } else if (res.tagged_count === 0) {
+        notifyInfo(
+          `No photos were tagged (${res.skipped_count} skipped). Run Match & Preview to check track coverage.`,
         );
       } else {
         notifySuccess(`Geotagged ${res.tagged_count} photo(s) cleanly.`);
       }
       await refreshJobs();
     } catch (err) {
+      // A backend error may follow partial writes; force a re-preview before
+      // any retry so already-tagged files are never re-tagged blindly.
+      setPlan(null);
+      setPreviewSignature(null);
       notifyError(err, 'Geotagging failed');
     } finally {
       setWriting(false);
@@ -259,12 +298,18 @@ export const GeotagView: React.FC = () => {
                   className="text-input mono"
                   value={targetFolder}
                   placeholder="Choose any shoot folder…"
+                  disabled={writing}
                   onChange={(e) => {
                     folderScanSeqRef.current += 1;
                     previewSeqRef.current += 1;
                     setLoading(false);
                     setTargetFolder(e.target.value);
                     setSuggestions([]);
+                    setResult(null);
+                  }}
+                  onBlur={() => {
+                    const dir = targetFolder.trim();
+                    if (dir) void fetchSuggestionsFor(dir);
                   }}
                 />
                 <button
@@ -287,9 +332,14 @@ export const GeotagView: React.FC = () => {
                   style={{ flex: 1 }}
                   disabled={writing}
                   onClick={async () => {
-                    const files = await pickFiles('Select GPS Track File(s)', ['gpx'], true);
-                    if (files.length > 0) {
-                      setGpxFiles((prev) => Array.from(new Set([...prev, ...files])));
+                    try {
+                      const files = await pickFiles('Select GPS Track File(s)', ['gpx'], true);
+                      if (files.length > 0) {
+                        setGpxFiles((prev) => Array.from(new Set([...prev, ...files])));
+                        setResult(null);
+                      }
+                    } catch (err) {
+                      notifyError(err, 'Could not open file picker');
                     }
                   }}
                 >
@@ -300,7 +350,10 @@ export const GeotagView: React.FC = () => {
                     type="button"
                     className="button button-quiet"
                     disabled={writing}
-                    onClick={() => setGpxFiles([])}
+                    onClick={() => {
+                      setGpxFiles([]);
+                      setResult(null);
+                    }}
                   >
                     Clear
                   </button>
@@ -321,11 +374,13 @@ export const GeotagView: React.FC = () => {
                     key={m.path}
                     type="button"
                     className={`chip-button ${selected ? 'is-selected' : ''}`}
-                    onClick={() =>
+                    disabled={writing}
+                    onClick={() => {
+                      setResult(null);
                       setGpxFiles((prev) =>
                         selected ? prev.filter((x) => x !== m.path) : [...prev, m.path],
-                      )
-                    }
+                      );
+                    }}
                   >
                     {m.filename} ({m.point_count} pts)
                   </button>
@@ -342,8 +397,12 @@ export const GeotagView: React.FC = () => {
                   <button
                     type="button"
                     aria-label={`Remove ${f.split(/[\\/]/).pop()}`}
+                    disabled={writing}
                     style={{ background: 'none', border: 0, color: 'inherit', padding: 0, marginLeft: 4 }}
-                    onClick={() => setGpxFiles((prev) => prev.filter((x) => x !== f))}
+                    onClick={() => {
+                      setResult(null);
+                      setGpxFiles((prev) => prev.filter((x) => x !== f));
+                    }}
                   >
                     ×
                   </button>
@@ -361,7 +420,11 @@ export const GeotagView: React.FC = () => {
                 className="text-input"
                 style={{ width: 120 }}
                 value={clockOffsetText}
-                onChange={(e) => setClockOffsetText(e.target.value)}
+                disabled={writing}
+                onChange={(e) => {
+                  setClockOffsetText(e.target.value);
+                  setResult(null);
+                }}
               />
               {!clockOffsetValid ? (
                 <span style={{ color: 'var(--danger-text)', fontSize: 11, marginTop: 3 }}>
@@ -381,9 +444,11 @@ export const GeotagView: React.FC = () => {
                 className="text-input"
                 style={{ width: 120 }}
                 value={maxGapText}
+                disabled={writing}
                 onChange={(e) => {
                   userEditedGapRef.current = true;
                   setMaxGapText(e.target.value);
+                  setResult(null);
                 }}
               />
               {!maxGapValid ? (
@@ -402,13 +467,21 @@ export const GeotagView: React.FC = () => {
             label="Update existing Google Drive & external drive backups"
             description="Lets your next sync safely update already-backed-up copies of these photos with their new GPS locations."
             checked={recordBackfill}
-            onChange={setRecordBackfill}
+            disabled={writing}
+            onChange={(v) => {
+              setRecordBackfill(v);
+              setResult(null);
+            }}
           />
           <ToggleRow
             label="Replace existing GPS locations"
             description="Off by default so photos that already have GPS coordinates are left untouched."
             checked={overwriteExisting}
-            onChange={setOverwriteExisting}
+            disabled={writing}
+            onChange={(v) => {
+              setOverwriteExisting(v);
+              setResult(null);
+            }}
           />
 
           <div className="row-between">
@@ -437,7 +510,7 @@ export const GeotagView: React.FC = () => {
           className={
             result.failed_count > 0
               ? 'error-banner'
-              : result.cancelled
+              : result.cancelled || result.tagged_count === 0
                 ? 'offline-notice'
                 : 'ok-banner'
           }
@@ -449,7 +522,7 @@ export const GeotagView: React.FC = () => {
               {result.tagged_count} photos tagged, {result.skipped_count} skipped,{' '}
               {result.failed_count} failed.
             </strong>
-            {recordBackfill && result.tagged_count > 0 && (
+            {resultBackfill && result.tagged_count > 0 && (
               <div style={{ marginTop: 4 }}>
                 Ready for backup — run Google Drive or External Drive sync whenever you want to update your backed-up copies with the new GPS locations.
               </div>
@@ -487,7 +560,9 @@ export const GeotagView: React.FC = () => {
               options={[
                 ['all', `All (${plan.items.length})`],
                 ['matched', `Matched (${plan.matched_count})`],
+                ['already_tagged', `Already Tagged (${plan.already_tagged_count})`],
                 ['out_of_range', `Out of Range (${plan.out_of_range_count})`],
+                ['no_timestamp', `No Photo Time (${plan.no_timestamp_count ?? 0})`],
                 ['skipped_video', `Videos Skipped (${plan.skipped_video_count})`],
               ]}
               onChange={setFilter}
@@ -562,7 +637,7 @@ export const GeotagView: React.FC = () => {
             </table>
           </div>
         </>
-      ) : (
+      ) : result ? null : (
         <div style={{ marginTop: 16 }}>
           <EmptyState
             icon={<MapPin size={26} strokeWidth={1.4} />}

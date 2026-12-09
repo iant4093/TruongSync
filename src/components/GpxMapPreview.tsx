@@ -27,14 +27,31 @@ const OFFLINE_DARK_STYLE: maplibregl.StyleSpecification = {
   ],
 };
 
+/** Split a track at the antimeridian so segments never draw across the whole map. */
+function splitAntimeridian(line: [number, number][]): [number, number][][] {
+  const segments: [number, number][][] = [];
+  let current: [number, number][] = [];
+  for (const pt of line) {
+    const prev = current[current.length - 1];
+    if (prev && Math.abs(pt[0] - prev[0]) > 180) {
+      if (current.length >= 2) segments.push(current);
+      current = [pt];
+    } else {
+      current.push(pt);
+    }
+  }
+  if (current.length >= 2) segments.push(current);
+  return segments;
+}
+
 function buildGeoJson(plan: GeotagPlan) {
-  const lineFeatures = plan.preview_lines
-    .filter((line) => line.length >= 2)
-    .map((line) => ({
+  const lineFeatures = plan.preview_lines.flatMap((line) =>
+    splitAntimeridian(line).map((segment) => ({
       type: 'Feature' as const,
       properties: { kind: 'track' },
-      geometry: { type: 'LineString' as const, coordinates: line },
-    }));
+      geometry: { type: 'LineString' as const, coordinates: segment },
+    })),
+  );
 
   const photoFeatures = plan.items
     .filter((i) => i.status === 'matched' && i.lat != null && i.lon != null)
@@ -79,17 +96,64 @@ function applyPlanToMap(map: maplibregl.Map, plan: GeotagPlan) {
   if (photoSource) {
     photoSource.setData(photoData);
   } else {
-    map.addSource('gpx-photos', { type: 'geojson', data: photoData });
+    map.addSource('gpx-photos', {
+      type: 'geojson',
+      data: photoData,
+      cluster: true,
+      clusterRadius: 40,
+      clusterMaxZoom: 14,
+    } as never);
+    map.addLayer({
+      id: 'gpx-photo-clusters',
+      type: 'circle',
+      source: 'gpx-photos',
+      filter: ['has', 'point_count'] as never,
+      paint: {
+        'circle-radius': ['step', ['get', 'point_count'], 12, 10, 16, 20, 26] as never,
+        'circle-color': '#ededed',
+        'circle-stroke-width': 2,
+        'circle-stroke-color': '#171717',
+      },
+    });
+    map.addLayer({
+      id: 'gpx-photo-cluster-count',
+      type: 'symbol',
+      source: 'gpx-photos',
+      filter: ['has', 'point_count'] as never,
+      layout: { 'text-field': ['get', 'point_count_abbreviated'] as never, 'text-size': 11 },
+      paint: { 'text-color': '#171717' },
+    });
     map.addLayer({
       id: 'gpx-photo-dots',
       type: 'circle',
       source: 'gpx-photos',
+      filter: ['!', ['has', 'point_count']] as never,
       paint: {
         'circle-radius': 5,
         'circle-color': '#ededed',
         'circle-stroke-width': 2,
         'circle-stroke-color': '#171717',
       },
+    });
+    map.on('click', 'gpx-photo-clusters', (e) => {
+      try {
+        const features = map.queryRenderedFeatures(e.point, {
+          layers: ['gpx-photo-clusters'],
+        });
+        const clusterId = features[0]?.properties?.cluster_id as number | undefined;
+        const src = map.getSource('gpx-photos') as maplibregl.GeoJSONSource | undefined;
+        if (clusterId != null && src) {
+          void src
+            .getClusterExpansionZoom(clusterId)
+            .then((zoom) => {
+              const coords = features[0].geometry.type === 'Point' ? features[0].geometry.coordinates : null;
+              if (coords) map.easeTo({ center: coords as [number, number], zoom });
+            })
+            .catch(() => undefined);
+        }
+      } catch {
+        // ignore cluster clicks during style swaps
+      }
     });
   }
 
@@ -106,7 +170,12 @@ function applyPlanToMap(map: maplibregl.Map, plan: GeotagPlan) {
     hasCoords = true;
   }
   if (hasCoords) {
-    map.fitBounds(bounds, { padding: 48, maxZoom: 14, duration: 0 });
+    // A track crossing the antimeridian would span the whole world; skip the
+    // auto-fit in that case rather than zooming out to a useless view.
+    const span = bounds.getWest() <= bounds.getEast() ? bounds.getEast() - bounds.getWest() : 360;
+    if (span <= 180) {
+      map.fitBounds(bounds, { padding: 48, maxZoom: 14, duration: 0 });
+    }
   }
 }
 
@@ -119,6 +188,7 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
   const needsFitRef = useRef(false);
   const [offlineMode, setOfflineMode] = useState(false);
   const [webglError, setWebglError] = useState(false);
+  const [mapRetry, setMapRetry] = useState(0);
 
   planRef.current = plan;
 
@@ -130,6 +200,8 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
     fellBackRef.current = false;
     needsFitRef.current = false;
     setWebglError(false);
+    setOfflineMode(false);
+    let styleTimer: number | undefined;
 
     let map: maplibregl.Map;
     try {
@@ -148,6 +220,7 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
     mapRef.current = map;
 
     const syncLayers = () => {
+      if (styleTimer !== undefined) window.clearTimeout(styleTimer);
       loadedRef.current = true;
       try {
         applyPlanToMap(map, planRef.current);
@@ -158,6 +231,19 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
     };
 
     map.on('style.load', syncLayers);
+    // If the remote style neither loads nor errors (hanging connection), fall
+    // back to the blank offline style so the track is still visible.
+    styleTimer = window.setTimeout(() => {
+      if (!loadedRef.current && !fellBackRef.current) {
+        fellBackRef.current = true;
+        setOfflineMode(true);
+        try {
+          map.setStyle(OFFLINE_DARK_STYLE);
+        } catch {
+          // map already removed
+        }
+      }
+    }, 8000);
     const resizeObserver =
       typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
@@ -191,12 +277,13 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
     });
 
     return () => {
+      if (styleTimer !== undefined) window.clearTimeout(styleTimer);
       resizeObserver?.disconnect();
       map.remove();
       mapRef.current = null;
       loadedRef.current = false;
     };
-  }, []);
+  }, [mapRetry]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -232,6 +319,15 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
           <>
             <span>·</span>
             <span className="muted">Offline — showing GPX track without base map</span>
+            <span>·</span>
+            <button
+              type="button"
+              className="button"
+              style={{ padding: '2px 8px', fontSize: 11 }}
+              onClick={() => setMapRetry((n) => n + 1)}
+            >
+              Retry base map
+            </button>
           </>
         )}
       </div>
@@ -240,7 +336,10 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
           className="map-canvas muted"
           style={{ display: 'grid', placeItems: 'center', fontSize: 12, padding: 16 }}
         >
-          Map preview unavailable (WebGL disabled on this device) — matched coordinates are listed below.
+          Map preview unavailable (WebGL disabled on this device) — matched coordinates are listed below.{' '}
+          <button type="button" className="button" onClick={() => setMapRetry((n) => n + 1)}>
+            Retry
+          </button>
         </div>
       ) : (
         <div ref={containerRef} className="map-canvas" />

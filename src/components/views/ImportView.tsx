@@ -129,6 +129,7 @@ export const ImportView: React.FC = () => {
   const hydratedPresetIdRef = useRef<string | null>(null);
   const prevPresetRef = useRef<ImportPreset | null>(null);
   const scanSeqRef = useRef(0);
+  const sourceRootRef = useRef('');
   const planPreviewSeqRef = useRef(0);
 
   const defaultPreset = presets[0];
@@ -212,12 +213,14 @@ export const ImportView: React.FC = () => {
       setTransferMode(p.transfer_mode === 'copy' ? 'copy' : 'move');
       setGeotagEnabled(p.auto_geotag);
       setEjectAfter(p.eject_after);
-      if (p.auto_cloud_sync) {
-        setSelectedCloudIds(cloudProfiles.filter((c) => c.enabled).map((c) => c.id));
-      }
-      if (p.auto_external_sync) {
-        setSelectedExternalIds(externalProfiles.filter((e) => e.enabled).map((e) => e.id));
-      }
+      setSelectedCloudIds(
+        p.auto_cloud_sync ? cloudProfiles.filter((c) => c.enabled).map((c) => c.id) : [],
+      );
+      setSelectedExternalIds(
+        p.auto_external_sync
+          ? externalProfiles.filter((e) => e.enabled).map((e) => e.id)
+          : [],
+      );
     } else if (prev && !running) {
       prevPresetRef.current = p;
       if (prev.root_path !== p.root_path) {
@@ -233,8 +236,27 @@ export const ImportView: React.FC = () => {
       }
       if (prev.auto_geotag !== p.auto_geotag) setGeotagEnabled(p.auto_geotag);
       if (prev.eject_after !== p.eject_after) setEjectAfter(p.eject_after);
+      if (prev.auto_cloud_sync !== p.auto_cloud_sync) {
+        setSelectedCloudIds(
+          p.auto_cloud_sync ? cloudProfiles.filter((c) => c.enabled).map((c) => c.id) : [],
+        );
+      }
+      if (prev.auto_external_sync !== p.auto_external_sync) {
+        setSelectedExternalIds(
+          p.auto_external_sync
+            ? externalProfiles.filter((e) => e.enabled).map((e) => e.id)
+            : [],
+        );
+      }
     }
-  }, [presets, selectedPresetId, settings?.default_import_root, running]);
+  }, [
+    presets,
+    selectedPresetId,
+    settings?.default_import_root,
+    running,
+    cloudProfiles,
+    externalProfiles,
+  ]);
 
   // Prune deleted cloud/external profile IDs without overriding user selections or transferMode
   useEffect(() => {
@@ -355,12 +377,15 @@ export const ImportView: React.FC = () => {
     opts?: { preserveSummary?: boolean; force?: boolean; silentIfMissing?: boolean },
   ) => {
     if (running && !opts?.force) return;
+    if (ejectingPath) return;
+    const sameSource = path === sourceRootRef.current;
     const seq = ++scanSeqRef.current;
     planPreviewSeqRef.current += 1;
     if (path !== sourceRoot) {
       setGpxFiles([]);
       setGpxSuggestions([]);
     }
+    sourceRootRef.current = path;
     setSourceRoot(path);
     setScan(null);
     setScanning(true);
@@ -374,22 +399,33 @@ export const ImportView: React.FC = () => {
       setScan(res);
       if (res.date_groups.length > 0) {
         const firstDate = res.date_groups[0].date;
-        setFolderDate(firstDate);
-        const initSplit: typeof dateAssignments = {};
-        for (const g of res.date_groups) {
-          initSplit[g.date] = {
-            shoot_name: shootName || '',
-            category,
-            folder_date: g.date,
-            included: true,
-          };
+        if (!sameSource) {
+          setFolderDate(firstDate);
+          setSplitByDate(res.date_groups.length > 1);
         }
-        setDateAssignments(initSplit);
-        setSplitByDate(res.date_groups.length > 1);
+        // Merge by date: preserve existing per-date rows (names, categories,
+        // exclusions) for the same source; seed only newly seen dates.
+        setDateAssignments((prev) => {
+          const next: typeof dateAssignments = {};
+          for (const g of res.date_groups) {
+            next[g.date] = prev[g.date] ?? {
+              shoot_name: shootName || '',
+              category,
+              folder_date: g.date,
+              included: true,
+            };
+          }
+          return next;
+        });
       }
       // Check watched GPX folder for overlapping tracks!
       if (res.earliest_utc && res.latest_utc) {
-        const matches = await api.findMatchingGpx(res.earliest_utc, res.latest_utc).catch(() => []);
+        const matches = await api
+          .findMatchingGpx(res.earliest_utc, res.latest_utc)
+          .catch((err) => {
+            notifyError(err, 'GPS track lookup failed');
+            return [];
+          });
         if (scanSeqRef.current === seq) {
           setGpxSuggestions(matches);
         }
@@ -399,12 +435,19 @@ export const ImportView: React.FC = () => {
     } catch (err) {
       if (scanSeqRef.current === seq) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (opts?.silentIfMissing || msg.toLowerCase().includes('cancelled')) {
+        const isCancelled = msg.toLowerCase().includes('cancelled');
+        const isMissing = msg.toLowerCase().includes('does not exist');
+        if (isCancelled || (opts?.silentIfMissing && isMissing)) {
+          sourceRootRef.current = '';
           setSourceRoot('');
           setScan(null);
           setPreflight(null);
           setPlanPreview(null);
+          setGpxFiles([]);
+          setGpxSuggestions([]);
         } else {
+          sourceRootRef.current = '';
+          setSourceRoot('');
           notifyError(err, 'Card scan failed');
         }
       }
@@ -419,10 +462,13 @@ export const ImportView: React.FC = () => {
     scanSeqRef.current += 1;
     planPreviewSeqRef.current += 1;
     setScanning(false);
+    sourceRootRef.current = '';
     setSourceRoot('');
     setScan(null);
     setPreflight(null);
     setPlanPreview(null);
+    setGpxFiles([]);
+    setGpxSuggestions([]);
     void api.cancelActiveJob('card-scan').catch(() => {});
     notifyInfo('Card scan cancelled.');
   };
@@ -438,7 +484,11 @@ export const ImportView: React.FC = () => {
       }
       await api.ejectVolume(mountPath);
       notifySuccess(`Safely ejected "${label}".`);
-      if (sourceRoot === mountPath) {
+      if (sourceRootRef.current === mountPath) {
+        scanSeqRef.current += 1;
+        planPreviewSeqRef.current += 1;
+        setScanning(false);
+        sourceRootRef.current = '';
         setSourceRoot('');
         setScan(null);
         setPreflight(null);
@@ -579,8 +629,34 @@ export const ImportView: React.FC = () => {
 
   const handleRunPipeline = async () => {
     if (!scan) return;
+    if (running || scanning || ejectingPath) return;
+    if (hasBlockers) {
+      notifyError('Resolve the pre-flight blockers above before importing.');
+      return;
+    }
+    if (!sourceRoot.trim() || totalCount === 0) {
+      notifyError('Nothing is selected to import.');
+      return;
+    }
     if (!destRoot.trim()) {
       notifyError('Choose a destination folder root first.');
+      return;
+    }
+    if (
+      !folderTemplate.trim() ||
+      !dateFormat.trim() ||
+      !rawFolder.trim() ||
+      !jpegFolder.trim() ||
+      !videoFolder.trim()
+    ) {
+      notifyError('Folder template, date format, and RAW/JPEG/Video subfolder names cannot be empty.');
+      return;
+    }
+    if (
+      !(splitByDate && scan.date_groups.length > 1) &&
+      !/^\d{4}-\d{2}-\d{2}$/.test(folderDate.trim())
+    ) {
+      notifyError('Enter a valid shoot date (YYYY-MM-DD) before importing.');
       return;
     }
     const isMultiDay = splitByDate && scan.date_groups.length > 1;
@@ -609,6 +685,7 @@ export const ImportView: React.FC = () => {
     }
     setRunning(true);
     setLastSummary(null);
+    const expectedTotal = selectedTotals.count;
     try {
       const summary = await api.runImportPipeline({
         source_root: sourceRoot,
@@ -632,32 +709,62 @@ export const ImportView: React.FC = () => {
       });
       setLastSummary(summary);
       const stageErrs = summary.stage_errors ?? 0;
+      const accounted =
+        summary.import.files_moved +
+        summary.import.files_skipped +
+        summary.import.files_failed;
+      const planShort =
+        expectedTotal > 0 && summary.import.files_total < expectedTotal;
       if (summary.cancelled) {
         notifyInfo(
-          `Import cancelled (${summary.import.files_moved} transferred before cancellation).`,
+          `Import cancelled (${summary.import.files_moved} transferred, ${summary.import.files_skipped} skipped, ${summary.import.files_failed} failed before cancellation).`,
         );
       } else if (summary.import.files_failed === 0 && stageErrs === 0) {
-        notifySuccess(
-          `Imported ${summary.import.files_moved} files in ${formatDurationMs(summary.import.duration_ms)}`,
-        );
+        if (summary.import.files_moved === 0) {
+          notifyInfo(
+            `Nothing new imported (${summary.import.files_skipped} file(s) already at the destination, skipped).`,
+          );
+        } else if (summary.import.files_skipped > 0) {
+          notifyInfo(
+            `Imported ${summary.import.files_moved} files in ${formatDurationMs(summary.import.duration_ms)} (${summary.import.files_skipped} already-present file(s) skipped).`,
+          );
+        } else {
+          notifySuccess(
+            `Imported ${summary.import.files_moved} files in ${formatDurationMs(summary.import.duration_ms)}`,
+          );
+        }
       } else if (summary.import.files_failed > 0) {
         notifyError(
-          `${summary.import.files_failed} file(s) failed and remain safely on the SD card.`,
+          `${summary.import.files_failed} file(s) failed (see details below). ${stageErrs > 0 ? `${stageErrs} post-import stage error(s) also occurred.` : ''}`,
         );
       } else {
         notifyError(
           `Imported ${summary.import.files_moved} files, but ${stageErrs} post-import stage error(s) occurred. Review notes below.`,
         );
       }
+      if (planShort || (!summary.cancelled && accounted < summary.import.files_total)) {
+        notifyInfo(
+          `Note: the import covered ${summary.import.files_total} of ${expectedTotal} selected file(s) (${accounted} accounted for). Rescan to see what remains.`,
+        );
+      }
+      if (ejectAfter && !summary.ejected && !summary.cancelled) {
+        notifyInfo('The card was not ejected automatically (see notes below).');
+      }
       await refreshVolumes();
       await refreshJobs();
       if (summary.ejected) {
+        scanSeqRef.current += 1;
+        sourceRootRef.current = '';
         setScan(null);
         setSourceRoot('');
         setPreflight(null);
         setPlanPreview(null);
         setGpxFiles([]);
         setGpxSuggestions([]);
+      } else if (transferMode === 'copy') {
+        // Invalidate stale preflight (free space changed); effect reruns it.
+        setPreflight(null);
+        setPreflightPending(true);
       } else if (transferMode === 'move') {
         await handleScanSource(sourceRoot, {
           preserveSummary: true,
@@ -888,6 +995,7 @@ export const ImportView: React.FC = () => {
 
           {/* Destination & Naming */}
           <SectionTitle>Where to Save</SectionTitle>
+          <fieldset disabled={running} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
           <div className="card">
             <div className="card-body stack-md">
               <div className="grid-2">
@@ -1121,7 +1229,7 @@ export const ImportView: React.FC = () => {
               {(scan.coolpix_raw_count ?? 0) > 0 && (
                 <ToggleRow
                   label="Convert Nikon Coolpix S9300 .RAW to Adobe .DNG"
-                  description={`Detected ${scan.coolpix_raw_count} Coolpix S9300 sensor dump(s). Converts to 16-bit Adobe .DNG using companion JPEG EXIF, GPS, and white balance. Only the .DNG is saved to your library.`}
+                  description={`Detected ${scan.coolpix_raw_count} Coolpix S9300 sensor dump(s). Converts to 16-bit Adobe .DNG using companion JPEG EXIF, GPS, and white balance. The .RAW is replaced by .DNG; the companion JPEG is still imported separately.`}
                   checked={convertCoolpixToDng}
                   onChange={setConvertCoolpixToDng}
                 />
@@ -1273,6 +1381,7 @@ export const ImportView: React.FC = () => {
               />
             </div>
           </div>
+          </fieldset>
 
           {/* Live Progress Bar */}
           {running && importProgress && (() => {
@@ -1421,6 +1530,16 @@ export const ImportView: React.FC = () => {
                 • {n}
               </div>
             ))}
+            {lastSummary.import.failures.slice(0, 5).map(([src, msg], i) => (
+              <div key={`f${i}`} style={{ marginTop: 4 }}>
+                • Failed: {src.split(/[\\/]/).pop()} — {msg}
+              </div>
+            ))}
+            {lastSummary.import.failures.length > 5 && (
+              <div style={{ marginTop: 4 }}>
+                • …and {lastSummary.import.failures.length - 5} more failure(s) in Activity history
+              </div>
+            )}
           </div>
         </div>
       )}

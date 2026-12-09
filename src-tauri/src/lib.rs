@@ -10,6 +10,16 @@ use truongsync_db::DbHandle;
 
 const AUTOSTART_ARG: &str = "--autostart";
 
+fn arg_strings() -> Vec<String> {
+    std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn post_update_marker_path() -> std::path::PathBuf {
+    StoragePaths::default_data_dir().join("post_update_relaunch")
+}
+
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -25,23 +35,26 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Consume one-shot post-update relaunch marker so stale `--autostart` / `--import-volume` CLI
     // args replayed by macOS `open -n` or Windows NSIS `/ARGS` do not hide the window or re-scan old drives.
     let post_update_marker = paths.data_dir.join("post_update_relaunch");
-    let post_update_relaunch = std::fs::remove_file(&post_update_marker).is_ok();
+    // Do NOT remove yet: consume at the END of successful setup so a failed
+    // start does not burn the one-shot guard.
+    let post_update_relaunch = post_update_marker.exists();
 
+    let cli_args: Vec<String> = arg_strings();
     let initial_vol = if post_update_relaunch {
         None
     } else {
-        std::env::args()
-            .skip_while(|a| a != "--import-volume")
+        cli_args
+            .iter()
+            .skip_while(|a| *a != "--import-volume")
             .nth(1)
-            .map(|v| auto_launch::normalize_import_volume_arg(&v))
+            .map(|v| auto_launch::normalize_import_volume_arg(v))
             .filter(|v| !v.is_empty())
     };
 
     let state = commands::AppState::new(db, paths, initial_vol);
     app.manage(state);
 
-    let autostart_launch =
-        !post_update_relaunch && std::env::args().any(|arg| arg == AUTOSTART_ARG);
+    let autostart_launch = !post_update_relaunch && cli_args.iter().any(|arg| arg == AUTOSTART_ARG);
     let main_url = tauri::WebviewUrl::App("index.html".into());
 
     let builder = tauri::WebviewWindowBuilder::new(app, "main", main_url)
@@ -88,9 +101,14 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         tray::show_main_window(app.handle());
     }
 
-    tray::setup_system_tray(app.handle())?;
+    if let Err(e) = tray::setup_system_tray(app.handle()) {
+        tracing::error!(error = %e, "system tray setup failed; continuing without tray icon");
+    }
     watcher::start_volume_watcher(app.handle().clone());
     watcher::start_background_scheduler(app.handle().clone());
+
+    // Setup succeeded: consume the one-shot post-update marker now.
+    let _ = std::fs::remove_file(&post_update_marker);
 
     Ok(())
 }
@@ -100,10 +118,15 @@ pub fn run() {
     // Fast headless exit path for macOS LaunchAgent `--check-mounts`:
     // If a new SD card arrived, launch the main app bundle via `--import-volume` and exit immediately
     // so the LaunchAgent never owns the GUI process (and warm handoff uses `--import-volume`).
-    if std::env::args().any(|a| a == "--check-mounts") {
-        if let Some(new_mount) = auto_launch::check_new_sd_card_for_launch_agent() {
-            auto_launch::launch_gui_for_volume(&new_mount);
+    if arg_strings().iter().any(|a| a == "--check-mounts") {
+        let new_mounts = auto_launch::check_new_sd_card_for_launch_agent();
+        let mut launched: Vec<String> = Vec::new();
+        for mount in &new_mounts {
+            if auto_launch::launch_gui_for_volume(mount) {
+                launched.push(mount.clone());
+            }
         }
+        auto_launch::record_launch_agent_seen(&launched);
         return;
     }
 
@@ -111,6 +134,14 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // Post-update stale-arg guard shared with setup_app: when the
+            // marker is present, suppress import-volume replay (show only).
+            let marker = post_update_marker_path();
+            if marker.exists() {
+                let _ = std::fs::remove_file(&marker);
+                tray::show_main_window(app);
+                return;
+            }
             if let Some(pos) = args.iter().position(|a| a == "--import-volume") {
                 if let Some(vol_raw) = args.get(pos + 1) {
                     let vol = auto_launch::normalize_import_volume_arg(vol_raw);
@@ -180,8 +211,15 @@ pub fn run() {
             commands::check_update_feed,
             commands::install_native_update,
         ])
-        .build(context)
-        .expect("error while building TruongSync");
+        .build(context);
+    let app = match app {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("TruongSync failed to start: {e}");
+            tracing::error!(error = %e, "failed to build TruongSync application");
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app_handle, event| {
         #[cfg(target_os = "macos")]

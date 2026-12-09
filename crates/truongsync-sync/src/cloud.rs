@@ -45,6 +45,8 @@ pub struct CloudVerifyReport {
     pub duplicate_remote_paths: Vec<String>,
     pub ignored_mac_metadata_count: usize,
     pub pending_bytes: u64,
+    #[serde(default)]
+    pub remote_root_exists: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -72,7 +74,7 @@ pub struct CloudSyncResult {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RcloneLsEntry {
     #[serde(rename = "Path")]
     path: String,
@@ -80,6 +82,8 @@ struct RcloneLsEntry {
     size: i64,
     #[serde(rename = "Hashes")]
     hashes: Option<HashMap<String, String>>,
+    #[serde(rename = "IsDir", default)]
+    is_dir: bool,
 }
 
 /// Validates an rclone remote name against flag injection, INI syntax breaks, and whitespace.
@@ -105,13 +109,63 @@ pub fn validate_rclone_remote_name(raw: &str) -> Result<String> {
     Ok(clean.to_string())
 }
 
+/// Runs `rclone version` with a 5s deadline and kill-on-expiry (mirrors the
+/// ExifTool probe), returning the first output line. Never blocks unboundedly.
+fn probe_rclone_version(bin: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut child = new_rclone_cmd(bin)
+        .arg("version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let buf = rx.recv_timeout(Duration::from_millis(500)).ok()?;
+                let text = String::from_utf8_lossy(&buf);
+                let first = text.lines().next()?.trim().to_string();
+                return (!first.is_empty()).then_some(first);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 /// Locates `rclone` binary across user override, bundled resources, Homebrew, and PATH.
 pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
     if let Some(p) = override_path.filter(|s| !s.trim().is_empty()) {
+        // Explicit override is authoritative: an invalid one must not silently
+        // fall through to a different binary than the user configured.
         let pb = PathBuf::from(p.trim());
-        if pb.is_file() {
+        if pb.is_absolute() && pb.is_file() {
             return Some((pb, false));
         }
+        return None;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -142,29 +196,35 @@ pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBu
         "/usr/bin/rclone",
     ];
     #[cfg(windows)]
-    let common = [
-        r"C:\Scripts\Raw Photo Backup\tools\rclone.exe",
-        r"C:\Program Files\rclone\rclone.exe",
-    ];
+    let common = [r"C:\Program Files\rclone\rclone.exe"];
     for c in common {
         let pb = PathBuf::from(c);
         if pb.is_file() {
             return Some((pb, false));
         }
     }
+    // PATH fallback: return an ABSOLUTE candidate (never a bare name, which
+    // Windows would resolve via app-dir/CWD search before PATH).
     let name = if cfg!(windows) {
         "rclone.exe"
     } else {
         "rclone"
     };
-    if new_rclone_cmd(Path::new(name))
-        .arg("version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Some((PathBuf::from(name), false));
+    if let Ok(path_var) = std::env::var("PATH") {
+        let mut probed = 0;
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if !cand.is_file() {
+                continue;
+            }
+            probed += 1;
+            if probe_rclone_version(&cand).is_some() {
+                return Some((cand, false));
+            }
+            if probed >= 3 {
+                break;
+            }
+        }
     }
     None
 }
@@ -182,17 +242,7 @@ pub fn check_rclone(override_path: Option<&str>) -> ToolAvailability {
             version: None,
         };
     };
-    let ver = new_rclone_cmd(&bin)
-        .arg("version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .map(|l| l.trim().to_string())
-        });
+    let ver = probe_rclone_version(&bin);
     ToolAvailability {
         available: ver.is_some(),
         bundled,
@@ -443,16 +493,41 @@ where
     })
 }
 
-fn enforce_private_conf_perms(conf_path: &Path) {
+fn enforce_private_conf_perms(conf_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(conf_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(conf_path, std::fs::Permissions::from_mode(0o600)).with_context(
+            || {
+                format!(
+                    "failed to set private permissions on {}",
+                    conf_path.display()
+                )
+            },
+        )?;
     }
     #[cfg(not(unix))]
     {
         let _ = conf_path;
     }
+    Ok(())
+}
+
+/// Truncates subprocess stderr for notes/errors and scrubs any supplied secrets.
+pub(crate) fn short_err(bytes: &[u8], secrets: &[&str]) -> String {
+    let mut text = String::from_utf8_lossy(bytes).trim().to_string();
+    for s in secrets {
+        if !s.is_empty() {
+            text = text.replace(s, "***");
+        }
+    }
+    if text.chars().count() > 512 {
+        text = format!("{}…", text.chars().take(512).collect::<String>());
+    }
+    if text.is_empty() {
+        text = "(no output from rclone)".to_string();
+    }
+    text
 }
 
 /// Safely copies an existing `rclone.conf` into TruongSync's managed config path
@@ -476,6 +551,7 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
         .map_err(|_| anyhow!("Selected rclone.conf is not valid UTF-8 INI text."))?;
     let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(raw_txt);
     let mut remotes = Vec::new();
+    let mut section_has_type: Vec<bool> = Vec::new();
     for line in txt.lines() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
@@ -483,7 +559,17 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
             let valid = validate_rclone_remote_name(raw_name).map_err(|e| {
                 anyhow!("Invalid remote section '[{raw_name}]' in rclone.conf: {e}")
             })?;
+            if remotes.contains(&valid) {
+                return Err(anyhow!(
+                    "Duplicate remote section '[{valid}]' in rclone.conf."
+                ));
+            }
             remotes.push(valid);
+            section_has_type.push(false);
+        } else if let Some(last) = section_has_type.last_mut() {
+            if t.to_ascii_lowercase().starts_with("type") && t.contains('=') {
+                *last = true;
+            }
         }
     }
     if remotes.is_empty() {
@@ -491,12 +577,21 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
             "Selected file does not contain any valid [remote] sections."
         ));
     }
+    if let Some((name, _)) = remotes
+        .iter()
+        .zip(section_has_type.iter())
+        .find(|(_, has_type)| !**has_type)
+    {
+        return Err(anyhow!(
+            "Remote section '[{name}]' in rclone.conf has no 'type =' entry; refusing to replace the working config."
+        ));
+    }
     if let (Ok(cs), Ok(cm)) = (
         std::fs::canonicalize(source_conf),
         std::fs::canonicalize(managed_conf),
     ) {
         if cs == cm && raw_txt.len() == txt.len() {
-            enforce_private_conf_perms(managed_conf);
+            enforce_private_conf_perms(managed_conf)?;
             return Ok(remotes);
         }
     }
@@ -505,13 +600,21 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
         .ok_or_else(|| anyhow!("Invalid managed rclone.conf path"))?;
     std::fs::create_dir_all(parent)?;
 
+    // Snapshot the current working config before replacing it.
+    if managed_conf.is_file() {
+        let bak = managed_conf.with_extension("conf.bak");
+        if std::fs::copy(managed_conf, &bak).is_ok() {
+            let _ = enforce_private_conf_perms(&bak);
+        }
+    }
     let mut tmp = NamedTempFile::new_in(parent)?;
-    enforce_private_conf_perms(tmp.path());
+    enforce_private_conf_perms(tmp.path())?;
     tmp.write_all(txt.as_bytes())?;
     tmp.flush()?;
+    tmp.as_file().sync_all()?;
     tmp.persist(managed_conf)
         .map_err(|e| anyhow!("Failed to install managed rclone.conf: {}", e.error))?;
-    enforce_private_conf_perms(managed_conf);
+    enforce_private_conf_perms(managed_conf)?;
     Ok(remotes)
 }
 
@@ -572,12 +675,12 @@ pub fn connect_cloud_oauth(
     }
     // Pre-create managed_conf with 0600 permissions BEFORE spawning rclone so tokens are never world-readable.
     if !managed_conf.exists() {
-        let _ = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(managed_conf);
+            .open(managed_conf)?;
     }
-    enforce_private_conf_perms(managed_conf);
+    enforce_private_conf_perms(managed_conf)?;
 
     let (rclone_type, provider_label) = match provider.trim().to_ascii_lowercase().as_str() {
         "" | "drive" | "google" | "gdrive" => ("drive", "Google Drive"),
@@ -603,24 +706,42 @@ pub fn connect_cloud_oauth(
         cmd.args(["scope", "drive"]);
     }
     cmd.args(["config_is_local", "true"]);
+    // Pass credentials via environment, never argv (visible in process lists
+    // for the whole browser wait).
+    let env_remote = clean_name
+        .to_ascii_uppercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    let mut secrets: Vec<String> = Vec::new();
     if let Some(cid) = client_id.filter(|s| !s.trim().is_empty()) {
         let clean_cid = validate_oauth_param("OAuth Client ID", cid)?;
-        cmd.args(["client_id", &clean_cid]);
+        cmd.env(format!("RCLONE_CONFIG_{env_remote}_CLIENT_ID"), &clean_cid);
+        secrets.push(clean_cid);
     }
     if let Some(csec) = client_secret.filter(|s| !s.trim().is_empty()) {
         let clean_csec = validate_oauth_param("OAuth Client Secret", csec)?;
-        cmd.args(["client_secret", &clean_csec]);
+        cmd.env(
+            format!("RCLONE_CONFIG_{env_remote}_CLIENT_SECRET"),
+            &clean_csec,
+        );
+        secrets.push(clean_csec);
     }
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let res = run_rclone_cancellable_with_timeout(cmd, cancel, Some(Duration::from_secs(300)));
-    enforce_private_conf_perms(managed_conf);
+    enforce_private_conf_perms(managed_conf)?;
     let out = res?;
     if !out.success {
         return Err(anyhow!(
             "{provider_label} sign-in failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            short_err(&out.stderr, &secret_refs)
         ));
     }
-    Ok(parse_remote_names_from_conf(managed_conf))
+    let remotes = parse_remote_names_from_conf(managed_conf);
+    if !remotes.iter().any(|r| r == &clean_name) {
+        return Err(anyhow!(
+            "{provider_label} sign-in did not persist remote '{clean_name}'"
+        ));
+    }
+    Ok(remotes)
 }
 
 /// Launches `rclone config create <remote_name> drive scope drive config_is_local=true` with a
@@ -644,8 +765,29 @@ pub fn connect_google_drive_oauth(
     )
 }
 
+/// Rejects traversal/control segments in a stored relative remote/dest path.
+/// Empty is allowed for cloud (whole-remote root, legacy profiles); callers
+/// that require a subfolder (external dest) check emptiness separately.
+pub fn validate_relative_segments(rel: &str, what: &str) -> Result<()> {
+    for seg in rel.replace('\\', "/").split('/') {
+        if seg == ".." {
+            return Err(anyhow!("{what} must not contain '..' segments: '{rel}'"));
+        }
+        if seg.len() >= 2 && seg.as_bytes()[1] == b':' && seg.as_bytes()[0].is_ascii_alphabetic() {
+            return Err(anyhow!(
+                "{what} must not contain drive-prefixed segments: '{rel}'"
+            ));
+        }
+        if seg.chars().any(|c| c.is_control()) {
+            return Err(anyhow!("{what} contains control characters: '{rel}'"));
+        }
+    }
+    Ok(())
+}
+
 fn remote_spec(profile: &CloudProfile) -> Result<String> {
     let rname = validate_rclone_remote_name(&profile.remote_name)?;
+    validate_relative_segments(&profile.remote_path, "Remote path")?;
     let rpath = profile
         .remote_path
         .replace('\\', "/")
@@ -692,7 +834,14 @@ pub(crate) fn ensure_no_symlink_ancestors(root: &Path, dst: &Path) -> Result<()>
 }
 
 fn join_remote_path(remote_root: &str, rel_raw: &str) -> String {
-    let clean_rel = rel_raw.trim_start_matches('/');
+    // Drop empty/`.`/`..` segments so a raw listing path can never resolve
+    // outside the profile's remote prefix.
+    let clean_rel = rel_raw
+        .replace('\\', "/")
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect::<Vec<_>>()
+        .join("/");
     if remote_root.ends_with(':') {
         format!("{remote_root}{clean_rel}")
     } else {
@@ -753,12 +902,20 @@ fn raw_rel_for_rclone(root: &Path, full: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn scan_local_tree(
+/// Like `scan_local_tree`, but also skips the given absolute paths (canonicalized
+/// once) — used to keep the managed `rclone.conf` and state DB out of the scan
+/// when the data dir happens to live under `local_root`.
+fn scan_local_tree_excluding(
     root: &Path,
     must_exist: bool,
     exclude_patterns: &[String],
     cancel: &CancellationToken,
+    exclude_abs: &[PathBuf],
 ) -> Result<(HashMap<String, LocalFileMeta>, HashSet<String>, usize)> {
+    let prune_canon: Vec<PathBuf> = exclude_abs
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
     let mut map = HashMap::new();
     let mut exact_collisions = HashSet::new();
     let mut ignored_mac = 0usize;
@@ -791,10 +948,24 @@ fn scan_local_tree(
                 root.display()
             )
         })?;
+        if entry.path_is_symlink() {
+            // Surface skipped symlinks via the ignored count instead of
+            // silently treating the backup as complete.
+            ignored_mac += 1;
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
         let p = entry.path();
+        if !prune_canon.is_empty() {
+            if let Ok(canon) = std::fs::canonicalize(p) {
+                if prune_canon.contains(&canon) {
+                    ignored_mac += 1;
+                    continue;
+                }
+            }
+        }
         let Some(rel) = relative_normalized(root, p) else {
             continue;
         };
@@ -862,23 +1033,38 @@ fn list_remote_tree(
     ]);
     let out = run_rclone_cancellable(cmd, cancel)?;
 
-    if !out.success {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("directory not found") {
-            return Ok((HashMap::new(), Vec::new(), 0, false));
+    let parsed: std::result::Result<Vec<RcloneLsEntry>, serde_json::Error> =
+        serde_json::from_slice(&out.stdout);
+    let entries: Vec<RcloneLsEntry> = match (out.success, &parsed) {
+        (true, Ok(entries)) => entries.clone(),
+        (false, Ok(entries)) if !entries.is_empty() => entries.clone(),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("directory not found") {
+                return Ok((HashMap::new(), Vec::new(), 0, false));
+            }
+            if out.success {
+                return Err(parsed.unwrap_err()).context("failed to parse rclone lsjson output");
+            }
+            return Err(anyhow!("rclone lsjson failed: {}", stderr.trim()));
         }
-        return Err(anyhow!("rclone lsjson failed: {}", stderr.trim()));
-    }
-
-    let entries: Vec<RcloneLsEntry> =
-        serde_json::from_slice(&out.stdout).context("failed to parse rclone lsjson output")?;
+    };
     let mut map = HashMap::new();
     let mut duplicates = Vec::new();
     let mut ignored_mac = 0usize;
 
     for e in entries {
+        if e.is_dir || e.size < 0 {
+            ignored_mac += 1;
+            continue;
+        }
         let rel = normalize_rel_path(&e.path);
-        if is_mac_metadata_path(&rel)
+        // Quarantine traversal/empty keys: they can never match a local file
+        // and must not be fed to rclone as transfer paths.
+        if rel.is_empty()
+            || rel.split('/').any(|s| s == "..")
+            || is_mac_metadata_path(&rel)
             || is_temp_partial_file(&rel)
             || matches_exclude_patterns(&rel, exclude_patterns)
         {
@@ -886,12 +1072,22 @@ fn list_remote_tree(
             continue;
         }
         if map.contains_key(&rel) {
-            duplicates.push(rel.clone());
+            if !duplicates.contains(&rel) {
+                duplicates.push(rel.clone());
+            }
+            continue; // first listing entry wins (listing-order independent meta)
         }
         let md5 = e
             .hashes
-            .and_then(|h| h.get("md5").or_else(|| h.get("MD5")).cloned())
-            .map(|s| s.to_ascii_lowercase());
+            .as_ref()
+            .and_then(|h| {
+                h.get("md5")
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| h.get("MD5").filter(|s| !s.trim().is_empty()))
+                    .cloned()
+            })
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
         map.insert(
             rel,
             RemoteFileMeta {
@@ -1083,14 +1279,29 @@ fn verify_cloud_inner(
     let remote = remote_spec(profile)?;
     let exclude_patterns = db
         .load_settings()
-        .map(|s| s.backup_exclude_patterns)
-        .unwrap_or_default();
+        .context("failed to load settings for cloud verify")?
+        .backup_exclude_patterns;
     let scan_cancel = cancel.child_token();
+    // Never scan/upload the managed rclone.conf or the state DB itself when
+    // the data dir happens to live under local_root.
+    let prune_abs: Vec<PathBuf> = managed_conf
+        .parent()
+        .map(|d| {
+            vec![
+                managed_conf.to_path_buf(),
+                d.join("state.db"),
+                d.join("state.db-wal"),
+                d.join("state.db-shm"),
+            ]
+        })
+        .unwrap_or_default();
     let (local_res, remote_res) = std::thread::scope(|s| {
         let sc_local = scan_cancel.clone();
         let ex_ref = &exclude_patterns;
+        let prune_ref = &prune_abs;
         let local_handle = s.spawn(move || {
-            let r = scan_local_tree(local_root, !restore_mode, ex_ref, &sc_local);
+            let r =
+                scan_local_tree_excluding(local_root, !restore_mode, ex_ref, &sc_local, prune_ref);
             if r.is_err() {
                 sc_local.cancel();
             }
@@ -1259,17 +1470,34 @@ fn verify_cloud_inner(
         compute_file_md5(p).map_err(|e| e.to_string())
     };
 
-    // Only prune stale manifest entries when the remote root actually exists (never wipe tombstones on typo/missing folder!)
-    if remote_root_exists {
-        let stale_manifest: Vec<String> = manifest
+    // Compute (but do not yet execute) manifest pruning: sync-only (never in
+    // read-only verify or restore), lowercase-aware so case-only remote
+    // renames keep tombstones, and exclude-matched keys are always retained.
+    // Execution happens after the loop alongside the other writes so a cancel
+    // mid-loop cannot persist deletions without their compensating writes.
+    let stale_manifest_prune: Vec<String> = if remote_root_exists && !restore_mode {
+        let local_lower: HashSet<String> = local_map.keys().map(|k| k.to_lowercase()).collect();
+        let remote_lower: HashSet<String> = remote_map.keys().map(|k| k.to_lowercase()).collect();
+        manifest
             .keys()
-            .filter(|k| !local_map.contains_key(*k) && !remote_map.contains_key(*k))
+            .filter(|k| {
+                let lk = k.to_lowercase();
+                !local_lower.contains(&lk)
+                    && !remote_lower.contains(&lk)
+                    && !matches_exclude_patterns(k, &exclude_patterns)
+                    && !is_temp_partial_file(k)
+                    && !truongsync_db::models::is_mac_metadata_path(k)
+            })
             .cloned()
-            .collect();
-        if !stale_manifest.is_empty() {
-            let _ = db.prune_manifest_entries("cloud", &profile.id, &stale_manifest);
-        }
-    }
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Lowercase manifest index for was_synced/tombstone resolution.
+    let manifest_lower: HashMap<String, String> = manifest
+        .keys()
+        .map(|k| (k.to_lowercase(), k.clone()))
+        .collect();
 
     let two_way = profile.direction != "push_only";
     let mut missing_on_remote = Vec::new();
@@ -1345,8 +1573,7 @@ fn verify_cloud_inner(
                         } else if deep_md5 {
                             match (&r.md5, lookup_local_md5(&l.abs_path)) {
                                 (Some(rm), Ok(lm)) => rm.eq_ignore_ascii_case(&lm),
-                                (_, Err(_)) => false,
-                                (None, Ok(_)) => true,
+                                _ => false,
                             }
                         } else {
                             true
@@ -1416,8 +1643,7 @@ fn verify_cloud_inner(
                         } else if deep_md5 {
                             match (&r.md5, lookup_local_md5(&l.abs_path)) {
                                 (Some(rm), Ok(lm)) => rm.eq_ignore_ascii_case(&lm),
-                                (_, Err(_)) => false,
-                                (None, Ok(_)) => true,
+                                _ => false,
                             }
                         } else {
                             true
@@ -1439,9 +1665,9 @@ fn verify_cloud_inner(
                     continue;
                 }
 
-                let was_synced = manifest.contains_key(rel);
-                if was_synced && !restore_mode {
-                    new_tombstones.push(rel.clone());
+                let was_synced = manifest_lower.get(&lower).cloned();
+                if let (Some(stored_key), false) = (&was_synced, restore_mode) {
+                    new_tombstones.push(stored_key.clone());
                     tombstoned_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "tombstone_restore".into(),
@@ -1455,7 +1681,7 @@ fn verify_cloud_inner(
                     pending_bytes = pending_bytes.saturating_add(r.size);
                     missing_on_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
-                        direction: if was_synced {
+                        direction: if was_synced.is_some() {
                             "tombstone_restore".into()
                         } else {
                             "download".into()
@@ -1468,25 +1694,57 @@ fn verify_cloud_inner(
             }
             (Some(l), Some(r)) => {
                 if let Some((ids, pre_set, post_md5)) = intentional_by_rel.get(rel) {
-                    if let Some(rm) = r.md5.as_deref() {
-                        if rm.eq_ignore_ascii_case(post_md5) {
-                            auto_applied_update_ids.extend(ids.iter().cloned());
-                        } else if pre_set.contains(&rm.to_ascii_lowercase()) {
-                            if let Ok(cur_md5) = lookup_local_md5(&l.abs_path) {
-                                if cur_md5.eq_ignore_ascii_case(post_md5) {
-                                    pending_bytes = pending_bytes.saturating_add(l.size);
-                                    backfill_updates.push(SyncDiffItem {
-                                        rel_path: rel.clone(),
-                                        direction: "backfill_replace".into(),
-                                        local_bytes: Some(l.size),
-                                        remote_bytes: Some(r.size),
-                                        note: Some(
-                                            "Safe GPS backfill replacement (remote matches pre-tag MD5)"
-                                                .into(),
-                                        ),
-                                    });
-                                    continue;
-                                }
+                    let local_is_post = lookup_local_md5(&l.abs_path)
+                        .map(|m| m.eq_ignore_ascii_case(post_md5))
+                        .unwrap_or(false);
+                    if local_is_post {
+                        match r.md5.as_deref() {
+                            Some(rm) if rm.eq_ignore_ascii_case(post_md5) => {
+                                auto_applied_update_ids.extend(ids.iter().cloned());
+                            }
+                            Some(rm) if pre_set.contains(&rm.to_ascii_lowercase()) => {
+                                pending_bytes = pending_bytes.saturating_add(l.size);
+                                backfill_updates.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "backfill_replace".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(r.size),
+                                    note: Some(
+                                        "Safe GPS backfill replacement (remote matches pre-tag MD5)"
+                                            .into(),
+                                    ),
+                                });
+                                continue;
+                            }
+                            // Remote MD5 missing (execution fetches it singly and
+                            // fails closed) or matches neither pre nor post: queue
+                            // the backfill when MD5 is unknown, conflict otherwise.
+                            None => {
+                                pending_bytes = pending_bytes.saturating_add(l.size);
+                                backfill_updates.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "backfill_replace".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(r.size),
+                                    note: Some(
+                                        "Safe GPS backfill replacement (remote MD5 verified at execution)"
+                                            .into(),
+                                    ),
+                                });
+                                continue;
+                            }
+                            Some(_) => {
+                                conflicts.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "conflict".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(r.size),
+                                    note: Some(
+                                        "Pending GPS update cannot be safely applied (remote changed since tagging)"
+                                            .into(),
+                                    ),
+                                });
+                                continue;
                             }
                         }
                     }
@@ -1505,10 +1763,32 @@ fn verify_cloud_inner(
                             ));
                             false
                         }
-                        (None, Ok(_)) => true,
+                        (None, Ok(_)) => false,
                     }
                 } else {
-                    true
+                    // Quick mode: size equality alone must not seal a same-size
+                    // edit as synced. Trust it only when the manifest confirms
+                    // the file is unchanged since the last confirmed sync;
+                    // otherwise fall back to a hash comparison.
+                    let manifest_confirms = manifest.get(rel).is_some_and(|e| {
+                        e.size_bytes == l.size as i64
+                            && e.mtime_unix == l.mtime_unix
+                            && e.state == "synced"
+                    });
+                    if manifest_confirms {
+                        true
+                    } else {
+                        match (&r.md5, lookup_local_md5(&l.abs_path)) {
+                            (Some(rm), Ok(lm)) => rm.eq_ignore_ascii_case(&lm),
+                            (_, Err(e)) => {
+                                hash_error_note = Some(format!(
+                                    "Failed reading local file for MD5 verification: {e}"
+                                ));
+                                false
+                            }
+                            (None, Ok(_)) => false,
+                        }
+                    }
                 };
 
                 if content_same {
@@ -1552,14 +1832,21 @@ fn verify_cloud_inner(
         }
     }
 
+    if !stale_manifest_prune.is_empty() {
+        db.prune_manifest_entries("cloud", &profile.id, &stale_manifest_prune)
+            .context("failed to prune stale manifest entries")?;
+    }
     if !confirmed_both.is_empty() {
-        let _ = db.upsert_manifest_entries(&confirmed_both);
+        db.upsert_manifest_entries(&confirmed_both)
+            .context("failed to persist manifest entries")?;
     }
     if !new_tombstones.is_empty() {
-        let _ = db.mark_local_tombstones("cloud", &profile.id, &new_tombstones);
+        db.mark_local_tombstones("cloud", &profile.id, &new_tombstones)
+            .context("failed to persist tombstones")?;
     }
     if !auto_applied_update_ids.is_empty() {
-        let _ = db.mark_intentional_updates_applied(&auto_applied_update_ids, "cloud", &profile.id);
+        db.mark_intentional_updates_applied(&auto_applied_update_ids, "cloud", &profile.id)
+            .context("failed to mark intentional updates applied")?;
     }
 
     let status = if !conflicts.is_empty()
@@ -1577,7 +1864,7 @@ fn verify_cloud_inner(
     };
 
     if !restore_mode {
-        let _ = db.update_cloud_freshness(
+        db.update_cloud_freshness(
             &profile.id,
             false,
             true,
@@ -1586,7 +1873,8 @@ fn verify_cloud_inner(
             (missing_on_remote.len() + backfill_updates.len()) as i64,
             missing_on_local.len() as i64,
             pending_bytes as i64,
-        );
+        )
+        .context("failed to persist cloud freshness")?;
     }
 
     let report = CloudVerifyReport {
@@ -1604,6 +1892,7 @@ fn verify_cloud_inner(
         duplicate_remote_paths,
         ignored_mac_metadata_count: local_mac + remote_mac,
         pending_bytes,
+        remote_root_exists,
     };
 
     Ok(CloudVerifyContext {
@@ -1655,8 +1944,20 @@ fn fetch_single_remote_md5(
     let entry: RcloneLsEntry = serde_json::from_slice(&out.stdout)?;
     Ok(entry
         .hashes
-        .and_then(|h| h.get("md5").or_else(|| h.get("MD5")).cloned())
-        .map(|s| s.to_ascii_lowercase()))
+        .as_ref()
+        .and_then(|h| {
+            h.get("md5")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| h.get("MD5").filter(|s| !s.trim().is_empty()))
+                .cloned()
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// Truncates rclone stderr for persisted notes/errors.
+fn short_stderr(bytes: &[u8]) -> String {
+    short_err(bytes, &[])
 }
 
 fn cleanup_cancelled_cloud_parts(local_root: &Path, paths: &[String]) {
@@ -1788,7 +2089,16 @@ where
         .filter(|&v| v.is_finite() && v > 0.0);
     let bwlimit = bwlimit_mbps.map(|v| format!("{}K", ((v * 1024.0).round() as u64).max(1)));
 
+    if restore_mode && !report.remote_root_exists {
+        return Err(anyhow!(
+            "Remote folder for profile '{}' was not found on the cloud; refusing to restore from a missing/renamed folder (check the remote path).",
+            profile.name
+        ));
+    }
+
     let mut notes = Vec::new();
+    let transferred_bytes = std::sync::atomic::AtomicU64::new(0);
+    let failed_dl_bytes = std::sync::atomic::AtomicU64::new(0);
     let mut backfill_replaced = 0usize;
     let mut backfill_failed = 0usize;
 
@@ -1947,23 +2257,49 @@ where
                 }
             };
             if out.success {
-                bf_ok.fetch_add(1, Ordering::Relaxed);
-                let _ = db.mark_intentional_updates_applied(ids, "cloud", &profile.id);
-                let _ = db.upsert_manifest_entries(&[ManifestEntry {
-                    profile_kind: "cloud".into(),
-                    profile_id: profile.id.clone(),
-                    rel_path: item.rel_path.clone(),
-                    size_bytes: loc_meta.size as i64,
-                    md5_hash: Some(cur_md5),
-                    mtime_unix: loc_meta.mtime_unix,
-                    state: "synced".into(),
-                }]);
+                // Post-upload verification: only consume the intent when the
+                // remote now provably holds post_md5 (TOCTOU-safe).
+                let verified = matches!(
+                    fetch_single_remote_md5(&bin, managed_conf, &remote_file, cancel),
+                    Ok(Some(live)) if live.eq_ignore_ascii_case(post_md5)
+                );
+                if !verified {
+                    bf_fail.fetch_add(1, Ordering::Relaxed);
+                    bf_notes.lock().push(format!(
+                        "GPS backfill for {} could not be verified after upload; left pending",
+                        item.rel_path
+                    ));
+                } else {
+                    let mark_res = db.mark_intentional_updates_applied(ids, "cloud", &profile.id);
+                    let upsert_res = db.upsert_manifest_entries(&[ManifestEntry {
+                        profile_kind: "cloud".into(),
+                        profile_id: profile.id.clone(),
+                        rel_path: item.rel_path.clone(),
+                        size_bytes: loc_meta.size as i64,
+                        md5_hash: Some(cur_md5.clone()),
+                        mtime_unix: loc_meta.mtime_unix,
+                        state: "synced".into(),
+                    }]);
+                    match (mark_res, upsert_res) {
+                        (Ok(()), Ok(())) => {
+                            bf_ok.fetch_add(1, Ordering::Relaxed);
+                            transferred_bytes.fetch_add(loc_meta.size, Ordering::Relaxed);
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            bf_fail.fetch_add(1, Ordering::Relaxed);
+                            bf_notes.lock().push(format!(
+                                "GPS backfill for {} uploaded but recording failed: {e}",
+                                item.rel_path
+                            ));
+                        }
+                    }
+                }
             } else {
                 bf_fail.fetch_add(1, Ordering::Relaxed);
                 bf_notes.lock().push(format!(
                     "GPS backfill update failed for {}: {}",
                     item.rel_path,
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    short_stderr(&out.stderr)
                 ));
             }
             report_bf_done();
@@ -2130,7 +2466,7 @@ where
             };
             if !out.success {
                 dl_had_errors = true;
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let err = short_stderr(&out.stderr);
                 notes.push(format!("Drive-to-PC pass reported errors: {err}"));
             }
         }
@@ -2142,6 +2478,11 @@ where
             }
             let rfile = join_remote_path(&remote, raw);
             let lfile = join_rel_path(local_root, raw);
+            if let Err(err) = ensure_no_symlink_ancestors(local_root, &lfile) {
+                download_failed += 1;
+                notes.push(format!("Blocked unsafe download {}: {err}", item.rel_path));
+                continue;
+            }
             let mut cmd = new_rclone_cmd(&bin);
             cmd.arg("--config").arg(managed_conf).args([
                 "copyto",
@@ -2166,15 +2507,23 @@ where
                 notes.push(format!(
                     "Download failed for {}: {}",
                     item.rel_path,
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    short_stderr(&out.stderr)
                 ));
             }
         }
 
         // Verify which downloaded files actually exist as regular files with expected size
-        // (and matching MD5 when rclone reported errors, so failed --immutable downloads never pass!).
+        // (and matching MD5 whenever the remote hash is known, so size-only
+        // acceptance never seals wrong bytes as synced).
         let mut dl_entries = Vec::new();
         for item in &safe_dl_items {
+            if cancel.is_cancelled() {
+                if !dl_entries.is_empty() {
+                    let _ = db.upsert_manifest_entries(&dl_entries);
+                }
+                cleanup_cancelled_cloud_parts(local_root, &all_dl_raws);
+                return Err(anyhow!("Sync cancelled."));
+            }
             let raw = ctx
                 .remote_map
                 .get(&item.rel_path)
@@ -2199,21 +2548,26 @@ where
                 Some((path, Ok(m)))
                     if m.is_file() && item.remote_bytes.is_none_or(|rb| m.len() == rb) =>
                 {
-                    let md5_ok = if dl_had_errors {
-                        match r_md5.as_deref() {
-                            Some(expected) => compute_file_md5(&path)
-                                .map(|actual| actual.eq_ignore_ascii_case(expected))
-                                .unwrap_or(false),
-                            None => false,
-                        }
-                    } else {
-                        true
+                    let (md5_ok, computed_md5) = match r_md5.as_deref() {
+                        Some(expected) => match compute_file_md5(&path) {
+                            Ok(actual) => (actual.eq_ignore_ascii_case(expected), Some(actual)),
+                            Err(_) => (false, None),
+                        },
+                        None => (true, None),
                     };
                     if !md5_ok {
                         download_failed += 1;
+                        failed_dl_bytes
+                            .fetch_add(item.remote_bytes.unwrap_or(0), Ordering::Relaxed);
+                        notes.push(format!(
+                            "Download verification failed for {} (size/MD5 mismatch)",
+                            item.rel_path
+                        ));
                         continue;
                     }
                     downloaded_count += 1;
+                    transferred_bytes
+                        .fetch_add(item.remote_bytes.unwrap_or(m.len()), Ordering::Relaxed);
                     let mtime = m
                         .modified()
                         .ok()
@@ -2225,17 +2579,32 @@ where
                         profile_id: profile.id.clone(),
                         rel_path: item.rel_path.clone(),
                         size_bytes: m.len() as i64,
-                        md5_hash: r_md5,
+                        md5_hash: computed_md5,
                         mtime_unix: mtime,
                         state: "synced".into(),
                     });
                 }
                 _ => {
                     download_failed += 1;
+                    failed_dl_bytes.fetch_add(item.remote_bytes.unwrap_or(0), Ordering::Relaxed);
+                    notes.push(format!(
+                        "Downloaded file missing or wrong size after transfer: {}",
+                        item.rel_path
+                    ));
                 }
             }
         }
-        let _ = db.upsert_manifest_entries(&dl_entries);
+        let _dl_had_errors = dl_had_errors;
+        if !dl_entries.is_empty() {
+            if let Err(e) = db.upsert_manifest_entries(&dl_entries) {
+                notes.push(format!(
+                    "Downloaded {} file(s) but recording them in the manifest failed: {e}",
+                    dl_entries.len()
+                ));
+                download_failed += dl_entries.len();
+                downloaded_count = downloaded_count.saturating_sub(dl_entries.len());
+            }
+        }
     }
 
     if cancel.is_cancelled() {
@@ -2270,6 +2639,27 @@ where
                 upload_failed += 1;
                 continue;
             };
+            // Re-stat immediately before upload: scan-time size/mtime must not
+            // be recorded for bytes that changed (or vanished) since the scan.
+            match std::fs::metadata(&loc_meta.abs_path) {
+                Ok(m) if m.is_file() && m.len() == loc_meta.size => {}
+                Ok(m) => {
+                    upload_failed += 1;
+                    notes.push(format!(
+                        "Upload skipped for {}: local file changed since scan ({} bytes now, {} at scan)",
+                        item.rel_path, m.len(), loc_meta.size
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    upload_failed += 1;
+                    notes.push(format!(
+                        "Upload skipped for {}: cannot stat local file ({e})",
+                        item.rel_path
+                    ));
+                    continue;
+                }
+            }
             if loc_meta.raw_rel.contains('\n') || loc_meta.raw_rel.contains('\r') {
                 single_ul.push((item, loc_meta));
             } else {
@@ -2341,24 +2731,62 @@ where
             })?;
             if !out.success {
                 batch_ok = false;
-                upload_failed += batch_ul.len();
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                notes.push(format!("PC-to-Drive pass failed safely: {err}"));
-            } else {
-                uploaded_count += batch_ul.len();
-                let ul_entries: Vec<ManifestEntry> = batch_ul
-                    .iter()
-                    .map(|(item, loc_meta)| ManifestEntry {
-                        profile_kind: "cloud".into(),
-                        profile_id: profile.id.clone(),
-                        rel_path: item.rel_path.clone(),
-                        size_bytes: loc_meta.size as i64,
-                        md5_hash: None,
-                        mtime_unix: loc_meta.mtime_unix,
-                        state: "synced".into(),
-                    })
-                    .collect();
-                let _ = db.upsert_manifest_entries(&ul_entries);
+                let err = short_stderr(&out.stderr);
+                notes.push(format!("PC-to-Drive pass reported errors: {err}"));
+            }
+            // Verify each batch file against a fresh remote listing before
+            // counting/manifesting it: exit 0 alone does not prove --immutable
+            // actually transferred files (skipped/missing sources exit 0 too).
+            {
+                let mut verified_entries: Vec<ManifestEntry> = Vec::new();
+                let mut verified_bytes: u64 = 0;
+                if let Ok((rmap, _, _, exists)) = list_remote_tree(
+                    &bin,
+                    managed_conf,
+                    &remote,
+                    &settings.backup_exclude_patterns,
+                    cancel,
+                ) {
+                    if exists {
+                        for (item, loc_meta) in &batch_ul {
+                            if let Some(rm) = rmap.get(&item.rel_path) {
+                                if rm.size == loc_meta.size {
+                                    verified_bytes += loc_meta.size;
+                                    verified_entries.push(ManifestEntry {
+                                        profile_kind: "cloud".into(),
+                                        profile_id: profile.id.clone(),
+                                        rel_path: item.rel_path.clone(),
+                                        size_bytes: loc_meta.size as i64,
+                                        md5_hash: rm.md5.clone(),
+                                        mtime_unix: loc_meta.mtime_unix,
+                                        state: "synced".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                let verified_count = verified_entries.len();
+                let unverified = batch_ul.len() - verified_count;
+                uploaded_count += verified_count;
+                upload_failed += unverified;
+                transferred_bytes.fetch_add(verified_bytes, Ordering::Relaxed);
+                if unverified > 0 {
+                    notes.push(format!(
+                        "{unverified} upload(s) could not be verified on Drive after transfer"
+                    ));
+                }
+                if !verified_entries.is_empty() {
+                    if let Err(e) = db.upsert_manifest_entries(&verified_entries) {
+                        notes.push(format!(
+                            "Uploaded {} file(s) but recording them in the manifest failed: {e}",
+                            verified_entries.len()
+                        ));
+                        upload_failed += verified_count;
+                        uploaded_count = uploaded_count.saturating_sub(verified_count);
+                        transferred_bytes.fetch_sub(verified_bytes, Ordering::Relaxed);
+                    }
+                }
             }
         }
 
@@ -2381,10 +2809,22 @@ where
                     cmd.args(["--bwlimit", bw]);
                 }
                 cmd.arg("--").arg(&loc_meta.abs_path).arg(&rfile);
+                // If the destination appeared since scan, --immutable would
+                // silently skip and we must not manifest it as synced.
+                if matches!(
+                    fetch_single_remote_md5(&bin, managed_conf, &rfile, cancel),
+                    Ok(Some(_))
+                ) {
+                    upload_failed += 1;
+                    notes.push(format!(
+                        "Upload skipped for {}: a file already exists at that Drive path",
+                        item.rel_path
+                    ));
+                    continue;
+                }
                 let out = run_rclone_cancellable(cmd, cancel)?;
                 if out.success {
-                    uploaded_count += 1;
-                    let _ = db.upsert_manifest_entries(&[ManifestEntry {
+                    match db.upsert_manifest_entries(&[ManifestEntry {
                         profile_kind: "cloud".into(),
                         profile_id: profile.id.clone(),
                         rel_path: item.rel_path.clone(),
@@ -2392,13 +2832,25 @@ where
                         md5_hash: None,
                         mtime_unix: loc_meta.mtime_unix,
                         state: "synced".into(),
-                    }]);
+                    }]) {
+                        Ok(()) => {
+                            uploaded_count += 1;
+                            transferred_bytes.fetch_add(loc_meta.size, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            upload_failed += 1;
+                            notes.push(format!(
+                                "Uploaded {} but recording it in the manifest failed: {e}",
+                                item.rel_path
+                            ));
+                        }
+                    }
                 } else {
                     upload_failed += 1;
                     notes.push(format!(
                         "Upload failed for {}: {}",
                         item.rel_path,
-                        String::from_utf8_lossy(&out.stderr).trim()
+                        short_stderr(&out.stderr)
                     ));
                 }
             }
@@ -2418,9 +2870,12 @@ where
             .iter()
             .chain(report.backfill_updates.iter())
             .filter_map(|i| i.local_bytes)
-            .sum()
+            .sum::<u64>()
+            .saturating_add(failed_dl_bytes.load(Ordering::Relaxed))
     } else if total_failures > 0 {
-        report.pending_bytes
+        report
+            .pending_bytes
+            .saturating_sub(transferred_bytes.load(Ordering::Relaxed))
     } else {
         0
     };
@@ -2437,14 +2892,25 @@ where
     } else {
         "up_to_date"
     };
+    if !report.conflicts.is_empty() {
+        notes.push(format!(
+            "{} file(s) need review (present on both sides with different content)",
+            report.conflicts.len()
+        ));
+    }
     let err_note = if notes.is_empty() {
         None
     } else {
         Some(notes.join(" | "))
     };
+    let synced = !restore_mode
+        && total_failures == 0
+        && report.conflicts.is_empty()
+        && report.cross_path_duplicates.is_empty()
+        && (!two_way || report.duplicate_remote_paths.is_empty());
     db.update_cloud_freshness(
         &profile.id,
-        !restore_mode && total_failures == 0,
+        synced,
         true,
         final_status,
         err_note.as_deref(),
@@ -2452,14 +2918,6 @@ where
         remaining_downloads,
         remaining_bytes as i64,
     )?;
-
-    if total_failures > 0 && downloaded_count == 0 && uploaded_count == 0 && backfill_replaced == 0
-    {
-        return Err(anyhow!(
-            "{}",
-            err_note.unwrap_or_else(|| format!("{total_failures} cloud transfer(s) failed"))
-        ));
-    }
 
     Ok(CloudSyncResult {
         profile_id: profile.id.clone(),

@@ -197,7 +197,9 @@ export interface PipelineSummary {
     duration_ms: number;
     shoot_roots: string[];
     dest_photo_paths: string[];
+    skipped_duplicate_photo_paths?: string[];
     failures: [string, string][];
+    warnings?: [string, string][];
   };
   geotag: GeotagExecutionResult | null;
   cloud_synced_profiles: number;
@@ -248,6 +250,8 @@ export interface GeotagPlan {
   already_tagged_count: number;
   out_of_range_count: number;
   skipped_video_count: number;
+  no_timestamp_count?: number;
+  warnings?: string[];
 }
 
 export interface GeotagExecutionResult {
@@ -326,6 +330,7 @@ export interface CloudVerifyReport {
   duplicate_remote_paths: string[];
   ignored_mac_metadata_count: number;
   pending_bytes: number;
+  remote_root_exists?: boolean;
 }
 
 export interface CloudSyncResult {
@@ -364,6 +369,7 @@ export interface ExternalSyncResult {
   pushed_count: number;
   backfill_replaced_count: number;
   failed_count: number;
+  conflicts_count?: number;
   bytes_transferred: number;
   duration_ms: number;
   failures: [string, string][];

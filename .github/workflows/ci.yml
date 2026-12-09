@@ -63,6 +63,8 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          # Pinned: keep in sync with the version override used in the lint step.
+          toolchain: 1.94.0
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -79,6 +81,10 @@ jobs:
       - run: npm ci
       - run: npm run build
 
+      - name: Stage bundled sidecars
+        shell: bash
+        run: node scripts/fetch-sidecars.mjs
+
       - name: Rust format and lint
         # Both OSes: platform-specific code behind cfg(windows) / cfg(target_os = "macos") is linted here.
         shell: bash
@@ -93,11 +99,9 @@ jobs:
       - name: Rust tests
         shell: bash
         working-directory: .
-        run: cargo test --workspace --locked
-
-      - name: Stage bundled sidecars
-        shell: bash
-        run: node scripts/fetch-sidecars.mjs
+        run: |
+          export PATH="$PWD/src-tauri/resources/exiftool:$PWD/src-tauri/resources/rclone:$PATH"
+          cargo test --workspace --locked
 
       - name: Build installers
         shell: bash

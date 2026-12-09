@@ -86,7 +86,7 @@ impl CoolpixRawInfo {
         (self.size_x as u64)
             .saturating_mul(self.size_y as u64)
             .saturating_mul(2)
-            .saturating_add(4096)
+            .saturating_add(512 * 1024)
     }
 }
 
@@ -110,42 +110,57 @@ pub fn parse_coolpix_footer(
         (sx, sy, stride, bayer_id, marker)
     };
 
-    let primary = parse_block(0x30);
-    let mirror = parse_block(0x6C);
-    if primary != mirror {
-        return None;
-    }
-
-    let (size_x, size_y, line_jump, bayer_id, marker) = primary;
-    if marker != 0x01 {
-        return None;
-    }
-    let bayer = BayerPattern::from_id(bayer_id)?;
-    if size_x < 16 || size_y < 16 || size_x % 2 != 0 || size_y % 2 != 0 {
-        return None;
-    }
-
     let payload_len = total_file_len - FOOTER_SIZE as u64;
-    let expected_16 = (size_x as u64).checked_mul(size_y as u64)?.checked_mul(2)?;
-    let expected_12 = (size_y as u64).checked_mul(line_jump as u64)?;
-    let min_row_bytes_12 = (size_x as usize * 3) / 2;
-
-    let mode = if payload_len == expected_16 {
-        PackMode::Unpacked16BeMsb
-    } else if payload_len == expected_12 && (line_jump as usize) >= min_row_bytes_12 {
-        PackMode::Packed12Be
-    } else {
-        return None;
+    // Validate each footer block independently: one corrupted mirror must not
+    // reject a file whose other block and payload fully validate.
+    let validate_block = |off: usize| -> Option<CoolpixRawInfo> {
+        let (size_x, size_y, line_jump, bayer_id, marker) = parse_block(off);
+        if marker != 0x01 {
+            return None;
+        }
+        let bayer = BayerPattern::from_id(bayer_id)?;
+        if size_x < 16 || size_y < 16 || size_x % 2 != 0 || size_y % 2 != 0 {
+            return None;
+        }
+        // S9300-class cap (4080x3236): prevents multi-GB allocations and the
+        // u32 strip-size overflow on crafted/sparse files.
+        let pixels = (size_x as u64).checked_mul(size_y as u64)?;
+        if pixels > 4080u64 * 3236 || pixels.saturating_mul(2) > u32::MAX as u64 {
+            return None;
+        }
+        let expected_16 = pixels.checked_mul(2)?;
+        let expected_12 = (size_y as u64).checked_mul(line_jump as u64)?;
+        let min_row_bytes_12 = (size_x as usize * 3) / 2;
+        // A genuine 16-bit file has stride exactly 2*width, which also
+        // satisfies the 12-bit length equation — so 16-bit takes precedence
+        // only on that exact stride. Real 12-bit files carry padding
+        // (stride != 2*width), so they never match the 16-bit branch.
+        let is_16 = payload_len == expected_16 && (line_jump as u64) == 2 * size_x as u64;
+        let is_12 = payload_len == expected_12 && (line_jump as usize) >= min_row_bytes_12;
+        let mode = if is_16 {
+            PackMode::Unpacked16BeMsb
+        } else if is_12 {
+            PackMode::Packed12Be
+        } else {
+            return None;
+        };
+        Some(CoolpixRawInfo {
+            size_x,
+            size_y,
+            line_jump,
+            bayer,
+            mode,
+            payload_len,
+        })
     };
 
-    Some(CoolpixRawInfo {
-        size_x,
-        size_y,
-        line_jump,
-        bayer,
-        mode,
-        payload_len,
-    })
+    match (validate_block(0x30), validate_block(0x6C)) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        (Some(_), Some(_)) => None,
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Fast header-free probe: seeks to EOF - 1000 bytes and validates the Coolpix S9300 signature.
@@ -218,18 +233,21 @@ pub fn unpack_pixels_u16(payload: &[u8], info: &CoolpixRawInfo) -> Result<(Vec<u
     let total_px = w
         .checked_mul(h)
         .ok_or_else(|| anyhow!("Image dimensions overflow: {w}x{h}"))?;
-    let mut pixels = Vec::with_capacity(total_px);
+    let mut pixels: Vec<u16> = Vec::new();
     let mut max_px: u16 = 0;
 
     match info.mode {
         PackMode::Unpacked16BeMsb => {
-            let expected = total_px * 2;
+            let expected = total_px
+                .checked_mul(2)
+                .ok_or_else(|| anyhow!("Image dimensions overflow: {w}x{h}"))?;
             if payload.len() != expected {
                 return Err(anyhow!(
                     "16-bit payload length mismatch: got {}, expected {expected}",
                     payload.len()
                 ));
             }
+            pixels.reserve(total_px);
             for &[hi, lo] in payload.as_chunks::<2>().0 {
                 let v = u16::from_be_bytes([hi, lo]) >> 4;
                 if v > max_px {
@@ -239,15 +257,21 @@ pub fn unpack_pixels_u16(payload: &[u8], info: &CoolpixRawInfo) -> Result<(Vec<u
             }
         }
         PackMode::Packed12Be => {
+            if !w.is_multiple_of(2) || w == 0 || h == 0 {
+                return Err(anyhow!("invalid packed dimensions {w}x{h}"));
+            }
             let stride = info.line_jump as usize;
             let row_bytes = (w * 3) / 2;
-            let expected = h * stride;
+            let expected = h
+                .checked_mul(stride)
+                .ok_or_else(|| anyhow!("packed payload size overflow"))?;
             if payload.len() != expected || stride < row_bytes {
                 return Err(anyhow!(
                     "12-bit packed payload mismatch: len={}, h={h}, stride={stride}, row_bytes={row_bytes}",
                     payload.len()
                 ));
             }
+            pixels.reserve(total_px);
             for y in 0..h {
                 let row = &payload[y * stride..y * stride + row_bytes];
                 for &[b0, b1, b2] in row.as_chunks::<3>().0 {
@@ -269,6 +293,12 @@ pub fn unpack_pixels_u16(payload: &[u8], info: &CoolpixRawInfo) -> Result<(Vec<u
         }
     }
 
+    if pixels.len() != total_px {
+        return Err(anyhow!(
+            "unpacked pixel count mismatch: got {}, expected {total_px}",
+            pixels.len()
+        ));
+    }
     Ok((pixels, max_px))
 }
 
@@ -526,7 +556,9 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
 
     for (tag, typ, _count, val) in reader.read_ifd(ifd0_off) {
         match tag {
-            274 if typ == 3 => meta.orientation = reader.slice_u16(val),
+            274 if typ == 3 => {
+                meta.orientation = reader.slice_u16(val).filter(|o| (1..=8).contains(o));
+            }
             306 if typ == 2 => meta.date_time = TiffReader::slice_ascii(val),
             34665 if typ == 4 => exif_ifd_off = reader.slice_u32(val).map(|v| v as usize),
             34853 if typ == 4 => gps_ifd_off = reader.slice_u32(val).map(|v| v as usize),
@@ -537,14 +569,24 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
     if let Some(off) = exif_ifd_off {
         for (tag, typ, _count, val) in reader.read_ifd(off) {
             match tag {
-                33434 if typ == 5 => meta.exposure_time = reader.slice_rational(val),
-                33437 if typ == 5 => meta.f_number = reader.slice_rational(val),
-                34855 if typ == 3 => meta.iso = reader.slice_u16(val),
+                33434 if typ == 5 => {
+                    meta.exposure_time = reader.slice_rational(val).filter(|(n, _)| *n > 0);
+                }
+                33437 if typ == 5 => {
+                    meta.f_number = reader.slice_rational(val).filter(|(n, _)| *n > 0);
+                }
+                34855 if typ == 3 => {
+                    meta.iso = reader.slice_u16(val).filter(|v| *v > 0);
+                }
                 36867 if typ == 2 => meta.date_time_original = TiffReader::slice_ascii(val),
                 36868 if typ == 2 => meta.date_time_digitized = TiffReader::slice_ascii(val),
                 37380 if typ == 10 => meta.exposure_bias = reader.slice_srational(val),
-                37386 if typ == 5 => meta.focal_length = reader.slice_rational(val),
-                41989 if typ == 3 => meta.focal_length_35mm = reader.slice_u16(val),
+                37386 if typ == 5 => {
+                    meta.focal_length = reader.slice_rational(val).filter(|(n, _)| *n > 0);
+                }
+                41989 if typ == 3 => {
+                    meta.focal_length_35mm = reader.slice_u16(val).filter(|v| *v > 0);
+                }
                 _ => {}
             }
         }
@@ -605,21 +647,34 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
 
         // Only emit a GPS IFD when the camera actually recorded a valid lat/lon fix!
         // Coolpix S9300 writes a dummy GPS IFD with 0/0 NaN rationals when indoor/no-fix.
+        // Validate ranges and reject semantic zero-fix (all numerators zero with
+        // non-zero denominators, which the 0/0 filter alone misses).
+        let rat_le = |r: (u32, u32), max: u32| (r.0 as u64) <= (max as u64) * (r.1 as u64);
+        let rat_lt = |r: (u32, u32), max: u32| (r.0 as u64) < (max as u64) * (r.1 as u64);
+        let dms_valid = |t: &[(u32, u32); 3], max_deg: u32| {
+            rat_le(t[0], max_deg) && rat_lt(t[1], 60) && rat_lt(t[2], 60)
+        };
+        let all_zero = |t: &[(u32, u32); 3]| t.iter().all(|(n, _)| *n == 0);
         if let (Some(lat_ref), Some(lat), Some(lon_ref), Some(lon)) = (lat_ref, lat, lon_ref, lon) {
-            meta.gps = Some(CompanionGpsMeta {
-                lat_ref,
-                lat,
-                lon_ref,
-                lon,
-                alt_ref: if alt.is_some() { alt_ref } else { None },
-                alt,
-                time_stamp,
-                satellites,
-                img_dir_ref: if img_dir.is_some() { img_dir_ref } else { None },
-                img_dir,
-                map_datum,
-                date_stamp,
-            });
+            if !all_zero(&lat) && !all_zero(&lon) && dms_valid(&lat, 90) && dms_valid(&lon, 180) {
+                let time_stamp =
+                    time_stamp.filter(|t| rat_le(t[0], 23) && rat_lt(t[1], 60) && rat_lt(t[2], 60));
+                let img_dir = img_dir.filter(|r| rat_lt(*r, 360));
+                meta.gps = Some(CompanionGpsMeta {
+                    lat_ref,
+                    lat,
+                    lon_ref,
+                    lon,
+                    alt_ref: if alt.is_some() { alt_ref } else { None },
+                    alt: if alt_ref.is_some() { alt } else { None },
+                    time_stamp,
+                    satellites,
+                    img_dir_ref: if img_dir.is_some() { img_dir_ref } else { None },
+                    img_dir,
+                    map_datum,
+                    date_stamp,
+                });
+            }
         }
     }
 
@@ -659,13 +714,13 @@ pub fn estimate_as_shot_neutral(
     h: usize,
     bayer: BayerPattern,
     jpg_bytes: Option<&[u8]>,
-) -> (f64, f64, f64) {
+) -> ((f64, f64, f64), &'static str) {
     let ch = h / 2;
     let cw = w / 2;
 
     if let Some(jbytes) = jpg_bytes {
         if let Some(wb) = estimate_wb_from_companion_jpeg(pixels, w, ch, cw, bayer, jbytes) {
-            return wb;
+            return (wb, "companion");
         }
     }
 
@@ -689,11 +744,14 @@ pub fn estimate_as_shot_neutral(
         let gm = sum_g / cnt as f64;
         let rm = sum_r / cnt as f64;
         let bm = sum_b / cnt as f64;
-        return ((rm / gm).clamp(0.3, 1.2), 1.0, (bm / gm).clamp(0.2, 1.2));
+        return (
+            ((rm / gm).clamp(0.3, 1.2), 1.0, (bm / gm).clamp(0.2, 1.2)),
+            "gray_world",
+        );
     }
 
     // Fallback #2: verified Coolpix S9300 daylight default
-    (0.67, 1.0, 0.42)
+    ((0.67, 1.0, 0.42), "hardcoded_daylight")
 }
 
 fn build_srgb_to_linear_lut() -> [f64; 256] {
@@ -744,14 +802,20 @@ fn estimate_wb_from_companion_jpeg(
         return None;
     }
 
-    // Decode companion JPEG to RGB using zune-jpeg
+    // Decode companion JPEG to RGB using zune-jpeg. Check dimensions BEFORE
+    // decoding so a crafted header cannot force a multi-GB allocation.
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpg_bytes), opts);
-    let rgb = decoder.decode().ok()?;
     let info = decoder.info()?;
     let jw = usize::from(info.width);
     let jh = usize::from(info.height);
-    if jw < 4 || jh < 4 || rgb.len() < jw * jh * 3 {
+    let raw_px = (w as u64).saturating_mul((ch as u64).saturating_mul(2));
+    let jpg_px = (jw as u64).saturating_mul(jh as u64);
+    if jw < 4 || jh < 4 || jpg_px > 64_000_000 || jpg_px > raw_px.saturating_mul(4).max(1) {
+        return None;
+    }
+    let rgb = decoder.decode().ok()?;
+    if rgb.len() < jw * jh * 3 {
         return None;
     }
 
@@ -784,7 +848,10 @@ fn estimate_wb_from_companion_jpeg(
         }
     }
 
-    if jpg_cnt <= 100 {
+    // Require a meaningful valid fraction of the center region, not just >100
+    // samples out of ~800k quads (which can be a noise fringe).
+    let center_samples = ((jy1 - jy0) as u64).saturating_mul((jx1 - jx0) as u64);
+    if jpg_cnt <= 100 || jpg_cnt * 20 < center_samples {
         return None;
     }
 
@@ -1166,6 +1233,10 @@ pub struct ConvertedDngStats {
     pub width: u16,
     pub height: u16,
     pub copied_gps: bool,
+    /// Provenance of companion use: "full" | "missing" | "unreadable" | "oversized".
+    pub companion_status: String,
+    /// WB provenance: "companion" | "gray_world" | "hardcoded_daylight".
+    pub wb_source: String,
 }
 
 /// Converts a verified Coolpix S9300 `.RAW` file directly into `writer` as an Adobe DNG 1.4 file,
@@ -1197,13 +1268,31 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
     let payload = &raw_bytes[..raw_bytes.len() - FOOTER_SIZE];
     let (pixels, max_px) = unpack_pixels_u16(payload, &info)?;
 
-    // Read companion JPEG bytes from the first existing candidate (or auto-discovered sibling)
-    let jpg_bytes: Option<Vec<u8>> = companion_jpg_candidates
-        .iter()
-        .find(|p| p.is_file())
-        .cloned()
-        .or_else(|| find_companion_jpg(raw_path))
-        .and_then(|p| std::fs::read(p).ok());
+    // Companion selection: planned candidates are authoritative. Only when the
+    // plan supplied none do we discover a sibling. Try every candidate: a read
+    // failure on the first must not forfeit the rest.
+    let planned: Vec<PathBuf> = if companion_jpg_candidates.is_empty() {
+        find_companion_jpg(raw_path).into_iter().collect()
+    } else {
+        companion_jpg_candidates.to_vec()
+    };
+    let mut jpg_bytes: Option<Vec<u8>> = None;
+    let mut companion_status = if planned.is_empty() {
+        "missing".to_string()
+    } else {
+        "unreadable".to_string()
+    };
+    for cand in &planned {
+        match std::fs::read(cand) {
+            Ok(bytes) if bytes.len() <= 64 * 1024 * 1024 => {
+                jpg_bytes = Some(bytes);
+                companion_status = "full".to_string();
+                break;
+            }
+            Ok(_) => companion_status = "oversized".to_string(),
+            Err(_) => {}
+        }
+    }
 
     let exif_meta = jpg_bytes
         .as_deref()
@@ -1211,7 +1300,7 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
         .unwrap_or_default();
     let copied_gps = exif_meta.gps.is_some();
 
-    let as_shot_neutral = estimate_as_shot_neutral(
+    let (as_shot_neutral, wb_source) = estimate_as_shot_neutral(
         &pixels,
         info.size_x as usize,
         info.size_y as usize,
@@ -1252,6 +1341,8 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
         width: info.size_x,
         height: info.size_y,
         copied_gps,
+        companion_status,
+        wb_source: wb_source.to_string(),
     })
 }
 

@@ -50,6 +50,9 @@ export const FreshnessBadge: React.FC<{
   if (lastStatus === 'needs_review') {
     return <Badge tone="warn">Review needed · {age.label}</Badge>;
   }
+  if (lastStatus === 'partial') {
+    return <Badge tone="warn">Partial · {age.label}</Badge>;
+  }
   if (age.days === null) {
     return <Badge tone="warn">Never synced</Badge>;
   }

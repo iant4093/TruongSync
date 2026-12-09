@@ -859,15 +859,37 @@ pub fn find_mounted_volume(volume_uuid: &str, volume_label: &str) -> Option<Dete
     let vols = list_mounted_volumes();
     let uuid = volume_uuid.trim();
     if !uuid.is_empty() {
-        return vols
+        // Ambiguous identities (synthetic `label:`/`serial:` fallbacks shared
+        // by duplicate/cloned volumes) must never first-match: require a
+        // unique candidate, and for synthetic IDs also a label match.
+        let synthetic = uuid.to_ascii_lowercase().starts_with("label:")
+            || uuid.to_ascii_lowercase().starts_with("serial:");
+        let mut matches: Vec<DetectedVolume> = vols
             .into_iter()
-            .find(|v| v.volume_uuid.eq_ignore_ascii_case(uuid));
+            .filter(|v| {
+                v.volume_uuid.eq_ignore_ascii_case(uuid)
+                    && (!synthetic
+                        || volume_label.trim().is_empty()
+                        || v.label.eq_ignore_ascii_case(volume_label.trim()))
+            })
+            .collect();
+        return if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        };
     }
     let label = volume_label.trim();
     if !label.is_empty() {
-        return vols
+        let mut matches: Vec<DetectedVolume> = vols
             .into_iter()
-            .find(|v| v.label.eq_ignore_ascii_case(label));
+            .filter(|v| v.label.eq_ignore_ascii_case(label))
+            .collect();
+        return if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        };
     }
     None
 }
