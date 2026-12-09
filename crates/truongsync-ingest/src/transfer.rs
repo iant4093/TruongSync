@@ -15,6 +15,10 @@ use tokio_util::sync::CancellationToken;
 use truongsync_db::models::{is_mac_metadata_path, normalize_rel_path, AppSettings};
 use walkdir::WalkDir;
 
+use crate::coolpix_raw::{
+    convert_coolpix_raw_to_dng_writer, coolpix_dng_filename, find_companion_jpg,
+    probe_coolpix_raw_file,
+};
 use crate::template::{resolve_destination_dir, resolve_shoot_root_dir, TemplateContext};
 use crate::volumes::{disk_free_bytes, is_filesystem_readonly};
 
@@ -45,6 +49,12 @@ pub struct ScannedMediaFile {
     pub suspicious_zero_bytes: bool,
     #[serde(default)]
     pub camera_model: Option<String>,
+    #[serde(default)]
+    pub is_coolpix_raw: bool,
+    #[serde(default)]
+    pub companion_jpg_path: Option<String>,
+    #[serde(default)]
+    pub estimated_dng_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +94,8 @@ pub struct CardScanResult {
     pub ignored_mac_metadata_count: usize,
     pub zero_byte_files: Vec<String>,
     pub unreadable_files: Vec<String>,
+    #[serde(default)]
+    pub coolpix_raw_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +116,10 @@ pub struct ImportPlanItem {
     pub kind: MediaKind,
     pub size_bytes: u64,
     pub captured_date: String,
+    #[serde(default)]
+    pub convert_coolpix_to_dng: bool,
+    #[serde(default)]
+    pub companion_source_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,7 +443,24 @@ pub fn scan_media_source_cancellable(
                     continue;
                 }
                 if let Some(kind) = classify_extension(p, settings) {
-                    candidate_paths.push((p.to_path_buf(), kind, entry.metadata().ok()));
+                    let is_raw_ext = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
+                    candidate_paths.push((
+                        p.to_path_buf(),
+                        kind,
+                        entry.metadata().ok(),
+                        is_raw_ext,
+                        false,
+                    ));
+                } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw")) {
+                    // Probe `.RAW` files for the verified Coolpix S9300 footer signature even when
+                    // `"raw"` is not in `settings.raw_extensions` (unrelated `.raw` files are ignored).
+                    candidate_paths.push((
+                        p.to_path_buf(),
+                        MediaKind::Raw,
+                        entry.metadata().ok(),
+                        true,
+                        true,
+                    ));
                 }
             }
         }
@@ -441,41 +474,90 @@ pub fn scan_media_source_cancellable(
     let unreadable: Mutex<Vec<String>> = Mutex::new(walk_errors);
     let scanned: Vec<ScannedMediaFile> = candidate_paths
         .par_iter()
-        .map_init(MediaParser::new, |parser, (path, kind, pre_meta)| {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let meta = match pre_meta.as_ref() {
-                Some(m) => m.clone(),
-                None => match std::fs::metadata(path) {
-                    Ok(m) => m,
-                    Err(_) => {
+        .map_init(
+            MediaParser::new,
+            |parser, (path, kind, pre_meta, check_coolpix, require_coolpix)| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let meta = match pre_meta.as_ref() {
+                    Some(m) => m.clone(),
+                    None => match std::fs::metadata(path) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            if !*require_coolpix {
+                                unreadable.lock().push(path.to_string_lossy().to_string());
+                            }
+                            return None;
+                        }
+                    },
+                };
+                if File::open(path).is_err() {
+                    if !*require_coolpix {
                         unreadable.lock().push(path.to_string_lossy().to_string());
-                        return None;
                     }
-                },
-            };
-            if File::open(path).is_err() {
-                unreadable.lock().push(path.to_string_lossy().to_string());
-                return None;
-            }
-            let size = meta.len();
-            let (date, dt_utc, camera_model) =
-                read_capture_timestamp_with_parser(path, *kind, meta.modified().ok(), parser);
-            Some(ScannedMediaFile {
-                path: path.to_string_lossy().to_string(),
-                filename: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                kind: *kind,
-                size_bytes: size,
-                captured_date: date.format("%Y-%m-%d").to_string(),
-                captured_at_utc: dt_utc.map(|t| t.to_rfc3339()),
-                suspicious_zero_bytes: size == 0,
-                camera_model,
-            })
-        })
+                    return None;
+                }
+                let size = meta.len();
+
+                let coolpix_info = if *check_coolpix {
+                    probe_coolpix_raw_file(path)
+                } else {
+                    None
+                };
+                if *require_coolpix && coolpix_info.is_none() {
+                    return None;
+                }
+
+                let is_coolpix_raw = coolpix_info.is_some();
+                let estimated_dng_bytes = coolpix_info.map(|c| c.estimated_dng_size());
+                let companion_jpg = if is_coolpix_raw {
+                    find_companion_jpg(path)
+                } else {
+                    None
+                };
+
+                let (date, dt_utc, camera_model) = if is_coolpix_raw {
+                    if let Some(ref jpg) = companion_jpg {
+                        let jpg_mtime = std::fs::metadata(jpg).ok().and_then(|m| m.modified().ok());
+                        let (d, dt, model) = read_capture_timestamp_with_parser(
+                            jpg,
+                            MediaKind::Jpeg,
+                            jpg_mtime.or_else(|| meta.modified().ok()),
+                            parser,
+                        );
+                        (d, dt, model.or_else(|| Some("COOLPIX S9300".to_string())))
+                    } else {
+                        let (d, dt, _) = read_capture_timestamp_with_parser(
+                            path,
+                            MediaKind::Raw,
+                            meta.modified().ok(),
+                            parser,
+                        );
+                        (d, dt, Some("COOLPIX S9300".to_string()))
+                    }
+                } else {
+                    read_capture_timestamp_with_parser(path, *kind, meta.modified().ok(), parser)
+                };
+
+                Some(ScannedMediaFile {
+                    path: path.to_string_lossy().to_string(),
+                    filename: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    kind: *kind,
+                    size_bytes: size,
+                    captured_date: date.format("%Y-%m-%d").to_string(),
+                    captured_at_utc: dt_utc.map(|t| t.to_rfc3339()),
+                    suspicious_zero_bytes: size == 0,
+                    camera_model,
+                    is_coolpix_raw,
+                    companion_jpg_path: companion_jpg.map(|p| p.to_string_lossy().to_string()),
+                    estimated_dng_bytes,
+                })
+            },
+        )
         .flatten()
         .collect();
 
@@ -487,6 +569,7 @@ pub fn scan_media_source_cancellable(
     let mut raw_count = 0usize;
     let mut jpeg_count = 0usize;
     let mut video_count = 0usize;
+    let mut coolpix_raw_count = 0usize;
     let mut total_bytes = 0u64;
     let mut earliest: Option<String> = None;
     let mut latest: Option<String> = None;
@@ -494,6 +577,9 @@ pub fn scan_media_source_cancellable(
 
     for f in &scanned {
         total_bytes = total_bytes.saturating_add(f.size_bytes);
+        if f.is_coolpix_raw {
+            coolpix_raw_count += 1;
+        }
         if f.suspicious_zero_bytes {
             zero_byte_files.push(f.path.clone());
         }
@@ -540,6 +626,7 @@ pub fn scan_media_source_cancellable(
         ignored_mac_metadata_count: ignored_mac,
         zero_byte_files,
         unreadable_files: unreadable.into_inner(),
+        coolpix_raw_count,
     })
 }
 
@@ -561,7 +648,16 @@ pub fn run_preflight_checks(
         check_source_writable_for_move(source)
     };
 
-    let required_bytes = scan.total_bytes;
+    let required_bytes: u64 = scan
+        .files
+        .iter()
+        .map(|f| {
+            f.estimated_dng_bytes
+                .unwrap_or(f.size_bytes)
+                .max(f.size_bytes)
+        })
+        .sum::<u64>()
+        .max(scan.total_bytes);
     let safety_buffer_bytes = (required_bytes / 20).clamp(1_073_741_824, 10_737_418_240);
     let dest_trimmed = dest_root.to_string_lossy().trim().to_string();
     let dest_path = PathBuf::from(&dest_trimmed);
@@ -669,6 +765,7 @@ fn check_source_writable_for_move(dir: &Path) -> bool {
 }
 
 /// Builds the full dry-run import plan mapping each scanned file to its final destination path.
+/// Automatically converts verified Coolpix S9300 `.RAW` files to uppercase `.DNG`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_import_plan(
     scan: &CardScanResult,
@@ -679,6 +776,32 @@ pub fn build_import_plan(
     jpeg_folder: &str,
     video_folder: &str,
     assignments: &[ShootAssignment],
+) -> Result<Vec<ImportPlanItem>> {
+    build_import_plan_with_options(
+        scan,
+        dest_root,
+        template,
+        date_format,
+        raw_folder,
+        jpeg_folder,
+        video_folder,
+        assignments,
+        true,
+    )
+}
+
+/// Builds the full dry-run import plan with explicit control over Coolpix S9300 `.RAW` -> `.DNG` conversion.
+#[allow(clippy::too_many_arguments)]
+pub fn build_import_plan_with_options(
+    scan: &CardScanResult,
+    dest_root: &Path,
+    template: &str,
+    date_format: &str,
+    raw_folder: &str,
+    jpeg_folder: &str,
+    video_folder: &str,
+    assignments: &[ShootAssignment],
+    convert_coolpix_to_dng: bool,
 ) -> Result<Vec<ImportPlanItem>> {
     let dest_trimmed = dest_root.to_string_lossy().trim().to_string();
     if dest_trimmed.is_empty() {
@@ -752,13 +875,30 @@ pub fn build_import_plan(
         };
         let dest_dir = resolve_destination_dir(&ctx);
         let shoot_root = resolve_shoot_root_dir(&ctx);
+        let will_convert_coolpix = f.is_coolpix_raw && convert_coolpix_to_dng;
+        let final_filename = if will_convert_coolpix {
+            coolpix_dng_filename(&safe_filename)
+        } else {
+            safe_filename
+        };
+        let planned_size = if will_convert_coolpix {
+            f.estimated_dng_bytes.unwrap_or(f.size_bytes)
+        } else {
+            f.size_bytes
+        };
         items.push(ImportPlanItem {
             source_path: f.path.clone(),
-            dest_path: dest_dir.join(&safe_filename).to_string_lossy().to_string(),
+            dest_path: dest_dir.join(&final_filename).to_string_lossy().to_string(),
             shoot_root: shoot_root.to_string_lossy().to_string(),
             kind: f.kind,
-            size_bytes: f.size_bytes,
+            size_bytes: planned_size,
             captured_date: f.captured_date.clone(),
+            convert_coolpix_to_dng: will_convert_coolpix,
+            companion_source_path: if will_convert_coolpix {
+                f.companion_jpg_path.clone()
+            } else {
+                None
+            },
         });
     }
     Ok(items)
@@ -813,6 +953,16 @@ where
         .build()
         .context("failed to build ingest thread pool")?;
 
+    // Collect companion JPEG source paths referenced by Coolpix RAW->DNG items so Move mode
+    // defers unlinking those companion JPEGs until all Coolpix conversions across all chunks finish.
+    let companion_sources: HashSet<String> = plan
+        .iter()
+        .filter(|item| item.convert_coolpix_to_dng)
+        .filter_map(|item| item.companion_source_path.as_deref())
+        .map(|p| normalize_reservation_key(Path::new(p)))
+        .collect();
+    let mut deferred_companion_unlinks: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+
     // Process in chunks of 64 so Move mode batches `sync_parent_dir` ONCE per unique dirty
     // destination directory per chunk before unlinking verified SD sources (up to 64x fewer
     // F_FULLFSYNC directory barriers with identical crash durability).
@@ -831,14 +981,21 @@ where
                     let src = Path::new(&item.source_path);
                     let dst = Path::new(&item.dest_path);
 
-                    match transfer_single_file(
-                        src,
-                        dst,
-                        deep_verify,
-                        cancel,
-                        &reserved_dests,
-                        io_buf,
-                    ) {
+                    let outcome = if item.convert_coolpix_to_dng {
+                        convert_single_coolpix_raw(
+                            src,
+                            dst,
+                            item.companion_source_path.as_deref().map(Path::new),
+                            deep_verify,
+                            cancel,
+                            &reserved_dests,
+                            io_buf,
+                        )
+                    } else {
+                        transfer_single_file(src, dst, deep_verify, cancel, &reserved_dests, io_buf)
+                    };
+
+                    match outcome {
                         Ok(SingleOutcome::Transferred(final_dst, nbytes)) => {
                             shoot_roots_set.lock().insert(item.shoot_root.clone());
                             let is_photo = matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg);
@@ -957,6 +1114,12 @@ where
                         ));
                         continue;
                     }
+                    if !companion_sources.is_empty()
+                        && companion_sources.contains(&normalize_reservation_key(&src))
+                    {
+                        deferred_companion_unlinks.push((src, final_dst, nbytes));
+                        continue;
+                    }
                     if let Err(err) = std::fs::remove_file(&src) {
                         files_failed.fetch_add(1, Ordering::Relaxed);
                         failures.lock().push((
@@ -971,6 +1134,27 @@ where
                         bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
                     }
                 }
+            }
+        }
+    }
+
+    if is_move && !cancel.is_cancelled() {
+        for (src, final_dst, nbytes) in deferred_companion_unlinks {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Err(err) = std::fs::remove_file(&src) {
+                files_failed.fetch_add(1, Ordering::Relaxed);
+                failures.lock().push((
+                    src.to_string_lossy().to_string(),
+                    format!(
+                        "File safely copied to {}, but source could not be removed (possibly camera-protected/locked): {err}",
+                        final_dst.display()
+                    ),
+                ));
+            } else {
+                files_moved.fetch_add(1, Ordering::Relaxed);
+                bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
             }
         }
     }
@@ -1437,6 +1621,116 @@ fn transfer_single_file(
     Ok(SingleOutcome::Transferred(final_dst, copied))
 }
 
+fn convert_single_coolpix_raw(
+    src: &Path,
+    dst: &Path,
+    companion_jpg: Option<&Path>,
+    deep_verify: bool,
+    cancel: &CancellationToken,
+    reserved_dests: &Mutex<HashSet<String>>,
+    buf: &mut [u8],
+) -> Result<SingleOutcome> {
+    if cancel.is_cancelled() {
+        return Ok(SingleOutcome::Cancelled);
+    }
+    if is_same_file_path(src, dst) {
+        return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
+    }
+
+    let companion_candidates: Vec<PathBuf> = companion_jpg
+        .map(|p| vec![p.to_path_buf()])
+        .unwrap_or_default();
+
+    // Prefer companion JPEG mtime if present (since Coolpix RAW mtime can reflect raw buffer write),
+    // falling back to the RAW file's mtime.
+    let preserved_mtime = companion_jpg
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .or_else(|| std::fs::metadata(src).ok().and_then(|m| m.modified().ok()));
+
+    let part_path = make_unique_part_path(dst);
+    let mut cleanup = PartCleanup::new(part_path.clone());
+
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .with_context(|| format!("failed to create part file {}", part_path.display()))?;
+
+    let stats = convert_coolpix_raw_to_dng_writer(src, &companion_candidates, &mut writer)?;
+
+    if cancel.is_cancelled() {
+        drop(writer);
+        return Ok(SingleOutcome::Cancelled);
+    }
+
+    if let Some(mtime) = preserved_mtime {
+        writer.sync_data()?;
+        let _ = writer.set_modified(mtime);
+    }
+    writer.sync_all()?;
+    drop(writer);
+
+    // Check if an identical converted DNG already exists at `dst` (e.g. re-importing in Copy mode).
+    if let Ok(dst_meta) = std::fs::metadata(dst) {
+        if dst_meta.is_file() && dst_meta.len() == stats.bytes_written {
+            let Some(dst_hash) = hash_file_blake3(dst, cancel, false, buf)? else {
+                return Ok(SingleOutcome::Cancelled);
+            };
+            if dst_hash == stats.blake3_hash {
+                return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
+            }
+        }
+    }
+
+    // Deep-verify written DNG on disk before atomic placement / Move-mode source deletion.
+    if deep_verify {
+        let Some(actual_hash) = hash_file_blake3(&part_path, cancel, true, buf)? else {
+            return Ok(SingleOutcome::Cancelled);
+        };
+        if actual_hash != stats.blake3_hash {
+            return Err(anyhow!(
+                "blake3 checksum mismatch on converted DNG for {}",
+                src.display()
+            ));
+        }
+    }
+
+    let mut final_dst = reserve_unique_dest(dst, reserved_dests)?;
+    for _ in 0..32 {
+        if atomic_place_no_overwrite(&part_path, &final_dst)? {
+            cleanup.disarm();
+            break;
+        }
+        final_dst = reserve_unique_dest(dst, reserved_dests)?;
+    }
+    if cleanup.armed {
+        return Err(anyhow!(
+            "could not place converted DNG for {} without colliding with existing destination files",
+            src.display()
+        ));
+    }
+
+    // Post-rename verification: confirm exact byte length and valid TIFF/DNG magic (`II\x2A\x00`).
+    let verified_len = std::fs::metadata(&final_dst)?.len();
+    if verified_len != stats.bytes_written {
+        return Err(anyhow!(
+            "post-rename size verification failed for converted DNG {}",
+            final_dst.display()
+        ));
+    }
+    let mut magic = [0u8; 4];
+    File::open(&final_dst)?.read_exact(&mut magic)?;
+    if &magic != b"II\x2A\x00" {
+        return Err(anyhow!(
+            "post-rename header verification failed for converted DNG {}",
+            final_dst.display()
+        ));
+    }
+
+    Ok(SingleOutcome::Transferred(final_dst, stats.bytes_written))
+}
+
 pub fn set_file_mtime(path: &Path, mtime: SystemTime) -> Result<()> {
     let f = OpenOptions::new().write(true).open(path)?;
     f.set_modified(mtime)?;
@@ -1527,5 +1821,178 @@ mod tests {
 
         let err = scan_media_source_cancellable(src_dir.path(), &settings, &cancel).unwrap_err();
         assert!(err.to_string().to_lowercase().contains("cancelled"));
+    }
+
+    fn make_test_coolpix_raw(w: u16, h: u16, stride: u16) -> Vec<u8> {
+        let mut payload = vec![0xFFu8; (h as usize) * (stride as usize)];
+        for y in 0..h as usize {
+            for x_pair in 0..(w as usize / 2) {
+                let p0: u16 = ((y * 23 + x_pair * 7 + 100) % 3500) as u16;
+                let p1: u16 = ((y * 19 + x_pair * 11 + 150) % 3500) as u16;
+                let base = y * (stride as usize) + x_pair * 3;
+                payload[base] = (p0 >> 4) as u8;
+                payload[base + 1] = (((p0 & 0x0F) << 4) | (p1 >> 8)) as u8;
+                payload[base + 2] = (p1 & 0xFF) as u8;
+            }
+        }
+        let mut footer = [0u8; crate::coolpix_raw::FOOTER_SIZE];
+        for off in [0x30usize, 0x6Cusize] {
+            footer[off..off + 2].copy_from_slice(&w.to_le_bytes());
+            footer[off + 2..off + 4].copy_from_slice(&h.to_le_bytes());
+            footer[off + 4..off + 6].copy_from_slice(&stride.to_le_bytes());
+            footer[off + 6] = 0; // RGGB
+            footer[off + 7] = 0x01;
+        }
+        payload.extend_from_slice(&footer);
+        payload
+    }
+
+    #[test]
+    fn coolpix_raw_auto_detect_converts_to_uppercase_dng_and_clears_sd_in_move_mode() {
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+        let dcim = src_dir.path().join("DCIM/100NIKON");
+        std::fs::create_dir_all(&dcim).unwrap();
+
+        let raw_bytes = make_test_coolpix_raw(32, 24, 72);
+        std::fs::write(dcim.join("DSCN0020.RAW"), &raw_bytes).unwrap();
+        std::fs::write(dcim.join("DSCN0020.JPG"), b"dummy-jpg-bytes").unwrap();
+        // Unrelated arbitrary .raw file must NOT be treated as Coolpix RAW or imported
+        std::fs::write(dcim.join("random_dump.raw"), vec![0xAAu8; 2048]).unwrap();
+
+        let settings = AppSettings::default(); // Note: `"raw"` is NOT in default raw_extensions!
+        let scan = scan_media_source(src_dir.path(), &settings).unwrap();
+        assert_eq!(scan.coolpix_raw_count, 1);
+        assert_eq!(scan.raw_count, 1);
+        assert_eq!(scan.jpeg_count, 1);
+        assert_eq!(scan.files.len(), 2);
+
+        let raw_entry = scan
+            .files
+            .iter()
+            .find(|f| f.kind == MediaKind::Raw)
+            .unwrap();
+        assert!(raw_entry.is_coolpix_raw);
+        assert!(raw_entry.companion_jpg_path.is_some());
+        assert_eq!(raw_entry.camera_model.as_deref(), Some("COOLPIX S9300"));
+
+        let assignments = [ShootAssignment {
+            dates: vec![],
+            shoot_name: "Coolpix Test".into(),
+            category: "Personal".into(),
+            folder_date: "2026-04-15".into(),
+        }];
+
+        // Copy mode first -> verify DNG created, RAW stays on SD, and re-running Copy skips duplicate DNG!
+        let plan = build_import_plan_with_options(
+            &scan,
+            dst_dir.path(),
+            "{Year}/{Category}/{ShootName} {Date}/{Type}",
+            "M-dd",
+            "RAW",
+            "JPEG",
+            "VID",
+            &assignments,
+            true,
+        )
+        .unwrap();
+        let raw_plan = plan.iter().find(|p| p.kind == MediaKind::Raw).unwrap();
+        assert!(raw_plan.convert_coolpix_to_dng);
+        assert!(raw_plan.dest_path.ends_with("DSCN0020.DNG"));
+
+        let cancel = CancellationToken::new();
+        let copy1 = execute_import_plan(&plan, false, 4, true, &cancel, |_| {}).unwrap();
+        assert_eq!(copy1.files_moved, 2);
+        assert_eq!(copy1.files_failed, 0);
+        let dng_path = dst_dir
+            .path()
+            .join("2026/Personal/Coolpix Test 4-15/RAW/DSCN0020.DNG");
+        let jpg_path = dst_dir
+            .path()
+            .join("2026/Personal/Coolpix Test 4-15/JPEG/DSCN0020.JPG");
+        assert!(dng_path.is_file());
+        assert!(jpg_path.is_file());
+        assert!(!dst_dir
+            .path()
+            .join("2026/Personal/Coolpix Test 4-15/RAW/DSCN0020.RAW")
+            .exists());
+        assert!(dcim.join("DSCN0020.RAW").is_file()); // untouched in Copy mode
+
+        // Re-import in Copy mode -> both DNG and JPG recognized as duplicates
+        let copy2 = execute_import_plan(&plan, false, 4, true, &cancel, |_| {}).unwrap();
+        assert_eq!(copy2.files_skipped, 2);
+        assert_eq!(copy2.files_moved, 0);
+        assert_eq!(copy2.files_failed, 0);
+
+        // Now test Move mode into a fresh destination -> only .DNG saved, both .RAW and .JPG cleared from SD!
+        let dst_move = tempdir().unwrap();
+        let move_plan = build_import_plan_with_options(
+            &scan,
+            dst_move.path(),
+            "{Year}/{Category}/{ShootName} {Date}/{Type}",
+            "M-dd",
+            "RAW",
+            "JPEG",
+            "VID",
+            &assignments,
+            true,
+        )
+        .unwrap();
+        let moved = execute_import_plan(&move_plan, true, 4, true, &cancel, |_| {}).unwrap();
+        assert_eq!(moved.files_moved, 2);
+        assert_eq!(moved.files_failed, 0);
+        assert!(dst_move
+            .path()
+            .join("2026/Personal/Coolpix Test 4-15/RAW/DSCN0020.DNG")
+            .is_file());
+        assert!(dst_move
+            .path()
+            .join("2026/Personal/Coolpix Test 4-15/JPEG/DSCN0020.JPG")
+            .is_file());
+        assert!(!dcim.join("DSCN0020.RAW").exists());
+        assert!(!dcim.join("DSCN0020.JPG").exists());
+        // Unrelated random_dump.raw was untouched!
+        assert!(dcim.join("random_dump.raw").is_file());
+    }
+
+    #[test]
+    fn coolpix_raw_toggle_off_copies_raw_as_is() {
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+        let dcim = src_dir.path().join("DCIM/100NIKON");
+        std::fs::create_dir_all(&dcim).unwrap();
+        std::fs::write(dcim.join("DSCN0021.RAW"), make_test_coolpix_raw(32, 24, 72)).unwrap();
+
+        let settings = AppSettings::default();
+        let scan = scan_media_source(src_dir.path(), &settings).unwrap();
+        assert_eq!(scan.coolpix_raw_count, 1);
+
+        let plan = build_import_plan_with_options(
+            &scan,
+            dst_dir.path(),
+            "{Year}/{ShootName}/{Type}",
+            "M-dd",
+            "RAW",
+            "JPEG",
+            "VID",
+            &[ShootAssignment {
+                dates: vec![],
+                shoot_name: "RawArchive".into(),
+                category: String::new(),
+                folder_date: "2026-04-15".into(),
+            }],
+            false,
+        )
+        .unwrap();
+        assert!(!plan[0].convert_coolpix_to_dng);
+        assert!(plan[0].dest_path.ends_with("DSCN0021.RAW"));
+
+        let cancel = CancellationToken::new();
+        let res = execute_import_plan(&plan, false, 2, true, &cancel, |_| {}).unwrap();
+        assert_eq!(res.files_moved, 1);
+        assert!(dst_dir
+            .path()
+            .join("2026/RawArchive/RAW/DSCN0021.RAW")
+            .is_file());
     }
 }

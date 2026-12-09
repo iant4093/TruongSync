@@ -21,7 +21,7 @@ use truongsync_geo::gpx::{find_matching_gpx_files, load_gpx_files, WatchedGpxMat
 use truongsync_geo::matcher::{build_geotag_plan, GeotagPlan, PhotoGpsMatch};
 use truongsync_ingest::template::{list_or_init_year_categories, sanitize_segment};
 use truongsync_ingest::transfer::{
-    build_import_plan, execute_import_plan, run_preflight_checks, scan_media_source,
+    build_import_plan_with_options, execute_import_plan, run_preflight_checks, scan_media_source,
     scan_media_source_cancellable, CardScanResult, ImportExecutionResult, ImportPlanItem,
     PreflightReport, ShootAssignment,
 };
@@ -881,6 +881,10 @@ pub struct JobProgressEvent {
     pub speed_bps: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImportPipelineRequest {
     pub source_root: String,
@@ -900,6 +904,8 @@ pub struct ImportPipelineRequest {
     pub overwrite_existing_gps: bool,
     pub cloud_profile_ids: Vec<String>,
     pub external_profile_ids: Vec<String>,
+    #[serde(default = "default_true")]
+    pub convert_coolpix_raw_to_dng: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1268,8 +1274,9 @@ pub fn preview_import_plan(
     jpeg_folder: String,
     video_folder: String,
     assignments: Vec<ShootAssignment>,
+    convert_coolpix_raw_to_dng: Option<bool>,
 ) -> Result<Vec<ImportPlanItem>, String> {
-    build_import_plan(
+    build_import_plan_with_options(
         &scan,
         Path::new(&dest_root),
         &folder_template,
@@ -1278,6 +1285,7 @@ pub fn preview_import_plan(
         &jpeg_folder,
         &video_folder,
         &assignments,
+        convert_coolpix_raw_to_dng.unwrap_or(true),
     )
     .map_err(map_err)
 }
@@ -1337,7 +1345,7 @@ pub async fn run_import_pipeline(
             anyhow::bail!("Pre-flight blocked: {}", preflight.blockers.join(" | "));
         }
 
-        let plan = build_import_plan(
+        let plan = build_import_plan_with_options(
             &scan,
             Path::new(&req.dest_root),
             &req.folder_template,
@@ -1346,6 +1354,7 @@ pub async fn run_import_pipeline(
             &req.jpeg_folder,
             &req.video_folder,
             &req.assignments,
+            req.convert_coolpix_raw_to_dng,
         )?;
         let bytes_total: u64 = plan.iter().map(|p| p.size_bytes).sum();
         let shoot_title = req

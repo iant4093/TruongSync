@@ -22,6 +22,7 @@ tracing.workspace = true
 truongsync-db.workspace = true
 unicode-normalization.workspace = true
 walkdir.workspace = true
+zune-jpeg.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

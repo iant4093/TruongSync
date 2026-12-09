@@ -169,6 +169,7 @@ export const ImportView: React.FC = () => {
   >({});
 
   // Pipeline steps
+  const [convertCoolpixToDng, setConvertCoolpixToDng] = useState(true);
   const [geotagEnabled, setGeotagEnabled] = useState(false);
   const [gpxFiles, setGpxFiles] = useState<string[]>([]);
   const [gpxSuggestions, setGpxSuggestions] = useState<WatchedGpxMatch[]>([]);
@@ -334,7 +335,20 @@ export const ImportView: React.FC = () => {
   useEffect(() => {
     planPreviewSeqRef.current += 1;
     setPlanPreview(null);
-  }, [destRoot, folderTemplate, dateFormat, rawFolder, jpegFolder, videoFolder, splitByDate, shootName, category, folderDate, dateAssignments]);
+  }, [
+    destRoot,
+    folderTemplate,
+    dateFormat,
+    rawFolder,
+    jpegFolder,
+    videoFolder,
+    splitByDate,
+    shootName,
+    category,
+    folderDate,
+    dateAssignments,
+    convertCoolpixToDng,
+  ]);
 
   const handleScanSource = async (
     path: string,
@@ -551,6 +565,7 @@ export const ImportView: React.FC = () => {
         jpegFolder,
         videoFolder,
         assignments: buildAssignments(),
+        convertCoolpixRawToDng: convertCoolpixToDng,
       });
       if (planPreviewSeqRef.current === seq) {
         setPlanPreview(items);
@@ -613,6 +628,7 @@ export const ImportView: React.FC = () => {
         overwrite_existing_gps: settings?.overwrite_existing_gps ?? false,
         cloud_profile_ids: selectedCloudIds,
         external_profile_ids: selectedExternalIds,
+        convert_coolpix_raw_to_dng: convertCoolpixToDng,
       });
       setLastSummary(summary);
       const stageErrs = summary.stage_errors ?? 0;
@@ -808,6 +824,11 @@ export const ImportView: React.FC = () => {
               <div className="card-body row-between">
                 <div className="row-wrap">
                   <Badge tone="info">{scan.raw_count} RAW</Badge>
+                  {(scan.coolpix_raw_count ?? 0) > 0 && (
+                    <Badge tone="ok">
+                      {scan.coolpix_raw_count} Coolpix RAW{convertCoolpixToDng ? ' → DNG' : ''}
+                    </Badge>
+                  )}
                   <Badge tone="info">{scan.jpeg_count} JPEG</Badge>
                   <Badge tone="info">{scan.video_count} Videos</Badge>
                   <Badge>{formatBytes(scan.total_bytes)}</Badge>
@@ -1096,6 +1117,15 @@ export const ImportView: React.FC = () => {
                   onChange={setTransferMode}
                 />
               </div>
+
+              {(scan.coolpix_raw_count ?? 0) > 0 && (
+                <ToggleRow
+                  label="Convert Nikon Coolpix S9300 .RAW to Adobe .DNG"
+                  description={`Detected ${scan.coolpix_raw_count} Coolpix S9300 sensor dump(s). Converts to 16-bit Adobe .DNG using companion JPEG EXIF, GPS, and white balance. Only the .DNG is saved to your library.`}
+                  checked={convertCoolpixToDng}
+                  onChange={setConvertCoolpixToDng}
+                />
+              )}
 
               <ToggleRow
                 label="Add GPS locations from a track file (.gpx) before backing up"

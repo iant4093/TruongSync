@@ -97,6 +97,7 @@ export const api = {
     jpegFolder: string;
     videoFolder: string;
     assignments: ShootAssignment[];
+    convertCoolpixRawToDng?: boolean;
   }) => invoke<ImportPlanItem[]>('preview_import_plan', params),
   runImportPipeline: (req: ImportPipelineRequest) =>
     invoke<PipelineSummary>('run_import_pipeline', { req }),

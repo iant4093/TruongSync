@@ -105,6 +105,9 @@ export interface ScannedMediaFile {
   captured_at_utc: string | null;
   suspicious_zero_bytes: boolean;
   camera_model?: string | null;
+  is_coolpix_raw?: boolean;
+  companion_jpg_path?: string | null;
+  estimated_dng_bytes?: number | null;
 }
 
 export interface DateGroupSummary {
@@ -128,6 +131,7 @@ export interface CardScanResult {
   ignored_mac_metadata_count: number;
   zero_byte_files: string[];
   unreadable_files: string[];
+  coolpix_raw_count?: number;
 }
 
 export interface PreflightReport {
@@ -157,6 +161,8 @@ export interface ImportPlanItem {
   kind: 'raw' | 'jpeg' | 'video';
   size_bytes: number;
   captured_date: string;
+  convert_coolpix_to_dng?: boolean;
+  companion_source_path?: string | null;
 }
 
 export interface ImportPipelineRequest {
@@ -177,6 +183,7 @@ export interface ImportPipelineRequest {
   overwrite_existing_gps: boolean;
   cloud_profile_ids: string[];
   external_profile_ids: string[];
+  convert_coolpix_raw_to_dng?: boolean;
 }
 
 export interface PipelineSummary {
