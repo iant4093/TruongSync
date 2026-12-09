@@ -336,11 +336,26 @@ pub fn load_gpx_files_cancellable(
             })
             .collect()
     };
+    if cancel.is_cancelled() {
+        anyhow::bail!("GPX load cancelled");
+    }
     let mut errors: Vec<String> = Vec::new();
     let mut parsed_ok: Vec<Vec<TrackSegment>> = Vec::new();
     for (p, r) in paths.iter().zip(results) {
         match r {
-            Ok(segs) => parsed_ok.push(segs),
+            Ok(segs) => {
+                let pts: usize = segs.iter().map(|s| s.points.len()).sum();
+                if pts == 0 {
+                    // A parseable-but-useless file (no lat/lon+time points)
+                    // is an error like any other per-file failure, even when
+                    // sibling files load fine.
+                    errors.push(format!(
+                        "{p}: no usable GPX track points (points need lat/lon and a <time>)"
+                    ));
+                } else {
+                    parsed_ok.push(segs);
+                }
+            }
             Err(e) => errors.push(format!("{p}: {e:#}")),
         }
     }
@@ -429,6 +444,32 @@ fn build_preview_lines(segments: &[TrackSegment], max_total: usize) -> Vec<Vec<[
         }
         lines.retain(|l| !l.is_empty());
     }
+    // Hard cap: 1-2 point lines from fragmented tracks can still exceed the
+    // budget after thinning. Halve the longest line (keeping endpoints)
+    // until within budget; if every line is <=2 points, drop lines from the
+    // end. Emitted preview points are always <= budget.
+    let mut emitted: usize = lines.iter().map(|l| l.len()).sum();
+    while emitted > budget {
+        if let Some(line) = lines
+            .iter_mut()
+            .filter(|l| l.len() > 2)
+            .max_by_key(|l| l.len())
+        {
+            let before = line.len();
+            let mut i = 0usize;
+            line.retain(|_| {
+                let keep = i == 0 || i.is_multiple_of(2) || i + 1 == before;
+                i += 1;
+                keep
+            });
+            emitted -= before - line.len();
+        } else if lines.pop().is_some() {
+            emitted = lines.iter().map(|l| l.len()).sum();
+        } else {
+            break;
+        }
+    }
+    lines.retain(|l| !l.is_empty());
     lines
 }
 
@@ -465,30 +506,33 @@ pub fn find_matching_gpx_files_cancellable(
     let win_start = lo - pad;
     let win_end = hi + pad;
 
-    let gpx_paths: Vec<std::path::PathBuf> = WalkDir::new(watched_folder)
+    let mut gpx_paths: Vec<std::path::PathBuf> = Vec::new();
+    for e in WalkDir::new(watched_folder)
         .max_depth(5)
         .follow_links(false)
         .into_iter()
         .flatten()
-        .filter(|e| e.file_type().is_file() || (e.path_is_symlink() && e.path().is_file()))
-        .filter_map(|e| {
-            let p = e.path();
-            let rel = p
-                .strip_prefix(watched_folder)
-                .unwrap_or(p)
-                .to_string_lossy();
-            if is_mac_metadata_path(&rel) {
-                return None;
-            }
-            if p.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("gpx"))
-            {
-                Some(p.to_path_buf())
-            } else {
-                None
-            }
-        })
-        .collect();
+    {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        if !(e.file_type().is_file() || (e.path_is_symlink() && e.path().is_file())) {
+            continue;
+        }
+        let p = e.path();
+        let rel = p
+            .strip_prefix(watched_folder)
+            .unwrap_or(p)
+            .to_string_lossy();
+        if is_mac_metadata_path(&rel) {
+            continue;
+        }
+        if p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gpx"))
+        {
+            gpx_paths.push(p.to_path_buf());
+        }
+    }
 
     let mut scored: Vec<(bool, WatchedGpxMatch)> = gpx_paths
         .par_iter()

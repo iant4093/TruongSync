@@ -451,6 +451,13 @@ fn verify_external_roots_inner(
         .keys()
         .map(|k| (k.to_lowercase(), k.clone()))
         .collect();
+    // Lowercase-keyed intentional lookup for case-variant branches: a pending
+    // GPS update recorded under tag-time casing must still be recognized
+    // after a case-only local rename.
+    let intentional_lower: HashSet<String> = intentional_by_rel
+        .keys()
+        .map(|k| k.to_lowercase())
+        .collect();
 
     let mut keys: Vec<&String> = local_map
         .keys()
@@ -490,19 +497,25 @@ fn verify_external_roots_inner(
             }
             (Some(l), None) => {
                 if let Some(ext_variant) = ext_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    let e = &ext_map[ext_variant];
-                    if l.size == e.size {
-                        md5_targets.insert(l.abs_path.as_path());
-                        md5_targets.insert(e.abs_path.as_path());
+                    // Variant target is itself an exact-duplicate quarantine
+                    // key: never MD5-confirm against an arbitrary survivor.
+                    if !ext_exact_dups.contains(ext_variant) {
+                        let e = &ext_map[ext_variant];
+                        if l.size == e.size {
+                            md5_targets.insert(l.abs_path.as_path());
+                            md5_targets.insert(e.abs_path.as_path());
+                        }
                     }
                 }
             }
             (None, Some(e)) => {
                 if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    let l = &local_map[loc_variant];
-                    if l.size == e.size {
-                        md5_targets.insert(l.abs_path.as_path());
-                        md5_targets.insert(e.abs_path.as_path());
+                    if !local_exact_dups.contains(loc_variant) {
+                        let l = &local_map[loc_variant];
+                        if l.size == e.size {
+                            md5_targets.insert(l.abs_path.as_path());
+                            md5_targets.insert(e.abs_path.as_path());
+                        }
                     }
                 }
             }
@@ -632,9 +645,21 @@ fn verify_external_roots_inner(
         match (loc, ext) {
             (Some(l), None) => {
                 if let Some(ext_variant) = ext_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    if handled_case_buckets.insert(lower) {
+                    if handled_case_buckets.insert(lower.clone()) {
                         let e = &ext_map[ext_variant];
-                        if intentional_by_rel.contains_key(rel) {
+                        if ext_exact_dups.contains(ext_variant) {
+                            conflicts.push(SyncDiffItem {
+                                rel_path: rel.clone(),
+                                direction: "conflict".into(),
+                                local_bytes: Some(l.size),
+                                remote_bytes: Some(e.size),
+                                note: Some(format!(
+                                    "Case-variant target '{ext_variant}' has multiple files normalizing to that path (NFC/NFD collision); quarantined"
+                                )),
+                            });
+                            continue;
+                        }
+                        if intentional_lower.contains(&lower) {
                             conflicts.push(SyncDiffItem {
                                 rel_path: rel.clone(),
                                 direction: "conflict".into(),
@@ -691,9 +716,21 @@ fn verify_external_roots_inner(
             }
             (None, Some(e)) => {
                 if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    if handled_case_buckets.insert(lower) {
+                    if handled_case_buckets.insert(lower.clone()) {
                         let l = &local_map[loc_variant];
-                        if intentional_by_rel.contains_key(loc_variant.as_str()) {
+                        if local_exact_dups.contains(loc_variant) {
+                            conflicts.push(SyncDiffItem {
+                                rel_path: rel.clone(),
+                                direction: "conflict".into(),
+                                local_bytes: Some(l.size),
+                                remote_bytes: Some(e.size),
+                                note: Some(format!(
+                                    "Case-variant target '{loc_variant}' has multiple files normalizing to that path (NFC/NFD collision); quarantined"
+                                )),
+                            });
+                            continue;
+                        }
+                        if intentional_lower.contains(&lower) {
                             conflicts.push(SyncDiffItem {
                                 rel_path: rel.clone(),
                                 direction: "conflict".into(),
@@ -969,7 +1006,7 @@ fn verify_external_roots_inner(
 
 /// Deletes stale `.ts-ext.<pid>.<seq>.truongsync.part` files whose pid is not
 /// the current process. Best-effort: any failure is silently skipped.
-fn sweep_stale_ext_parts(root: &Path) {
+fn sweep_stale_ext_parts(root: &Path, cancel: &CancellationToken) {
     if !root.is_dir() {
         return;
     }
@@ -980,6 +1017,9 @@ fn sweep_stale_ext_parts(root: &Path) {
         .into_iter()
         .flatten()
     {
+        if cancel.is_cancelled() {
+            return;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1534,7 +1574,7 @@ fn sync_external_roots_with_mount_guard<F>(
     ext_root: &Path,
     mount_guard: Option<(&Path, Option<&MountIdentity>)>,
     ext_writable: bool,
-    ext_free_bytes: Option<u64>,
+    _ext_free_bytes: Option<u64>,
     db: &DbHandle,
     settings: &AppSettings,
     restore_mode: bool,
@@ -1545,11 +1585,14 @@ where
     F: Fn(&str, usize, usize, u64) + Send + Sync,
 {
     let started = Instant::now();
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Sync cancelled."));
+    }
     check_mount_device_identity(mount_guard)?;
     // Sweep orphaned `.ts-ext.*.truongsync.part` files from crashed/killed
     // runs (scans ignore them, disk fills silently otherwise).
-    sweep_stale_ext_parts(local_root);
-    sweep_stale_ext_parts(ext_root);
+    sweep_stale_ext_parts(local_root, cancel);
+    sweep_stale_ext_parts(ext_root, cancel);
     if !local_root.is_dir() {
         if !restore_mode {
             return Err(anyhow!(
@@ -1612,17 +1655,22 @@ where
             }
         }
     }
+    // Backfills replace in place via a full-size `.part` beside the existing
+    // destination, so their peak space need is the full local size too.
     let push_bytes: u64 = if restore_mode {
         0
     } else {
         report
             .to_push
             .iter()
+            .chain(report.backfill_updates.iter())
             .filter_map(|i| i.local_bytes)
             .sum::<u64>()
     };
     if push_bytes > 0 {
-        if let Some(ext_free) = ext_free_bytes {
+        // Fresh reading: the resolve-time snapshot may be stale after the
+        // long verify scan.
+        if let Ok(ext_free) = disk_free_bytes(ext_root) {
             if push_bytes > ext_free {
                 return Err(anyhow!(
                     "Insufficient free space on external drive '{}' ({ext_free} bytes free, {push_bytes} bytes needed).",
@@ -1940,12 +1988,16 @@ where
     // pending counts reflect work already done, then return the error.
     let write_partial_freshness = |msg: &str| {
         let transferred = bytes.load(Ordering::Relaxed);
+        // Remaining = totals − successes (failure counters miss unattempted
+        // items skipped by cancel/disconnect).
         let rem_push = if restore_mode {
             (report.to_push.len() + report.backfill_updates.len()) as i64
         } else {
-            push_failures.load(Ordering::Relaxed) as i64
+            (report.to_push.len() + report.backfill_updates.len()
+                - pushed.load(Ordering::Relaxed)
+                - backfilled.load(Ordering::Relaxed)) as i64
         };
-        let rem_pull = pull_failures.load(Ordering::Relaxed) as i64;
+        let rem_pull = (report.to_pull.len() as i64) - pulled.load(Ordering::Relaxed) as i64;
         let rem_bytes = report.pending_bytes.saturating_sub(transferred);
         let _ = db.update_external_freshness(
             &profile.id,
@@ -2001,30 +2053,40 @@ where
     let mut failed_list = failures.lock().clone();
 
     // Update timestamped marker file inside `ext_root` ONLY when writable, zero
-    // failures, no conflicts, and opted in. Marker errors count as failures.
-    if failed_list.is_empty()
-        && report.conflicts.is_empty()
-        && !restore_mode
-        && profile.write_marker_file
-        && ext_writable
-        && ext_root.is_dir()
-        && check_mount_device_identity(mount_guard).is_ok()
-    {
-        if let Err(e) = update_last_sync_marker_file(ext_root) {
-            failed_list.push((
-                "Last Sync marker".into(),
-                format!("failed to write sync marker: {e:#}"),
-            ));
+    // failures, no conflicts, and opted in. Marker errors count as failures,
+    // as does a failed final identity check (device swapped after the last
+    // explicit check): freshness must not claim synced on a detected swap.
+    match check_mount_device_identity(mount_guard) {
+        Err(e) => {
+            failed_list.push(("External drive identity".into(), e.to_string()));
         }
+        Ok(())
+            if failed_list.is_empty()
+                && report.conflicts.is_empty()
+                && !restore_mode
+                && profile.write_marker_file
+                && ext_writable
+                && ext_root.is_dir() =>
+        {
+            if let Err(e) = update_last_sync_marker_file(ext_root) {
+                failed_list.push((
+                    "Last Sync marker".into(),
+                    format!("failed to write sync marker: {e:#}"),
+                ));
+            }
+        }
+        Ok(()) => {}
     }
     let failed_count = failed_list.len();
 
     let rem_push = if restore_mode {
         (report.to_push.len() + report.backfill_updates.len()) as i64
     } else {
-        push_failures.load(Ordering::Relaxed) as i64
+        (report.to_push.len() + report.backfill_updates.len()
+            - pushed.load(Ordering::Relaxed)
+            - backfilled.load(Ordering::Relaxed)) as i64
     };
-    let rem_pull = pull_failures.load(Ordering::Relaxed) as i64;
+    let rem_pull = (report.to_pull.len() as i64) - pulled.load(Ordering::Relaxed) as i64;
     let transferred = bytes.load(Ordering::Relaxed);
     let rem_bytes: u64 = if restore_mode {
         report
@@ -2092,16 +2154,21 @@ where
 }
 
 fn update_last_sync_marker_file(backup_root: &Path) -> Result<()> {
+    // Create the new marker FIRST: deleting stale markers first would leave
+    // the drive with no marker at all if creation then fails.
+    let stamp = Local::now().format("%Y-%m-%d %H-%M-%S");
+    let marker = backup_root.join(format!("Last Sync - {stamp}.txt"));
+    File::create(&marker)?;
     if let Ok(rd) = std::fs::read_dir(backup_root) {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if is_timestamped_marker_filename(&name) && entry.path().is_file() {
+            if is_timestamped_marker_filename(&name)
+                && entry.path().is_file()
+                && entry.path() != marker
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
-    let stamp = Local::now().format("%Y-%m-%d %H-%M-%S");
-    let marker = backup_root.join(format!("Last Sync - {stamp}.txt"));
-    File::create(marker)?;
     Ok(())
 }

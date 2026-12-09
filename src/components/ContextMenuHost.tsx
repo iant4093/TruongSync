@@ -105,6 +105,11 @@ export const ContextMenuHost: React.FC = () => {
         const selected = editable.value.slice(selStart, selEnd);
         const canEdit = !editable.disabled && !editable.readOnly;
 
+        // Re-read the LIVE selection at click time: the selection may have
+        // changed while the menu was open, and Cut must copy exactly the
+        // text it deletes.
+        const liveSelected = () =>
+          editable.value.slice(editable.selectionStart ?? 0, editable.selectionEnd ?? 0);
         if (canEdit) {
           items.push({
             id: 'cut',
@@ -112,8 +117,9 @@ export const ContextMenuHost: React.FC = () => {
             icon: <Scissors size={13} />,
             disabled: !selected,
             onSelect: async () => {
-              if (!selected) return;
-              await writeClipboard(selected);
+              const text = liveSelected();
+              if (!text) return;
+              await writeClipboard(text);
               insertIntoEditable(editable, '');
             },
           });
@@ -124,7 +130,8 @@ export const ContextMenuHost: React.FC = () => {
           icon: <Copy size={13} />,
           disabled: !selected,
           onSelect: async () => {
-            if (selected) await writeClipboard(selected);
+            const text = liveSelected();
+            if (text) await writeClipboard(text);
           },
         });
         if (canEdit) {

@@ -76,6 +76,31 @@ enum LockKind {
 struct ProfileLockTable {
     active: HashSet<String>,
     followup: HashMap<String, FollowupSpec>,
+    /// Per-key monotonically increasing sequence assigned to each queued
+    /// follow-up merge, and the sequence up to which cancellation suppressed
+    /// follow-ups. Entries queued after a suppression carry a higher sequence
+    /// and must survive the cancelled guard's drop.
+    followup_seq: HashMap<String, u64>,
+    entry_seq: HashMap<String, u64>,
+    suppressed_seq: HashMap<String, u64>,
+}
+
+impl ProfileLockTable {
+    fn queue_followup(&mut self, key: &str, spec: FollowupSpec) {
+        let seq = self.followup_seq.entry(key.to_string()).or_insert(0);
+        *seq += 1;
+        let assigned = *seq;
+        self.followup
+            .entry(key.to_string())
+            .and_modify(|cur| cur.merge(spec))
+            .or_insert(spec);
+        self.entry_seq.insert(key.to_string(), assigned);
+    }
+
+    fn remove_followup(&mut self, key: &str) {
+        self.followup.remove(key);
+        self.entry_seq.remove(key);
+    }
 }
 
 /// RAII guard that guarantees per-profile locks are NEVER leaked on early error or panic,
@@ -91,7 +116,19 @@ pub struct ProfileLockGuard {
 
 impl ProfileLockGuard {
     pub fn suppress_followup_on_cancel(&self) {
-        self.suppress_followup.store(true, Ordering::SeqCst);
+        // Idempotent per guard: a second call (cancel path + exit path) must
+        // not discard follow-ups queued after the first suppression.
+        if self.suppress_followup.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Synchronize with merges/drop under the table lock: discard entries
+        // queued up to now and remember that sequence boundary so the drop
+        // path only discards pre-cancellation entries, never requests queued
+        // after the user cancelled this run.
+        let mut guard = self.table.lock();
+        let boundary = guard.followup_seq.get(&self.key).copied().unwrap_or(0);
+        guard.suppressed_seq.insert(self.key.clone(), boundary);
+        guard.remove_followup(&self.key);
     }
 
     /// Clears a queued `normal_sync` follow-up flag when the caller is about to run a normal
@@ -101,7 +138,7 @@ impl ProfileLockGuard {
         if let Some(spec) = guard.followup.get_mut(&self.key) {
             spec.normal_sync = false;
             if !spec.restore_mode {
-                guard.followup.remove(&self.key);
+                guard.remove_followup(&self.key);
             }
         }
     }
@@ -138,12 +175,18 @@ async fn run_followup_spec(app: AppHandle, pid: String, kind: LockKind, spec: Fo
 
 impl Drop for ProfileLockGuard {
     fn drop(&mut self) {
-        let suppressed = self.suppress_followup.load(Ordering::SeqCst);
         let maybe_spec = {
             let mut guard = self.table.lock();
             guard.active.remove(&self.key);
-            if suppressed {
-                guard.followup.remove(&self.key);
+            // Suppression is epoch-based: only entries queued at or before the
+            // cancellation boundary are discarded. A request queued after the
+            // cancel (higher sequence) belongs to a new run and survives.
+            let suppressed_up_to = guard.suppressed_seq.get(&self.key).copied();
+            let entry_seq = guard.entry_seq.get(&self.key).copied().unwrap_or(0);
+            let pre_cancel_entry = guard.followup.contains_key(&self.key)
+                && suppressed_up_to.is_some_and(|b| entry_seq <= b);
+            if pre_cancel_entry {
+                guard.remove_followup(&self.key);
                 None
             } else {
                 // Peek (do not remove yet): a quiesce at drop time must not
@@ -151,21 +194,19 @@ impl Drop for ProfileLockGuard {
                 guard.followup.get(&self.key).copied()
             }
         };
-        if suppressed {
-            return;
-        }
         if let (Some(spec), Some(app)) = (maybe_spec, self.followup_app.take()) {
             let table = Arc::clone(&self.table);
             let pid = self.key.clone();
             let kind = self.kind;
             tauri::async_runtime::spawn(async move {
-                // Wait out a transient update quiesce (up to ~2 min); abandon
-                // only on permanent shutdown.
-                for _ in 0..240 {
+                // Wait out a transient update quiesce; abandon only on
+                // permanent shutdown. Never fall through to execution while
+                // still quiescing, however long the update takes.
+                loop {
                     let state = app.try_state::<AppState>();
                     match state {
                         Some(st) if st.is_shutting_down() => {
-                            table.lock().followup.remove(&pid);
+                            table.lock().remove_followup(&pid);
                             return;
                         }
                         Some(st) if st.is_quiescing() => {
@@ -177,11 +218,24 @@ impl Drop for ProfileLockGuard {
                 }
                 let taken = {
                     let mut guard = table.lock();
-                    guard.followup.remove(&pid)
+                    let entry = guard.followup.get(&pid).copied();
+                    // Only run the spec actually removed from the table. A
+                    // missing entry means it was cleared (a manual/immediate
+                    // sync consumed it), suppressed, or already taken.
+                    let entry_seq = guard.entry_seq.get(&pid).copied().unwrap_or(0);
+                    let suppressed_up_to = guard.suppressed_seq.get(&pid).copied();
+                    if entry.is_some() && suppressed_up_to.is_some_and(|b| entry_seq <= b) {
+                        guard.remove_followup(&pid);
+                        None
+                    } else {
+                        guard.remove_followup(&pid);
+                        entry
+                    }
                 };
-                if let Some(spec) = taken.or(Some(spec)) {
+                if let Some(spec) = taken {
                     run_followup_spec(app, pid, kind, spec).await;
                 }
+                let _ = spec;
             });
         }
     }
@@ -273,12 +327,23 @@ impl AppState {
     }
 
     /// Single-flight guard for managed `rclone.conf` mutation (import + OAuth).
+    /// Exclusion vs cloud syncs is symmetric and atomic under `cloud_locks`:
+    /// either a cloud lock is already active (conf mutation refused) or
+    /// `conf_busy` is set while holding the table lock so a concurrent
+    /// `try_lock_cloud` observes it and refuses. A snapshot check outside the
+    /// table lock would leave a window where a sync starts and later reads
+    /// the conf mid-replacement.
     pub fn try_lock_conf(&self) -> Option<FlagLockGuard> {
+        let guard = self.cloud_locks.lock();
+        if !guard.active.is_empty() {
+            return None;
+        }
         if self
             .conf_busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
+            drop(guard);
             Some(FlagLockGuard {
                 flag: Arc::clone(&self.conf_busy),
             })
@@ -319,6 +384,33 @@ impl AppState {
             list: Arc::clone(&self.active_write_roots),
             id,
         }
+    }
+
+    /// Atomically checks for overlap against currently registered write roots
+    /// and registers these roots only when there is none. Returns `None` on
+    /// overlap (another writer — import, geotag, or a distinct profile with
+    /// an overlapping/nested local root — owns the tree).
+    pub fn try_register_write_roots(&self, roots: &[PathBuf]) -> Option<WriteRootsGuard> {
+        let id = CANCEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.active_write_roots.lock();
+        let candidates: Vec<PathBuf> = roots
+            .iter()
+            .filter(|r| !r.as_os_str().is_empty())
+            .cloned()
+            .collect();
+        if guard
+            .iter()
+            .any(|(_, active)| candidates.iter().any(|c| paths_overlap(active, c)))
+        {
+            return None;
+        }
+        for r in &candidates {
+            guard.push((id, r.clone()));
+        }
+        Some(WriteRootsGuard {
+            list: Arc::clone(&self.active_write_roots),
+            id,
+        })
     }
 
     pub fn overlaps_active_write_root(&self, root: &Path) -> bool {
@@ -492,17 +584,14 @@ impl AppState {
         followup_if_busy: Option<FollowupSpec>,
     ) -> Option<ProfileLockGuard> {
         let mut guard = self.cloud_locks.lock();
-        if guard.active.contains(profile_id) {
+        if guard.active.contains(profile_id) || self.conf_busy.load(Ordering::SeqCst) {
             if let Some(spec) = followup_if_busy {
-                guard
-                    .followup
-                    .entry(profile_id.to_string())
-                    .and_modify(|cur| cur.merge(spec))
-                    .or_insert(spec);
+                guard.queue_followup(profile_id, spec);
             }
             return None;
         }
         guard.active.insert(profile_id.to_string());
+        guard.suppressed_seq.remove(profile_id);
         Some(ProfileLockGuard {
             table: Arc::clone(&self.cloud_locks),
             kind: LockKind::Cloud,
@@ -521,15 +610,12 @@ impl AppState {
         let mut guard = self.external_locks.lock();
         if guard.active.contains(profile_id) {
             if let Some(spec) = followup_if_busy {
-                guard
-                    .followup
-                    .entry(profile_id.to_string())
-                    .and_modify(|cur| cur.merge(spec))
-                    .or_insert(spec);
+                guard.queue_followup(profile_id, spec);
             }
             return None;
         }
         guard.active.insert(profile_id.to_string());
+        guard.suppressed_seq.remove(profile_id);
         Some(ProfileLockGuard {
             table: Arc::clone(&self.external_locks),
             kind: LockKind::External,
@@ -569,6 +655,23 @@ async fn run_locked_cloud_sync_background_inner(
     let Some(lock_guard) = state.try_lock_cloud(profile_id, Some(app.clone()), followup) else {
         return (false, false);
     };
+    if do_sync && !restore_mode {
+        // This run satisfies any queued normal-sync follow-up; consume it so a
+        // stale waiter can't fire a redundant duplicate pass afterward.
+        lock_guard.clear_pending_normal_sync();
+    }
+    // Atomically claim this profile's local tree: distinct profiles with
+    // overlapping/nested roots (and import/geotag writers) must not run
+    // concurrently against the same tree.
+    let _write_roots_guard = match state.db.get_cloud_profile(profile_id) {
+        Ok(Some(profile)) => {
+            match state.try_register_write_roots(&[PathBuf::from(profile.local_root.trim())]) {
+                Some(g) => g,
+                None => return (false, false),
+            }
+        }
+        _ => return (false, false),
+    };
     let cancel = cancel_reg.token.clone();
     let db = state.db.clone();
     let paths = state.paths.clone();
@@ -582,12 +685,8 @@ async fn run_locked_cloud_sync_background_inner(
         let Ok(Some(profile)) = db.get_cloud_profile(&pid) else {
             return false;
         };
-        if app_clone
-            .try_state::<AppState>()
-            .is_some_and(|st| st.overlaps_active_write_root(Path::new(profile.local_root.trim())))
-        {
-            return false;
-        }
+        // Write-root overlap was atomically claimed at runner entry; a
+        // snapshot re-check here would only see our own registration.
         let settings = match db.load_settings() {
             Ok(s) => s,
             Err(e) => {
@@ -814,7 +913,7 @@ pub async fn run_locked_external_sync_background(
         .0
 }
 
-async fn run_locked_external_sync_background_inner(
+pub(crate) async fn run_locked_external_sync_background_inner(
     app: &AppHandle,
     profile_id: &str,
     do_sync: bool,
@@ -830,6 +929,24 @@ async fn run_locked_external_sync_background_inner(
     let Some(lock_guard) = state.try_lock_external(profile_id, Some(app.clone()), followup) else {
         return (false, false);
     };
+    if do_sync && !restore_mode {
+        lock_guard.clear_pending_normal_sync();
+    }
+    let _write_roots_guard = match state.db.get_external_profile(profile_id) {
+        Ok(Some(profile)) => {
+            let mut roots = vec![PathBuf::from(profile.local_root.trim())];
+            if let Some((_, ext_root)) =
+                truongsync_sync::external::resolve_external_target(&profile)
+            {
+                roots.push(ext_root);
+            }
+            match state.try_register_write_roots(&roots) {
+                Some(g) => g,
+                None => return (false, false),
+            }
+        }
+        _ => return (false, false),
+    };
     let cancel = cancel_reg.token.clone();
     let db = state.db.clone();
     let pid = profile_id.to_string();
@@ -842,12 +959,7 @@ async fn run_locked_external_sync_background_inner(
         let Ok(Some(profile)) = db.get_external_profile(&pid) else {
             return false;
         };
-        if app_clone
-            .try_state::<AppState>()
-            .is_some_and(|st| st.overlaps_active_write_root(Path::new(profile.local_root.trim())))
-        {
-            return false;
-        }
+        // Write-root overlap was atomically claimed at runner entry.
         let settings = match db.load_settings() {
             Ok(s) => s,
             Err(e) => {
@@ -1073,11 +1185,35 @@ fn validate_local_root_str(root: &str) -> Result<(), String> {
             Component::ParentDir => {
                 return Err("Local folder root must not contain '..' segments.".into())
             }
-            Component::Normal(_) => normals += 1,
+            Component::Normal(seg) => {
+                // A final all-dots segment ("...") resolves to the parent on
+                // Windows and would disguise the drive root.
+                let s = seg.to_string_lossy();
+                if !s.trim().is_empty() && s.trim().chars().all(|c| c == '.') {
+                    return Err(
+                        "Local folder root must be a folder inside the drive, not the drive root itself."
+                            .into(),
+                    );
+                }
+                normals += 1;
+            }
             _ => {}
         }
     }
     if normals == 0 {
+        return Err(
+            "Local folder root must be a folder inside the drive, not the drive root itself."
+                .into(),
+        );
+    }
+    // Symlink/junction/mount-point roots that resolve to a volume root must
+    // be rejected too: the same check on the resolved path.
+    let resolved = canonical_or_norm(p);
+    let resolved_normals = resolved
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    if resolved_normals == 0 {
         return Err(
             "Local folder root must be a folder inside the drive, not the drive root itself."
                 .into(),
@@ -1216,6 +1352,14 @@ fn canonical_or_norm(p: &Path) -> PathBuf {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
+                // Resolve `..` against the OS target when the accumulated
+                // path exists (junction targets change the parent), else pop
+                // lexically for not-yet-created segments.
+                if lex.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(&lex) {
+                        lex = canon;
+                    }
+                }
                 lex.pop();
             }
             other => lex.push(other.as_os_str()),
@@ -1253,6 +1397,25 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     let cb = canonical_or_norm(b);
     if ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca) {
         return true;
+    }
+    // Unicode case-folded prefix fallback for not-yet-created paths whose
+    // casing differs beyond ASCII (exact `starts_with` is case-sensitive).
+    // Skipped on Linux, where case-distinct directories are genuinely
+    // different trees.
+    if !cfg!(target_os = "linux") {
+        fn folded_components(p: &Path) -> Vec<String> {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect()
+        }
+        fn is_folded_prefix(short: &[String], long: &[String]) -> bool {
+            short.len() <= long.len() && short.iter().zip(long.iter()).all(|(a, b)| a == b)
+        }
+        let fa = folded_components(&ca);
+        let fb = folded_components(&cb);
+        if is_folded_prefix(&fa, &fb) || is_folded_prefix(&fb, &fa) {
+            return true;
+        }
     }
     truongsync_db::models::relative_normalized(&ca, &cb).is_some()
         || truongsync_db::models::relative_normalized(&cb, &ca).is_some()
@@ -2086,27 +2249,11 @@ pub async fn run_import_pipeline(
             held_ext_locks.clear();
         }
 
-        // Optional safe eject only if plan was non-empty, zero import failures, and dest_root is on a different volume
-        let mut ejected = false;
-        let same_mount =
-            same_volume_mount(Path::new(req.source_root.trim()), Path::new(req.dest_root.trim()));
-        if req.eject_after
-            && !plan.is_empty()
-            && !same_mount
-            && import_res.files_failed == 0
-            && !cancel.is_cancelled()
-        {
-            match eject_volume(Path::new(&req.source_root)) {
-                Ok(()) => {
-                    ejected = true;
-                    notes.push("SD card safely ejected.".into());
-                }
-                Err(e) => {
-                    stage_errors += 1;
-                    notes.push(format!("Safe eject skipped: {e}"));
-                }
-            }
-        }
+        // Locks actually used by Stage 3/4 iterations are retained here and
+        // dropped with the rest at pipeline end, so a queued follow-up for a
+        // selected profile cannot start mid-pipeline and race later stages.
+        let mut retained_locks: Vec<ProfileLockGuard> = Vec::new();
+        let mut followup_queued = false;
 
         // Stage 3: Google Drive Sync (reuses held overlapping lock or acquires per-profile RAII lock!)
         let mut cloud_synced = 0usize;
@@ -2125,7 +2272,7 @@ pub async fn run_import_pipeline(
                         ) {
                             Some(g) => g,
                             None => {
-                                stage_errors += 1;
+                                followup_queued = true;
                                 notes.push(
                                     "Google Drive sync for profile already running; queued automatic follow-up pass."
                                         .to_string(),
@@ -2231,8 +2378,10 @@ pub async fn run_import_pipeline(
                     }
                     if cancel.is_cancelled() {
                         lock.suppress_followup_on_cancel();
+                        retained_locks.push(lock);
                         break;
                     }
+                    retained_locks.push(lock);
                 }
             }
         } else if import_res.files_failed > 0 && !req.cloud_profile_ids.is_empty() {
@@ -2264,7 +2413,7 @@ pub async fn run_import_pipeline(
                         ) {
                             Some(g) => g,
                             None => {
-                                stage_errors += 1;
+                                followup_queued = true;
                                 notes.push(
                                     "External drive sync already running; queued automatic follow-up pass."
                                         .to_string(),
@@ -2282,6 +2431,7 @@ pub async fn run_import_pipeline(
                                 "External drive '{}' not connected; skipped.",
                                 profile.name
                             ));
+                            retained_locks.push(lock);
                             continue;
                         }
                         lock.clear_pending_normal_sync();
@@ -2371,8 +2521,10 @@ pub async fn run_import_pipeline(
                     }
                     if cancel.is_cancelled() {
                         lock.suppress_followup_on_cancel();
+                        retained_locks.push(lock);
                         break;
                     }
+                    retained_locks.push(lock);
                 }
             }
         } else if !cancel.is_cancelled() && !req.external_profile_ids.is_empty() {
@@ -2389,6 +2541,54 @@ pub async fn run_import_pipeline(
             }
         }
 
+        // Optional safe eject AFTER geotag/backup stages: only when the plan
+        // was non-empty, zero import failures, geotagging succeeded, no
+        // backup follow-up is queued, and dest_root is on a different volume.
+        // Ejecting earlier could leave untagged dest copies as the only copy
+        // (copy mode) or race a queued follow-up still reading the card tree.
+        let mut ejected = false;
+        let mut eject_attempted = false;
+        let same_mount =
+            same_volume_mount(Path::new(req.source_root.trim()), Path::new(req.dest_root.trim()));
+        if req.eject_after
+            && !plan.is_empty()
+            && !same_mount
+            && import_res.files_failed == 0
+            && !geotag_failed
+            && !followup_queued
+            && !cancel.is_cancelled()
+        {
+            eject_attempted = true;
+            match eject_volume(Path::new(&req.source_root)) {
+                Ok(()) => {
+                    ejected = true;
+                    notes.push("SD card safely ejected.".into());
+                }
+                Err(e) => {
+                    stage_errors += 1;
+                    notes.push(format!("Safe eject skipped: {e}"));
+                }
+            }
+        }
+        if req.eject_after && !eject_attempted && !cancel.is_cancelled() {
+            let reason = if plan.is_empty() {
+                "the import plan was empty"
+            } else if same_mount {
+                "the destination is on the same card/volume"
+            } else if import_res.files_failed > 0 {
+                "one or more transfers failed (files remain on the card)"
+            } else if geotag_failed {
+                "GPS tagging failed"
+            } else if followup_queued {
+                "a backup follow-up pass is queued"
+            } else {
+                "conditions were not met"
+            };
+            notes.push(format!(
+                "SD card was not ejected automatically: {reason}."
+            ));
+        }
+
         if cancel.is_cancelled() || import_res.files_failed > 0 || geotag_failed {
             for g in held_cloud_locks.values() {
                 g.suppress_followup_on_cancel();
@@ -2399,6 +2599,7 @@ pub async fn run_import_pipeline(
         }
         drop(held_cloud_locks);
         drop(held_ext_locks);
+        drop(retained_locks);
 
         let was_cancelled = cancel.is_cancelled();
         let summary = PipelineSummary {
@@ -2420,7 +2621,7 @@ pub async fn run_import_pipeline(
         } else {
             "succeeded"
         };
-        db.finish_job(
+        if let Err(e) = db.finish_job(
             &job_id,
             status,
             import_res.files_moved as i64,
@@ -2429,7 +2630,11 @@ pub async fn run_import_pipeline(
             import_res.bytes_transferred as i64,
             serde_json::to_string(&summary).ok().as_deref(),
             None,
-        )?;
+        ) {
+            // The import/geotag/backups completed; a bookkeeping failure must
+            // not discard the summary or report a generic import failure.
+            tracing::error!(error = %e, "pipeline: finish_job failed");
+        }
         let _ = app.emit("profiles-updated", ());
         let _ = app.emit("jobs-updated", Some(job_id.clone()));
         Ok(summary)
@@ -2840,7 +3045,9 @@ pub async fn verify_cloud_cmd(
         .get_cloud_profile(&profile_id)
         .map_err(map_err)?
         .ok_or_else(|| "Cloud profile not found".to_string())?;
-    if state.overlaps_active_write_root(Path::new(profile.local_root.trim())) {
+    let Some(_write_roots_guard) =
+        state.try_register_write_roots(&[PathBuf::from(profile.local_root.trim())])
+    else {
         if cancel_reg.token.is_cancelled() {
             lock_guard.suppress_followup_on_cancel();
         }
@@ -2848,9 +3055,7 @@ pub async fn verify_cloud_cmd(
             "Cannot verify this Google Drive profile while an active Import or Geotag job is modifying its folder."
                 .into(),
         );
-    }
-    let _write_roots_guard =
-        state.register_write_roots(&[PathBuf::from(profile.local_root.trim())]);
+    };
     let db = state.db.clone();
     let conf = state.paths.rclone_config_path.clone();
     let cancel = cancel_reg.token.clone();
@@ -2905,7 +3110,9 @@ pub async fn sync_cloud_cmd(
         .get_cloud_profile(&profile_id)
         .map_err(map_err)?
         .ok_or_else(|| "Cloud profile not found".to_string())?;
-    if state.overlaps_active_write_root(Path::new(profile.local_root.trim())) {
+    let Some(_write_roots_guard) =
+        state.try_register_write_roots(&[PathBuf::from(profile.local_root.trim())])
+    else {
         if cancel_reg.token.is_cancelled() {
             lock_guard.suppress_followup_on_cancel();
         }
@@ -2913,9 +3120,7 @@ pub async fn sync_cloud_cmd(
             "Cannot sync this Google Drive profile while an active Import or Geotag job is modifying its folder."
                 .into(),
         );
-    }
-    let _write_roots_guard =
-        state.register_write_roots(&[PathBuf::from(profile.local_root.trim())]);
+    };
     let db = state.db.clone();
     let conf = state.paths.rclone_config_path.clone();
     let cancel = cancel_reg.token.clone();
@@ -3134,7 +3339,12 @@ pub async fn verify_external_cmd(
         .get_external_profile(&profile_id)
         .map_err(map_err)?
         .ok_or_else(|| "External drive profile not found".to_string())?;
-    if state.overlaps_active_write_root(Path::new(profile.local_root.trim())) {
+    let settings = state.db.load_settings().map_err(map_err)?;
+    let mut write_roots = vec![PathBuf::from(profile.local_root.trim())];
+    if let Some((_, ext_root)) = truongsync_sync::external::resolve_external_target(&profile) {
+        write_roots.push(ext_root);
+    }
+    let Some(_write_roots_guard) = state.try_register_write_roots(&write_roots) else {
         if cancel_reg.token.is_cancelled() {
             lock_guard.suppress_followup_on_cancel();
         }
@@ -3142,13 +3352,7 @@ pub async fn verify_external_cmd(
             "Cannot access this external backup profile while an active Import or Geotag job is modifying its folder."
                 .into(),
         );
-    }
-    let settings = state.db.load_settings().map_err(map_err)?;
-    let mut write_roots = vec![PathBuf::from(profile.local_root.trim())];
-    if let Some((_, ext_root)) = truongsync_sync::external::resolve_external_target(&profile) {
-        write_roots.push(ext_root);
-    }
-    let _write_roots_guard = state.register_write_roots(&write_roots);
+    };
     let db = state.db.clone();
     let cancel = cancel_reg.token.clone();
     let join_result = tokio::task::spawn_blocking(move || {
@@ -3193,15 +3397,6 @@ pub async fn sync_external_cmd(
         .get_external_profile(&profile_id)
         .map_err(map_err)?
         .ok_or_else(|| "External drive profile not found".to_string())?;
-    if state.overlaps_active_write_root(Path::new(profile.local_root.trim())) {
-        if cancel_reg.token.is_cancelled() {
-            lock_guard.suppress_followup_on_cancel();
-        }
-        return Err(
-            "Cannot access this external backup profile while an active Import or Geotag job is modifying its folder."
-                .into(),
-        );
-    }
     if truongsync_sync::external::resolve_external_target(&profile).is_none() {
         if cancel_reg.token.is_cancelled() {
             lock_guard.suppress_followup_on_cancel();
@@ -3215,7 +3410,15 @@ pub async fn sync_external_cmd(
     if let Some((_, ext_root)) = truongsync_sync::external::resolve_external_target(&profile) {
         write_roots.push(ext_root);
     }
-    let _write_roots_guard = state.register_write_roots(&write_roots);
+    let Some(_write_roots_guard) = state.try_register_write_roots(&write_roots) else {
+        if cancel_reg.token.is_cancelled() {
+            lock_guard.suppress_followup_on_cancel();
+        }
+        return Err(
+            "Cannot access this external backup profile while an active Import or Geotag job is modifying its folder."
+                .into(),
+        );
+    };
     let db = state.db.clone();
     let cancel = cancel_reg.token.clone();
 

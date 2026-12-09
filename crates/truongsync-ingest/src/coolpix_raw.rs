@@ -515,7 +515,9 @@ impl<'a> TiffReader<'a> {
             return None;
         }
         if d < 0 {
-            Some((n.saturating_neg(), d.saturating_neg()))
+            // checked_neg: saturating_neg would leave i32::MIN un-negated and
+            // silently flip the sign of the value.
+            Some((n.checked_neg()?, d.checked_neg()?))
         } else {
             Some((n, d))
         }
@@ -652,11 +654,28 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
         let rat_le = |r: (u32, u32), max: u32| (r.0 as u64) <= (max as u64) * (r.1 as u64);
         let rat_lt = |r: (u32, u32), max: u32| (r.0 as u64) < (max as u64) * (r.1 as u64);
         let dms_valid = |t: &[(u32, u32); 3], max_deg: u32| {
-            rat_le(t[0], max_deg) && rat_lt(t[1], 60) && rat_lt(t[2], 60)
+            if !(rat_le(t[0], max_deg) && rat_lt(t[1], 60) && rat_lt(t[2], 60)) {
+                return false;
+            }
+            // Total DMS must not exceed the axis limit (e.g. 90°59′ is not a
+            // latitude). Cross-multiplied integer compare in u128:
+            // deg + min/60 + sec/3600 <= max_deg.
+            let (n0, d0) = (t[0].0 as u128, t[0].1 as u128);
+            let (n1, d1) = (t[1].0 as u128, t[1].1 as u128);
+            let (n2, d2) = (t[2].0 as u128, t[2].1 as u128);
+            if d0 == 0 || d1 == 0 || d2 == 0 {
+                return false;
+            }
+            let common = 3600u128 * d0 * d1 * d2;
+            let total = n0 * 3600 * d1 * d2 + n1 * 60 * d0 * d2 + n2 * d0 * d1;
+            total <= max_deg as u128 * common
         };
         let all_zero = |t: &[(u32, u32); 3]| t.iter().all(|(n, _)| *n == 0);
         if let (Some(lat_ref), Some(lat), Some(lon_ref), Some(lon)) = (lat_ref, lat, lon_ref, lon) {
-            if !all_zero(&lat) && !all_zero(&lon) && dms_valid(&lat, 90) && dms_valid(&lon, 180) {
+            // Zero-fix = BOTH axes zero (dummy indoor IFD). A genuine fix on
+            // the equator (lat all-zero) or prime meridian (lon all-zero)
+            // with the other axis non-zero is valid.
+            if !(all_zero(&lat) && all_zero(&lon)) && dms_valid(&lat, 90) && dms_valid(&lon, 180) {
                 let time_stamp =
                     time_stamp.filter(|t| rat_le(t[0], 23) && rat_lt(t[1], 60) && rat_lt(t[2], 60));
                 let img_dir = img_dir.filter(|r| rat_lt(*r, 360));
@@ -1035,15 +1054,28 @@ fn build_gps_subifd_entries(gps: &CompanionGpsMeta) -> Vec<(u16, u16, Vec<u8>)> 
 }
 
 /// Builds the complete TIFF/DNG 1.4 header bytes (TIFF header + IFD0 + optional ExifIFD + optional GPSIFD + alignment padding).
+/// Dimensions are re-validated here (same S9300 cap as the footer parser) so
+/// direct pub-API callers cannot overflow the u32 strip byte counts.
 pub fn build_dng_header(
     info: &CoolpixRawInfo,
     max_px: u16,
     exif: &CompanionExifMeta,
     as_shot_neutral: (f64, f64, f64),
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let w = info.size_x as u32;
     let h = info.size_y as u32;
-    let raw_byte_len = w * h * 2;
+    let pixels = (w as u64)
+        .checked_mul(h as u64)
+        .ok_or_else(|| anyhow!("Coolpix dimensions overflow"))?;
+    if w == 0 || h == 0 || pixels > 4080u64 * 3236 {
+        anyhow::bail!("Coolpix dimensions {w}x{h} outside supported S9300 range");
+    }
+    let raw_byte_len = u32::try_from(
+        pixels
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("Coolpix strip size overflow"))?,
+    )
+    .map_err(|_| anyhow!("Coolpix strip size exceeds u32 range"))?;
     let white_level = DEFAULT_WHITE_LEVEL.max(max_px as u32);
     let orientation = exif.orientation.unwrap_or(1);
     let dt_bytes = exif.date_time.as_deref().map(ascii_nul);
@@ -1223,7 +1255,7 @@ pub fn build_dng_header(
         header.extend_from_slice(&gps_block);
     }
     header.resize(strip_offset as usize, 0);
-    header
+    Ok(header)
 }
 
 pub struct ConvertedDngStats {
@@ -1308,7 +1340,7 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
         jpg_bytes.as_deref(),
     );
 
-    let header = build_dng_header(&info, max_px, &exif_meta, as_shot_neutral);
+    let header = build_dng_header(&info, max_px, &exif_meta, as_shot_neutral)?;
 
     let mut bw = BufWriter::with_capacity(2 * 1024 * 1024, writer);
     let mut hasher = blake3::Hasher::new();
@@ -1480,7 +1512,7 @@ mod tests {
                 date_stamp: Some("2025:07:04".into()),
             }),
         };
-        let header = build_dng_header(&info, 3500, &exif_meta, (0.65, 1.0, 0.45));
+        let header = build_dng_header(&info, 3500, &exif_meta, (0.65, 1.0, 0.45)).unwrap();
         let mut dng_bytes = header;
         dng_bytes.resize(dng_bytes.len() + (32 * 24 * 2), 0);
 

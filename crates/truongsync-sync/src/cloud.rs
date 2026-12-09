@@ -123,8 +123,10 @@ fn probe_rclone_version(bin: &Path) -> Option<String> {
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
+        // Cap the drain: a broken/shim candidate spewing output must not grow
+        // memory unboundedly inside the probe window.
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -134,10 +136,22 @@ fn probe_rclone_version(bin: &Path) -> Option<String> {
                 if !status.success() {
                     return None;
                 }
-                let buf = rx.recv_timeout(Duration::from_millis(500)).ok()?;
+                // Drain what the reader captured within the same deadline
+                // (a fixed short recv could false-negative a slow pipe).
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let buf = rx.recv_timeout(remaining).ok()?;
                 let text = String::from_utf8_lossy(&buf);
-                let first = text.lines().next()?.trim().to_string();
-                return (!first.is_empty()).then_some(first);
+                // Real `rclone version` first non-empty line is `rclone vX.Y.Z`;
+                // anything else is not rclone regardless of exit 0.
+                let first = text
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())?
+                    .to_string();
+                let is_rclone_version = first
+                    .strip_prefix("rclone v")
+                    .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()));
+                return is_rclone_version.then_some(first);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -156,36 +170,47 @@ fn probe_rclone_version(bin: &Path) -> Option<String> {
     }
 }
 
-/// Locates `rclone` binary across user override, bundled resources, Homebrew, and PATH.
-pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
+/// All rclone candidates in preference order. An explicit override is
+/// authoritative: when set but invalid, the list is empty (no silent fallback
+/// to a different binary than the user configured).
+fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     if let Some(p) = override_path.filter(|s| !s.trim().is_empty()) {
-        // Explicit override is authoritative: an invalid one must not silently
-        // fall through to a different binary than the user configured.
         let pb = PathBuf::from(p.trim());
         if pb.is_absolute() && pb.is_file() {
-            return Some((pb, false));
+            return vec![(pb, false)];
         }
-        return None;
+        return Vec::new();
     }
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    let push = |cand: PathBuf, bundled: bool, out: &mut Vec<(PathBuf, bool)>| {
+        if !cand.is_file() {
+            return;
+        }
+        let key = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if out.iter().any(|(existing, _)| {
+            std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == key
+        }) {
+            return;
+        }
+        out.push((cand, bundled));
+    };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             #[cfg(windows)]
-            let candidates = [
+            let bundled_candidates = [
                 dir.join("rclone/rclone.exe"),
                 dir.join("resources/rclone/rclone.exe"),
                 dir.join("rclone.exe"),
             ];
             #[cfg(not(windows))]
-            let candidates = [
+            let bundled_candidates = [
                 dir.join("../Resources/rclone/rclone"),
                 dir.join("resources/rclone/rclone"),
                 dir.join("rclone/rclone"),
                 dir.join("rclone"),
             ];
-            for c in candidates {
-                if c.is_file() {
-                    return Some((c, true));
-                }
+            for c in bundled_candidates {
+                push(c, true, &mut out);
             }
         }
     }
@@ -198,12 +223,9 @@ pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBu
     #[cfg(windows)]
     let common = [r"C:\Program Files\rclone\rclone.exe"];
     for c in common {
-        let pb = PathBuf::from(c);
-        if pb.is_file() {
-            return Some((pb, false));
-        }
+        push(PathBuf::from(c), false, &mut out);
     }
-    // PATH fallback: return an ABSOLUTE candidate (never a bare name, which
+    // PATH fallback: absolute candidates only (never a bare name, which
     // Windows would resolve via app-dir/CWD search before PATH).
     let name = if cfg!(windows) {
         "rclone.exe"
@@ -211,22 +233,33 @@ pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBu
         "rclone"
     };
     if let Ok(path_var) = std::env::var("PATH") {
-        let mut probed = 0;
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(name);
-            if !cand.is_file() {
-                continue;
-            }
-            probed += 1;
-            if probe_rclone_version(&cand).is_some() {
-                return Some((cand, false));
-            }
-            if probed >= 3 {
-                break;
-            }
+            push(dir.join(name), false, &mut out);
         }
     }
-    None
+    out
+}
+
+/// Locates `rclone` binary across user override, bundled resources, Homebrew,
+/// and PATH. Without an override, candidates are probed in order and the
+/// first that answers `rclone version` wins, so a broken bundled/common
+/// binary cannot shadow a working PATH install. With no candidate passing,
+/// the first existing candidate is returned for diagnostics.
+pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
+    let candidates = rclone_candidates(override_path);
+    if override_path.is_some_and(|s| !s.trim().is_empty()) {
+        return candidates.into_iter().next();
+    }
+    let mut first_existing: Option<(PathBuf, bool)> = None;
+    for cand in candidates {
+        if first_existing.is_none() {
+            first_existing = Some(cand.clone());
+        }
+        if probe_rclone_version(&cand.0).is_some() {
+            return Some(cand);
+        }
+    }
+    first_existing
 }
 
 pub fn resolve_rclone_binary(override_path: Option<&str>) -> Option<PathBuf> {
@@ -234,20 +267,38 @@ pub fn resolve_rclone_binary(override_path: Option<&str>) -> Option<PathBuf> {
 }
 
 pub fn check_rclone(override_path: Option<&str>) -> ToolAvailability {
-    let Some((bin, bundled)) = resolve_rclone_with_origin(override_path) else {
-        return ToolAvailability {
+    let candidates = rclone_candidates(override_path);
+    let override_active = override_path.is_some_and(|s| !s.trim().is_empty());
+    let mut diagnosed: Option<(PathBuf, bool)> = None;
+    for (bin, bundled) in &candidates {
+        if diagnosed.is_none() {
+            diagnosed = Some((bin.clone(), *bundled));
+        }
+        if let Some(ver) = probe_rclone_version(bin) {
+            return ToolAvailability {
+                available: true,
+                bundled: *bundled,
+                path: Some(bin.to_string_lossy().to_string()),
+                version: Some(ver),
+            };
+        }
+        if override_active {
+            break; // explicit override is authoritative
+        }
+    }
+    match diagnosed {
+        Some((bin, bundled)) => ToolAvailability {
+            available: false,
+            bundled,
+            path: Some(bin.to_string_lossy().to_string()),
+            version: None,
+        },
+        None => ToolAvailability {
             available: false,
             bundled: false,
             path: None,
             version: None,
-        };
-    };
-    let ver = probe_rclone_version(&bin);
-    ToolAvailability {
-        available: ver.is_some(),
-        bundled,
-        path: Some(bin.to_string_lossy().to_string()),
-        version: ver,
+        },
     }
 }
 
@@ -304,6 +355,19 @@ fn run_rclone_cancellable_with_timeout(
     let started = Instant::now();
     let mut poll_ms = 5u64;
     let status = loop {
+        // Reap first: a child that already exited successfully in the final
+        // poll interval must not be discarded as a timeout/cancel.
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(e).context("failed to poll rclone process status");
+            }
+        }
         if cancel.is_cancelled() {
             let _ = child.kill();
             let _ = child.wait();
@@ -320,17 +384,12 @@ fn run_rclone_cancellable_with_timeout(
                 return Err(anyhow!("Operation timed out waiting for browser/rclone."));
             }
         }
-        match child.try_wait()? {
-            Some(st) => break st,
-            None => {
-                std::thread::sleep(Duration::from_millis(poll_ms));
-                poll_ms = match poll_ms {
-                    5 => 15,
-                    15 => 50,
-                    _ => 150,
-                };
-            }
-        }
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = match poll_ms {
+            5 => 15,
+            15 => 50,
+            _ => 150,
+        };
     };
 
     let stdout = out_handle.join().unwrap_or_default();
@@ -460,6 +519,20 @@ where
 
             let mut poll_ms = 10u64;
             let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => {}
+                    Err(e) => {
+                        // Kill before propagating: inside thread::scope the
+                        // drainers cannot finish (and cancel stops being
+                        // polled) while the child owns the pipes.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        return Err(e).context("failed to poll rclone process status");
+                    }
+                }
                 if cancel.is_cancelled() {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -467,17 +540,12 @@ where
                     let _ = err_handle.join();
                     return Err(anyhow!("Sync cancelled."));
                 }
-                match child.try_wait()? {
-                    Some(st) => break st,
-                    None => {
-                        std::thread::sleep(Duration::from_millis(poll_ms));
-                        poll_ms = match poll_ms {
-                            10 => 25,
-                            25 => 75,
-                            _ => 150,
-                        };
-                    }
-                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = match poll_ms {
+                    10 => 25,
+                    25 => 75,
+                    _ => 150,
+                };
             };
 
             let stdout = out_handle.join().unwrap_or_default();
@@ -1985,9 +2053,17 @@ fn cleanup_cancelled_cloud_parts(local_root: &Path, paths: &[String]) {
                 continue;
             }
             let matches_any = leaves.iter().any(|leaf| {
-                name == format!("{leaf}.truongsync.part")
-                    || (name.starts_with(leaf.as_str())
-                        && name.as_bytes().get(leaf.len()) == Some(&b'.'))
+                let Some(rest) = name.strip_prefix(leaf.as_str()) else {
+                    return false;
+                };
+                // Exact forms only: `<leaf>.truongsync.part` or rclone's
+                // `<leaf>.<rand8>.truongsync.part` — never a sibling's
+                // `<leaf>.<anything>.truongsync.part` partial.
+                rest == ".truongsync.part"
+                    || (rest.len() == 1 + 8 + ".truongsync.part".len()
+                        && rest.starts_with('.')
+                        && rest.ends_with(".truongsync.part")
+                        && rest[1..9].bytes().all(|b| b.is_ascii_alphanumeric()))
             });
             if matches_any {
                 let _ = std::fs::remove_file(entry.path());
@@ -2170,8 +2246,38 @@ where
                 report_bf_done();
                 return;
             };
-            // Re-verify local file still matches expected post_md5 (local TOCTOU guard)
-            let cur_md5 = match compute_file_md5_with_buf(&loc_meta.abs_path, md5_buf) {
+            // Snapshot the source to a private temp file and verify the
+            // SNAPSHOT hashes to post_md5. rclone re-opens the source path at
+            // upload time, so hashing the live path leaves a TOCTOU window
+            // (file swapped — e.g. for a symlink — between hash and copyto
+            // would upload the new bytes over the remote pre-tag image).
+            // Uploading the snapshot makes later source swaps irrelevant; a
+            // swap during snapshot copy yields a hash mismatch and a skip.
+            let snapshot = match NamedTempFile::new_in(local_root) {
+                Ok(f) => f,
+                Err(e) => {
+                    bf_fail.fetch_add(1, Ordering::Relaxed);
+                    bf_notes.lock().push(format!(
+                        "Skipped GPS backfill for {}: could not create snapshot temp file ({e})",
+                        item.rel_path
+                    ));
+                    report_bf_done();
+                    return;
+                }
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Err(e) = std::fs::copy(&loc_meta.abs_path, snapshot.path()) {
+                bf_fail.fetch_add(1, Ordering::Relaxed);
+                bf_notes.lock().push(format!(
+                    "Skipped GPS backfill for {}: failed to snapshot local file ({e})",
+                    item.rel_path
+                ));
+                report_bf_done();
+                return;
+            }
+            let cur_md5 = match compute_file_md5_with_buf(snapshot.path(), md5_buf) {
                 Ok(h) if h.eq_ignore_ascii_case(post_md5) => h,
                 Ok(_) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
@@ -2242,7 +2348,7 @@ where
             if let Some(ref bw) = bf_bwlimit {
                 cmd.args(["--bwlimit", bw]);
             }
-            cmd.arg("--").arg(&loc_meta.abs_path).arg(&remote_file);
+            cmd.arg("--").arg(snapshot.path()).arg(&remote_file);
             let out = match run_rclone_cancellable(cmd, cancel) {
                 Ok(o) => o,
                 Err(_) if cancel.is_cancelled() => return,
@@ -2258,7 +2364,12 @@ where
             };
             if out.success {
                 // Post-upload verification: only consume the intent when the
-                // remote now provably holds post_md5 (TOCTOU-safe).
+                // remote now provably holds post_md5. Residual race (known,
+                // accepted): rclone copyto has no conditional-write primitive,
+                // so a remote edit landing between the pre-upload recheck and
+                // our commit would be overwritten and then verify as ours.
+                // Closing that needs a Drive API generation-conditional
+                // update; the recheck immediately above bounds the window.
                 let verified = matches!(
                     fetch_single_remote_md5(&bin, managed_conf, &remote_file, cancel),
                     Ok(Some(live)) if live.eq_ignore_ascii_case(post_md5)
@@ -2371,6 +2482,7 @@ where
         let mut batch_dl: Vec<(&SyncDiffItem, &str)> = Vec::new();
         let mut single_dl: Vec<(&SyncDiffItem, &str)> = Vec::new();
         let mut safe_dl_items: Vec<&SyncDiffItem> = Vec::new();
+        let mut blocked_dl: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut all_dl_raws: Vec<String> = Vec::new();
         for item in &download_list {
             let raw = ctx
@@ -2381,6 +2493,7 @@ where
             let target_local = join_rel_path(local_root, raw);
             if let Err(err) = ensure_no_symlink_ancestors(local_root, &target_local) {
                 download_failed += 1;
+                failed_dl_bytes.fetch_add(item.remote_bytes.unwrap_or(0), Ordering::Relaxed);
                 notes.push(format!("Blocked unsafe download {}: {err}", item.rel_path));
                 continue;
             }
@@ -2480,6 +2593,10 @@ where
             let lfile = join_rel_path(local_root, raw);
             if let Err(err) = ensure_no_symlink_ancestors(local_root, &lfile) {
                 download_failed += 1;
+                failed_dl_bytes.fetch_add(item.remote_bytes.unwrap_or(0), Ordering::Relaxed);
+                // Already counted here; the verification loop below must not
+                // count this item a second time.
+                blocked_dl.insert(item.rel_path.clone());
                 notes.push(format!("Blocked unsafe download {}: {err}", item.rel_path));
                 continue;
             }
@@ -2517,6 +2634,9 @@ where
         // acceptance never seals wrong bytes as synced).
         let mut dl_entries = Vec::new();
         for item in &safe_dl_items {
+            if blocked_dl.contains(&item.rel_path) {
+                continue;
+            }
             if cancel.is_cancelled() {
                 if !dl_entries.is_empty() {
                     let _ = db.upsert_manifest_entries(&dl_entries);
@@ -2603,6 +2723,14 @@ where
                 ));
                 download_failed += dl_entries.len();
                 downloaded_count = downloaded_count.saturating_sub(dl_entries.len());
+                // Roll byte accounting back (mirrors the upload side) so
+                // remaining-bytes stays consistent until the next sync.
+                let lost_bytes: u64 = dl_entries
+                    .iter()
+                    .map(|en| en.size_bytes.max(0) as u64)
+                    .sum();
+                transferred_bytes.fetch_sub(lost_bytes, Ordering::Relaxed);
+                failed_dl_bytes.fetch_add(lost_bytes, Ordering::Relaxed);
             }
         }
     }
@@ -2642,7 +2770,16 @@ where
             // Re-stat immediately before upload: scan-time size/mtime must not
             // be recorded for bytes that changed (or vanished) since the scan.
             match std::fs::metadata(&loc_meta.abs_path) {
-                Ok(m) if m.is_file() && m.len() == loc_meta.size => {}
+                Ok(m)
+                    if m.is_file()
+                        && m.len() == loc_meta.size
+                        && (loc_meta.mtime_unix <= 0
+                            || m.modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(-1)
+                                == loc_meta.mtime_unix) => {}
                 Ok(m) => {
                     upload_failed += 1;
                     notes.push(format!(
@@ -2750,7 +2887,19 @@ where
                     if exists {
                         for (item, loc_meta) in &batch_ul {
                             if let Some(rm) = rmap.get(&item.rel_path) {
-                                if rm.size == loc_meta.size {
+                                // Size alone is not proof: a same-size remote
+                                // appearing between scan and batch copy (batch
+                                // then fails --immutable, but size still
+                                // matches) must not be sealed as synced.
+                                // Require remote MD5 == local MD5 (fail closed
+                                // when either is unavailable), as downloads do.
+                                let md5_match = rm.size == loc_meta.size
+                                    && rm.md5.as_deref().is_some_and(|expected| {
+                                        compute_file_md5(&loc_meta.abs_path).is_ok_and(|actual| {
+                                            actual.eq_ignore_ascii_case(expected)
+                                        })
+                                    });
+                                if md5_match {
                                     verified_bytes += loc_meta.size;
                                     verified_entries.push(ManifestEntry {
                                         profile_kind: "cloud".into(),
@@ -2824,12 +2973,30 @@ where
                 }
                 let out = run_rclone_cancellable(cmd, cancel)?;
                 if out.success {
+                    // Exit 0 alone doesn't prove transfer (--immutable skips
+                    // equal-size/mtime destinations). Post-verify the remote
+                    // MD5 against the local hash before manifesting synced.
+                    let local_md5 = compute_file_md5(&loc_meta.abs_path).ok();
+                    let verified = local_md5.as_deref().is_some_and(|expected| {
+                        matches!(
+                            fetch_single_remote_md5(&bin, managed_conf, &rfile, cancel),
+                            Ok(Some(remote_md5)) if remote_md5.eq_ignore_ascii_case(expected)
+                        )
+                    });
+                    if !verified {
+                        upload_failed += 1;
+                        notes.push(format!(
+                            "Upload for {} could not be verified on Drive after transfer",
+                            item.rel_path
+                        ));
+                        continue;
+                    }
                     match db.upsert_manifest_entries(&[ManifestEntry {
                         profile_kind: "cloud".into(),
                         profile_id: profile.id.clone(),
                         rel_path: item.rel_path.clone(),
                         size_bytes: loc_meta.size as i64,
-                        md5_hash: None,
+                        md5_hash: local_md5,
                         mtime_unix: loc_meta.mtime_unix,
                         state: "synced".into(),
                     }]) {

@@ -34,6 +34,12 @@ export function Dropdown<T extends string | number>({
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState<CSSProperties>({});
   const selected = options.findIndex(([key]) => key === value);
+  // Clamp the highlight into range whenever options shrink (or reorder):
+  // aria-activedescendant and Enter must never target a stale index.
+  const activeSafe = Math.min(active, Math.max(0, options.length - 1));
+  useEffect(() => {
+    setActive((cur) => Math.min(cur, Math.max(0, options.length - 1)));
+  }, [options.length]);
 
   // Close any open portaled menu when switching tabs so hidden views never keep portals visible
   // or swallow Escape key events.
@@ -47,8 +53,8 @@ export function Dropdown<T extends string | number>({
 
   useEffect(() => {
     if (!open) return;
-    optionRefs.current[active]?.scrollIntoView({ block: 'nearest' });
-  }, [open, active]);
+    optionRefs.current[activeSafe]?.scrollIntoView({ block: 'nearest' });
+  }, [open, activeSafe]);
 
   const choose = (index: number) => {
     if (disabled) return;
@@ -81,9 +87,17 @@ export function Dropdown<T extends string | number>({
     place();
     window.addEventListener('resize', place);
     window.addEventListener('scroll', place, true);
+    // Trigger resized/moved without window scroll/resize (panel layout
+    // shifts): re-place on trigger size changes too.
+    const ro =
+      typeof ResizeObserver !== 'undefined' && trigger.current
+        ? new ResizeObserver(() => place())
+        : null;
+    if (ro && trigger.current) ro.observe(trigger.current);
     return () => {
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
+      ro?.disconnect();
     };
   }, [open, options.length]);
 
@@ -123,9 +137,15 @@ export function Dropdown<T extends string | number>({
       const step = event.key === 'ArrowDown' ? 1 : -1;
       setActive(open ? Math.min(last, Math.max(0, active + step)) : Math.max(0, selected));
       setOpen(true);
+    } else if (open && event.key === 'Home') {
+      event.preventDefault();
+      setActive(0);
+    } else if (open && event.key === 'End') {
+      event.preventDefault();
+      setActive(last);
     } else if (open && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
-      choose(active);
+      choose(activeSafe);
     } else if (open && event.key === 'Tab') {
       setOpen(false);
     }
@@ -141,7 +161,7 @@ export function Dropdown<T extends string | number>({
         role="combobox"
         aria-label={label}
         aria-haspopup="listbox"
-        aria-activedescendant={open ? `${id}-opt-${active}` : undefined}
+        aria-activedescendant={open ? `${id}-opt-${activeSafe}` : undefined}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         disabled={disabled || options.length === 0}
@@ -166,7 +186,7 @@ export function Dropdown<T extends string | number>({
                 }}
                 role="option"
                 aria-selected={key === value}
-                className={index === active ? 'is-highlighted' : undefined}
+                className={index === activeSafe ? 'is-highlighted' : undefined}
                 onMouseEnter={() => setActive(index)}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => choose(index)}

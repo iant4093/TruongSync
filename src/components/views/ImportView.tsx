@@ -147,6 +147,9 @@ export const ImportView: React.FC = () => {
   const [scanning, setScanning] = useState(false);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [preflightPending, setPreflightPending] = useState(false);
+  // Bumped after copy-mode imports (scan object unchanged) to force the
+  // preflight effect to rerun; without it preflightPending stays true forever.
+  const [preflightNonce, setPreflightNonce] = useState(0);
   const [planPreview, setPlanPreview] = useState<ImportPlanItem[] | null>(null);
 
   // Single-shoot & Multi-day split state
@@ -351,7 +354,7 @@ export const ImportView: React.FC = () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [scan, destRoot, transferMode]);
+  }, [scan, destRoot, transferMode, preflightNonce]);
 
   // Invalidate stale dry-run plan preview whenever destination/naming inputs change
   useEffect(() => {
@@ -408,7 +411,9 @@ export const ImportView: React.FC = () => {
         setDateAssignments((prev) => {
           const next: typeof dateAssignments = {};
           for (const g of res.date_groups) {
-            next[g.date] = prev[g.date] ?? {
+            // Only reuse prior rows for the SAME source: a different card
+            // scanned later must not inherit exclusions/names by date string.
+            next[g.date] = (sameSource ? prev[g.date] : undefined) ?? {
               shoot_name: shootName || '',
               category,
               folder_date: g.date,
@@ -762,9 +767,14 @@ export const ImportView: React.FC = () => {
         setGpxFiles([]);
         setGpxSuggestions([]);
       } else if (transferMode === 'copy') {
-        // Invalidate stale preflight (free space changed); effect reruns it.
+        // Invalidate stale preflight (free space changed) via nonce (scan
+        // object is unchanged in copy mode, so deps alone would never
+        // rerun the effect and pending would wedge forever). Also drop the
+        // stale dry-run preview: those files are already copied.
         setPreflight(null);
-        setPreflightPending(true);
+        planPreviewSeqRef.current += 1;
+        setPlanPreview(null);
+        setPreflightNonce((n) => n + 1);
       } else if (transferMode === 'move') {
         await handleScanSource(sourceRoot, {
           preserveSummary: true,

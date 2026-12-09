@@ -12,7 +12,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use truongsync_ingest::volumes::{list_mounted_volumes, DetectedVolume};
 
 use crate::commands::{
-    run_locked_cloud_sync_background, run_locked_external_sync_background, AppState,
+    run_locked_cloud_sync_background, run_locked_external_sync_background,
+    run_locked_external_sync_background_inner, AppState,
 };
 use crate::power::on_battery;
 use crate::tray::show_main_window;
@@ -56,18 +57,21 @@ fn fast_volumes_dir_snapshot() -> Vec<String> {
 /// Seeds `deferred_on_connect` for enabled on-connect external profiles whose
 /// drive is already mounted (startup baseline / reseed after a failed first
 /// enumeration), so their scheduled check/sync runs without needing a replug.
-async fn seed_on_connect_deferred(app: &AppHandle, vols: &[DetectedVolume]) {
+/// Returns true when seeding succeeded (an empty volume list is trivially
+/// successful); false means the caller must retry on a later poll instead of
+/// baselining/committing as if seeding happened.
+async fn seed_on_connect_deferred(app: &AppHandle, vols: &[DetectedVolume]) -> bool {
     if vols.is_empty() {
-        return;
+        return true;
     }
     let app_snap = app.clone();
     let vols_owned: Vec<DetectedVolume> = vols.to_vec();
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let Some(state) = app_snap.try_state::<AppState>() else {
-            return;
+            return false;
         };
         let Ok(profiles) = state.db.list_external_profiles() else {
-            return;
+            return false;
         };
         let mut def = state.deferred_on_connect.lock();
         for p in profiles
@@ -81,8 +85,10 @@ async fn seed_on_connect_deferred(app: &AppHandle, vols: &[DetectedVolume]) {
                 def.insert(p.id.clone());
             }
         }
+        true
     })
-    .await;
+    .await
+    .unwrap_or_default()
 }
 
 /// Starts the background volume watcher that detects newly inserted SD cards (`DCIM/`)
@@ -100,61 +106,122 @@ pub fn start_volume_watcher(app: AppHandle) {
                 Vec::new()
             }
         };
-        let mut seen: HashMap<(String, String), bool> = initial_vols
+        // Seen fingerprint per volume key: (has_dcim, label, total_bytes).
+        // Label+size make a same-mount/same-label card swap (synthetic
+        // label:/serial: UUIDs) break map equality so the swap is detected.
+        type SeenMap = HashMap<(String, String), (bool, String, u64)>;
+        let fingerprint = |v: &DetectedVolume| (v.has_dcim, v.label.clone(), v.total_bytes);
+        let mut seen: SeenMap = initial_vols
             .iter()
-            .map(|v| (volume_key(v), v.has_dcim))
+            .map(|v| (volume_key(v), fingerprint(v)))
             .collect();
-        if !reseed_pending {
-            seed_on_connect_deferred(&app, &initial_vols).await;
+        if !reseed_pending && !seed_on_connect_deferred(&app, &initial_vols).await {
+            // Seeding failed (DB/panic): retry at the next successful poll
+            // instead of baselining as if already-mounted drives were seeded.
+            reseed_pending = true;
         }
         #[cfg(target_os = "macos")]
         let mut last_dir_snap = fast_volumes_dir_snapshot();
         #[cfg(target_os = "macos")]
         let mut last_full_poll = Instant::now();
+        // Candidate diff awaiting a second consecutive confirming poll.
+        let mut pending_map: Option<SeenMap> = None;
 
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
 
+            // During shutdown (and update quiesce) never fire arrival
+            // actions; pending diffs are re-derived after quiesce clears.
+            if app
+                .try_state::<AppState>()
+                .is_some_and(|st| st.is_quiescing())
+            {
+                continue;
+            }
+
+            #[cfg(target_os = "macos")]
+            let mut pending_snap: Option<Vec<String>> = None;
             #[cfg(target_os = "macos")]
             {
                 let cur_snap = tokio::task::spawn_blocking(fast_volumes_dir_snapshot)
                     .await
                     .unwrap_or_default();
-                if cur_snap == last_dir_snap && last_full_poll.elapsed() < Duration::from_secs(30) {
+                let has_unconfirmed_dcim = seen.values().any(|(dcim, _, _)| !*dcim);
+                if cur_snap == last_dir_snap
+                    && last_full_poll.elapsed() < Duration::from_secs(30)
+                    && pending_map.is_none()
+                    && !has_unconfirmed_dcim
+                {
                     continue;
                 }
-                last_dir_snap = cur_snap;
-                last_full_poll = Instant::now();
+                // Stamp only AFTER a successful poll + commit below; a meta
+                // failure must retry next poll, not at the 30s boundary.
+                pending_snap = Some(cur_snap);
             }
 
             let current = match tokio::task::spawn_blocking(list_mounted_volumes).await {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let current_map: HashMap<(String, String), bool> = current
+            let current_map: SeenMap = current
                 .iter()
-                .map(|v| (volume_key(v), v.has_dcim))
+                .map(|v| (volume_key(v), fingerprint(v)))
                 .collect();
+
+            macro_rules! stamp_macos {
+                () => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(snap) = pending_snap.take() {
+                        last_dir_snap = snap;
+                        last_full_poll = Instant::now();
+                    }
+                };
+            }
 
             if reseed_pending {
                 // First successful enumeration after a failed startup poll:
                 // baseline only (seed deferred, no arrival actions).
-                seed_on_connect_deferred(&app, &current).await;
+                let seeded = seed_on_connect_deferred(&app, &current).await;
                 seen = current_map;
-                reseed_pending = false;
+                if seeded {
+                    reseed_pending = false;
+                    stamp_macos!();
+                }
+                pending_map = None;
                 let _ = app.emit("volumes-changed", &current);
                 continue;
             }
 
             if current_map != seen {
+                // Require two consecutive differing polls before committing:
+                // a single transient omission/DCIM read error must not purge
+                // deferred entries or re-fire arrivals as a fresh insert.
+                if pending_map.as_ref() != Some(&current_map) {
+                    pending_map = Some(current_map.clone());
+                    continue;
+                }
+                pending_map = None;
                 let newly_arrived: Vec<DetectedVolume> = current
                     .iter()
-                    .filter(|v| !seen.contains_key(&volume_key(v)))
+                    .filter(|v| match seen.get(&volume_key(v)) {
+                        None => true,
+                        Some((_, prev_label, prev_size)) => {
+                            *prev_label != v.label || *prev_size != v.total_bytes
+                        }
+                    })
                     .cloned()
                     .collect();
                 let dcim_newly: Vec<DetectedVolume> = current
                     .iter()
-                    .filter(|v| v.has_dcim && seen.get(&volume_key(v)).copied() == Some(false))
+                    .filter(|v| {
+                        // Same physical card (label+size unchanged) whose
+                        // DCIM just became visible — fingerprint changes are
+                        // already covered by newly_arrived above.
+                        v.has_dcim
+                            && seen.get(&volume_key(v)).is_some_and(|(dcim, label, size)| {
+                                !*dcim && *label == v.label && *size == v.total_bytes
+                            })
+                    })
                     .cloned()
                     .collect();
 
@@ -173,10 +240,13 @@ pub fn start_volume_watcher(app: AppHandle) {
                 .flatten();
 
                 let Some((settings, ext_profiles, on_batt)) = meta else {
-                    // Do not commit `seen`: next poll re-derives these arrivals.
+                    // Do not commit `seen` (and do not stamp the macOS
+                    // snapshot): next poll re-derives these arrivals.
+                    pending_map = None;
                     continue;
                 };
                 seen = current_map;
+                stamp_macos!();
                 let battery_blocked = !settings.sync_on_battery && on_batt != Some(false);
 
                 let disconnected_profiles: Vec<String> = ext_profiles
@@ -241,11 +311,14 @@ pub fn start_volume_watcher(app: AppHandle) {
                                 let pid = profile.id.clone();
                                 let do_sync = profile.schedule_action == "sync";
                                 tauri::async_runtime::spawn(async move {
-                                    let ok = run_locked_external_sync_background(
-                                        &app_clone, &pid, do_sync, false,
-                                    )
-                                    .await;
-                                    if !ok {
+                                    let (ok, cancelled) =
+                                        run_locked_external_sync_background_inner(
+                                            &app_clone, &pid, do_sync, false,
+                                        )
+                                        .await;
+                                    // Only genuine failures re-defer; a
+                                    // user-cancelled run must stay cancelled.
+                                    if !ok && !cancelled {
                                         if let Some(st) = app_clone.try_state::<AppState>() {
                                             st.deferred_on_connect.lock().insert(pid);
                                         }
@@ -266,6 +339,9 @@ pub fn start_volume_watcher(app: AppHandle) {
                     }
                 }
             }
+            // Successful poll with no uncommitted diff: stamp the macOS
+            // snapshot/timer now (no-op if already stamped at commit).
+            stamp_macos!();
         }
     });
 }

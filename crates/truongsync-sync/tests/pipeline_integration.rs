@@ -2,7 +2,20 @@ use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use truongsync_db::models::{AppSettings, ExternalProfile, ManifestEntry};
 use truongsync_db::DbHandle;
-use truongsync_geo::exiftool::{check_exiftool, write_geotags_batch};
+use truongsync_geo::exiftool::{check_exiftool, write_geotags_batch, ToolAvailability};
+
+/// CI stages real ExifTool/rclone sidecars and exports them on PATH before
+/// `cargo test`, so a missing tool there is a hard failure (never a silent
+/// skip). Locally (no sidecars staged) tests keep their graceful skip.
+fn require_exiftool() -> ToolAvailability {
+    let et = check_exiftool(None);
+    if !et.available && std::env::var_os("CI").is_some() {
+        panic!(
+            "ExifTool is required in CI (sidecars staged + PATH exported before cargo test); check_exiftool reported unavailable"
+        );
+    }
+    et
+}
 use truongsync_geo::gpx::{find_matching_gpx_files, load_gpx_files};
 use truongsync_geo::matcher::{build_geotag_plan, MatchStatus};
 use truongsync_ingest::template::{
@@ -51,7 +64,8 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
     std::fs::write(sd.join("._IMG_1001.JPG"), b"mac-appledouble").unwrap();
 
     // If exiftool is available on this machine, stamp a known DateTimeOriginal onto IMG_1001.JPG
-    let et = check_exiftool(None);
+    // (required in CI — see require_exiftool).
+    let et = require_exiftool();
     if et.available {
         let status = std::process::Command::new(et.path.as_ref().unwrap())
             .args([
@@ -226,7 +240,7 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
 
 #[test]
 fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
-    let et = check_exiftool(None);
+    let et = require_exiftool();
     if !et.available {
         return;
     }
@@ -549,7 +563,9 @@ fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
         resolve_rclone_binary, sync_cloud_profile, verify_cloud_profile_cancellable,
     };
 
-    // Use system/bundled rclone if available on this host; skip gracefully if rclone isn't installed in bare CI.
+    // Use system/bundled rclone if available on this host. CI stages the
+    // sidecar and exports PATH before cargo test, so absence there is a
+    // hard failure rather than a silent skip.
     let rclone_override = resolve_rclone_binary(None).or_else(|| {
         let app_bin = std::path::PathBuf::from(
             "/Applications/TruongSync.app/Contents/Resources/rclone/rclone",
@@ -557,6 +573,10 @@ fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
         app_bin.is_file().then_some(app_bin)
     });
     let Some(rclone_bin) = rclone_override else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "rclone is required in CI (sidecars staged + PATH exported before cargo test)"
+        );
         eprintln!("Skipping rclone cross-path duplicate integration test: rclone not installed");
         return;
     };

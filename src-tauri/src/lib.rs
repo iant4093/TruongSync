@@ -10,6 +10,11 @@ use truongsync_db::DbHandle;
 
 const AUTOSTART_ARG: &str = "--autostart";
 
+/// Volume from a second-instance launch that arrived before `AppState` was
+/// managed (plugin init precedes setup); consumed by `setup_app`.
+static PENDING_SECOND_INSTANCE_VOLUME: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
 fn arg_strings() -> Vec<String> {
     std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
@@ -53,6 +58,14 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let state = commands::AppState::new(db, paths, initial_vol);
     app.manage(state);
+    if let Some(vol) = PENDING_SECOND_INSTANCE_VOLUME
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        app.state::<commands::AppState>()
+            .set_initial_import_volume_if_unbootstrapped(vol);
+    }
 
     let autostart_launch = !post_update_relaunch && cli_args.iter().any(|arg| arg == AUTOSTART_ARG);
     let main_url = tauri::WebviewUrl::App("index.html".into());
@@ -77,17 +90,33 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let window = builder.build()?;
     let main_win = window.clone();
+    // Hide-to-tray on close is only safe when a tray icon actually exists;
+    // set after tray setup below (before any user close can happen).
+    let tray_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tray_ok_event = std::sync::Arc::clone(&tray_ok);
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if !tray_ok_event.load(std::sync::atomic::Ordering::SeqCst) {
+                // No tray: closing must actually close (never strand a
+                // hidden, tray-less, unreachable process).
+                return;
+            }
             api.prevent_close();
             #[cfg(target_os = "macos")]
             if main_win.is_fullscreen().unwrap_or(false) {
                 let _ = main_win.set_fullscreen(false);
-                // Wait briefly for macOS fullscreen Space exit transition before hiding window
+                // Wait briefly for macOS fullscreen Space exit transition
+                // before hiding — unless the user reopened meanwhile.
                 let win_later = main_win.clone();
+                let show_gen =
+                    tray::WINDOW_SHOW_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(650));
-                    let _ = win_later.hide();
+                    if tray::WINDOW_SHOW_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+                        == show_gen
+                    {
+                        let _ = win_later.hide();
+                    }
                 });
                 return;
             }
@@ -95,14 +124,18 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    if autostart_launch {
+    // Tray first: the autostart hide decision depends on tray success —
+    // never hide into a tray-less void.
+    let tray_setup_ok = tray::setup_system_tray(app.handle()).is_ok();
+    if !tray_setup_ok {
+        tracing::error!("system tray setup failed; continuing without tray icon");
+    }
+    tray_ok.store(tray_setup_ok, std::sync::atomic::Ordering::SeqCst);
+
+    if autostart_launch && tray_setup_ok {
         let _ = window.hide();
     } else {
         tray::show_main_window(app.handle());
-    }
-
-    if let Err(e) = tray::setup_system_tray(app.handle()) {
-        tracing::error!(error = %e, "system tray setup failed; continuing without tray icon");
     }
     watcher::start_volume_watcher(app.handle().clone());
     watcher::start_background_scheduler(app.handle().clone());
@@ -134,11 +167,31 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // Arrived before AppState is managed (plugin init precedes
+            // setup): stash the volume for setup_app to consume.
+            let Some(st) = app.try_state::<commands::AppState>() else {
+                if let Some(pos) = args.iter().position(|a| a == "--import-volume") {
+                    if let Some(vol_raw) = args.get(pos + 1) {
+                        let vol = auto_launch::normalize_import_volume_arg(vol_raw);
+                        if !vol.is_empty() {
+                            if let Ok(mut slot) = PENDING_SECOND_INSTANCE_VOLUME.lock() {
+                                *slot = Some(vol);
+                            }
+                        }
+                    }
+                }
+                return;
+            };
+            if st.is_quiescing() {
+                return;
+            }
             // Post-update stale-arg guard shared with setup_app: when the
             // marker is present, suppress import-volume replay (show only).
+            // Read-only here: setup_app is the marker's sole remover, so a
+            // second instance must not burn the one-shot guard before the
+            // fresh post-update instance's setup has consumed it.
             let marker = post_update_marker_path();
             if marker.exists() {
-                let _ = std::fs::remove_file(&marker);
                 tray::show_main_window(app);
                 return;
             }
@@ -146,8 +199,11 @@ pub fn run() {
                 if let Some(vol_raw) = args.get(pos + 1) {
                     let vol = auto_launch::normalize_import_volume_arg(vol_raw);
                     if !vol.is_empty() {
-                        if let Some(st) = app.try_state::<commands::AppState>() {
-                            st.set_initial_import_volume_if_unbootstrapped(vol.clone());
+                        st.set_initial_import_volume_if_unbootstrapped(vol.clone());
+                        if st.is_import_running() {
+                            // Queue silently: no focus/tab yank mid-import;
+                            // the slot is picked up when the import finishes.
+                            return;
                         }
                         tray::show_main_window(app);
                         let _ = app.emit("navigate-tab", "import");
@@ -234,8 +290,13 @@ pub fn run() {
         }
         if let tauri::RunEvent::Exit = &event {
             if let Some(state) = app_handle.try_state::<commands::AppState>() {
+                // begin_shutdown first: watcher/scheduler gate new work on
+                // is_quiescing (which includes shutting down), so no arrival
+                // auto-open can fire during the drain.
                 state.begin_shutdown();
-                state.cancel_all_and_wait(std::time::Duration::from_secs(2));
+                if !state.cancel_all_and_wait(std::time::Duration::from_secs(2)) {
+                    tracing::warn!("exit: some jobs did not stop within 2s; exiting anyway");
+                }
             }
         }
     });

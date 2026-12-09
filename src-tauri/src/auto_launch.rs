@@ -71,11 +71,80 @@ pub fn normalize_import_volume_arg(raw: &str) -> String {
 
 /// Atomically persists the seen-mounts set (temp file + rename in same dir).
 fn write_seen_atomic(path: &std::path::Path, set: &HashSet<String>) -> Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string(set).unwrap_or_default())
-        .context("failed to write seen-mounts temp file")?;
+    {
+        let mut f = std::fs::File::create(&tmp).context("failed to write seen-mounts temp file")?;
+        f.write_all(serde_json::to_string(set).unwrap_or_default().as_bytes())
+            .context("failed to write seen-mounts temp file")?;
+        // fsync before rename so a crash cannot resurrect an empty/corrupt
+        // seen file that would baseline (and never launch for) a card.
+        f.sync_all()
+            .context("failed to sync seen-mounts temp file")?;
+    }
     std::fs::rename(&tmp, path).context("failed to persist seen-mounts file")?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
+}
+
+/// Best-effort cross-process lockfile serializing seen-file read-modify-write
+/// between the GUI (baseline seeding) and the `--check-mounts` helper, so a
+/// stale helper snapshot cannot rename over a newer GUI baseline. Times out
+/// into an unlocked no-op guard rather than blocking forever; stale locks
+/// (>10s) are broken.
+struct SeenFileLock {
+    path: Option<PathBuf>,
+    _file: Option<std::fs::File>,
+}
+
+impl SeenFileLock {
+    fn acquire(seen_path: &std::path::Path) -> Self {
+        let lock_path = PathBuf::from(format!("{}.lock", seen_path.display()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(file) => {
+                    return Self {
+                        path: Some(lock_path),
+                        _file: Some(file),
+                    }
+                }
+                Err(_) => {
+                    let stale = std::fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .map(|t| t.elapsed().map(|d| d.as_secs() > 10).unwrap_or(false))
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Self {
+                            path: None,
+                            _file: None,
+                        };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SeenFileLock {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn seen_mounts_file() -> PathBuf {
@@ -107,11 +176,10 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
             if let Some(parent) = plist_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            // Seed currently-mounted DCIM cards so already-inserted cards don't false-trigger on next mount event
+            // Back up any existing plist so a failed re-bootstrap can restore
+            // the previously working agent instead of leaving it dead.
+            let plist_backup: Option<Vec<u8>> = std::fs::read(&plist_path).ok();
             let seen_file = seen_mounts_file();
-            let current_keys = snapshot_current_dcim_keys();
-            write_seen_atomic(&seen_file, &current_keys)
-                .context("failed to seed seen-mounts file")?;
 
             let exe =
                 std::env::current_exe().context("failed to resolve TruongSync executable path")?;
@@ -154,8 +222,31 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                 .context("failed to invoke launchctl bootstrap")?;
             if !boot_out.status.success() {
                 let stderr = String::from_utf8_lossy(&boot_out.stderr).trim().to_string();
-                let _ = std::fs::remove_file(&plist_path);
+                // Restore the previous plist (if any) and re-bootstrap it
+                // best-effort so a transient failure doesn't kill a working
+                // agent; only remove the plist when there was no prior one.
+                match plist_backup {
+                    Some(bytes) => {
+                        let _ = std::fs::write(&plist_path, bytes);
+                        let _ = std::process::Command::new("/bin/launchctl")
+                            .args(["bootstrap", &gui_domain])
+                            .arg(&plist_path)
+                            .output();
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&plist_path);
+                    }
+                }
                 anyhow::bail!("macOS LaunchAgent failed to load: {stderr}");
+            }
+            // Seed currently-mounted DCIM cards only AFTER the agent loaded
+            // successfully, so already-inserted cards don't false-trigger on
+            // the next mount event (and a failed enable baselines nothing).
+            {
+                let _seen_lock = SeenFileLock::acquire(&seen_file);
+                let current_keys = snapshot_current_dcim_keys();
+                write_seen_atomic(&seen_file, &current_keys)
+                    .context("failed to seed seen-mounts file")?;
             }
             Ok(format!(
                 "Installed macOS LaunchAgent at {}",
@@ -322,6 +413,7 @@ fn set_windows_autoplay_registry(enabled: bool) -> Result<String> {
 /// Respects `settings.auto_open_on_sd_insert`, tracks `(mount_path, volume_uuid)` pairs, and
 /// returns `Some(mount_path)` if a brand-new camera card arrived.
 pub fn check_new_sd_card_for_launch_agent() -> Vec<String> {
+    let _seen_lock = SeenFileLock::acquire(&seen_mounts_file());
     let paths = truongsync_db::models::StoragePaths::from_data_dir(
         truongsync_db::models::StoragePaths::default_data_dir(),
     );
@@ -354,6 +446,14 @@ pub fn check_new_sd_card_for_launch_agent() -> Vec<String> {
     };
 
     let vols = truongsync_ingest::volumes::list_mounted_volumes();
+    // An empty enumeration while prev is non-empty almost certainly means a
+    // transient enumeration failure (per-volume probe missed everything),
+    // NOT that every card was removed. Abort without touching the seen file
+    // so the next successful enumeration doesn't relaunch known cards.
+    if vols.is_empty() && !prev.is_empty() {
+        return Vec::new();
+    }
+    let all_mounts: HashSet<String> = vols.iter().map(|v| v.mount_path.clone()).collect();
     let current_dcim: Vec<(String, String)> = vols
         .into_iter()
         .filter(|v| v.has_dcim)
@@ -382,17 +482,25 @@ pub fn check_new_sd_card_for_launch_agent() -> Vec<String> {
     }
 
     // Persist prev ∪ current-minus-new: new mounts are marked seen only after
-    // a successful launch (record_launch_agent_seen), never before.
+    // a successful launch (record_launch_agent_seen), never before. Prev
+    // entries whose mount is still enumerated (DCIM momentarily invisible)
+    // are preserved so a transient DCIM miss can't drop them to "new".
     let new_keys: HashSet<&String> = current_dcim
         .iter()
         .filter(|(k, _)| !prev.contains(k))
         .map(|(k, _)| k)
         .collect();
-    let persist: HashSet<String> = current_set
+    let mut persist: HashSet<String> = current_set
         .iter()
         .filter(|k| !new_keys.contains(k))
         .cloned()
         .collect();
+    for key in &prev {
+        let mount = key.rsplit('|').nth(1).unwrap_or(key.as_str());
+        if all_mounts.contains(mount) {
+            persist.insert(key.clone());
+        }
+    }
     if write_seen_atomic(&seen_file, &persist).is_err() {
         return Vec::new();
     }
@@ -406,10 +514,24 @@ pub fn record_launch_agent_seen(mounts: &[String]) {
         return;
     }
     let seen_file = seen_mounts_file();
-    let mut set: HashSet<String> = std::fs::read_to_string(&seen_file)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let _seen_lock = SeenFileLock::acquire(&seen_file);
+    // Abort on a corrupt seen file: resetting to empty here would forget
+    // every other seen card and relaunch them all on the next event. The
+    // fail-closed baseline path in check_new owns corruption recovery.
+    let mut set: HashSet<String> = match std::fs::read_to_string(&seen_file) {
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(set) => set,
+            Err(e) => {
+                eprintln!("[truongsync] seen-mounts file corrupt ({e}); not recording launch");
+                return;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+        Err(e) => {
+            eprintln!("[truongsync] could not read seen-mounts file ({e}); not recording launch");
+            return;
+        }
+    };
     // Re-derive keys for the launched mounts from current volumes.
     let vols = truongsync_ingest::volumes::list_mounted_volumes();
     for v in vols.iter().filter(|v| v.has_dcim) {
@@ -417,7 +539,9 @@ pub fn record_launch_agent_seen(mounts: &[String]) {
             set.insert(format!("{}|{}", v.mount_path, v.volume_uuid));
         }
     }
-    let _ = write_seen_atomic(&seen_file, &set);
+    if let Err(e) = write_seen_atomic(&seen_file, &set) {
+        eprintln!("[truongsync] failed to record launched mounts as seen: {e:#}");
+    }
 }
 
 /// Detaches and launches the main TruongSync GUI app for `mount_path` so the LaunchAgent

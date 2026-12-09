@@ -182,10 +182,10 @@ pub fn is_safe_photo_target(path: &Path) -> bool {
         }
         ALLOWED_PHOTO_EXTS.contains(&ext.as_str())
     };
-    if !check_ext(path) {
-        return false;
-    }
-    // Fail closed: an unresolvable path must not pass as a safe photo target.
+    // Decide on the CANONICAL target only (the write path hands ExifTool the
+    // canonical path anyway): an extensionless symlink to a `.CR3` is safe,
+    // while a `.jpg`-named link to a video target is not. Fail closed when
+    // the path cannot be resolved.
     match std::fs::canonicalize(path) {
         Ok(canon) => check_ext(&canon),
         Err(_) => false,
@@ -215,13 +215,34 @@ fn is_interactive_windows_exiftool(path: &Path) -> bool {
 /// to a different binary than the user configured).
 fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     if let Some(p) = override_path.filter(|s| !s.trim().is_empty()) {
-        let pb = PathBuf::from(p.trim());
+        // Tolerate Explorer-style quoted paths pasted into Settings.
+        let trimmed = p.trim();
+        let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed
+        };
+        let pb = PathBuf::from(unquoted);
         if pb.is_file() && !is_interactive_windows_exiftool(&pb) {
             return vec![(pb, false)];
         }
         return Vec::new();
     }
     let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    // Deduped push: same binary via bundled+PATH must be probed once; the
+    // interactive (-k) build is never a candidate (it pauses for a keypress).
+    let push_cand = |cand: PathBuf, bundled: bool, out: &mut Vec<(PathBuf, bool)>| {
+        if !cand.is_file() || is_interactive_windows_exiftool(&cand) {
+            return;
+        }
+        let key = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if out.iter().any(|(existing, _)| {
+            std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == key
+        }) {
+            return;
+        }
+        out.push((cand, bundled));
+    };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             #[cfg(windows)]
@@ -238,19 +259,14 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
                 dir.join("exiftool"),
             ];
             for cand in bundled_candidates {
-                if cand.is_file() {
-                    out.push((cand, true));
-                }
+                push_cand(cand, true, &mut out);
             }
         }
     }
     #[cfg(target_os = "macos")]
     {
         for p in ["/opt/homebrew/bin/exiftool", "/usr/local/bin/exiftool"] {
-            let pb = PathBuf::from(p);
-            if pb.is_file() {
-                out.push((pb, false));
-            }
+            push_cand(PathBuf::from(p), false, &mut out);
         }
     }
     let names: &[&str] = if cfg!(windows) {
@@ -261,10 +277,7 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for name in names {
-                let cand = dir.join(name);
-                if cand.is_file() {
-                    out.push((cand, false));
-                }
+                push_cand(dir.join(name), false, &mut out);
             }
         }
     }
@@ -272,7 +285,22 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
 }
 
 fn resolve_exiftool_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
-    exiftool_candidates(override_path).into_iter().next()
+    let candidates = exiftool_candidates(override_path);
+    if override_path.is_some_and(|s| !s.trim().is_empty()) {
+        return candidates.into_iter().next();
+    }
+    // Mirror check_exiftool: the write path must use the same probed choice,
+    // not blindly take the first existing candidate (which may be broken).
+    let mut first_existing: Option<(PathBuf, bool)> = None;
+    for cand in candidates {
+        if first_existing.is_none() {
+            first_existing = Some(cand.clone());
+        }
+        if probe_exiftool_version(&cand.0).is_some() {
+            return Some(cand);
+        }
+    }
+    first_existing
 }
 
 pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
@@ -327,6 +355,17 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
             .spawn()
             .ok()?;
         let mut job_guard = ChildJobGuard::attach(child.id());
+        // Drain stdout in a reader thread from the start (capped): after the
+        // child exits, a descendant still holding the pipe would block a
+        // synchronous drain forever, past the deadline.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        if let Some(mut stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut out = String::new();
+                let _ = std::io::Read::take(&mut stdout, 4096).read_to_string(&mut out);
+                let _ = tx.send(out);
+            });
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match child.try_wait() {
@@ -334,14 +373,20 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
                     if !status.success() {
                         return None;
                     }
-                    // Kill any descendants still holding stdout before draining.
+                    // Kill any descendants still holding stdout, then collect
+                    // what the reader captured within the same deadline.
                     job_guard.terminate_and_close();
-                    let mut out = String::new();
-                    if let Some(mut stdout) = child.stdout.take() {
-                        let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
-                    }
-                    let trimmed = out.trim().to_string();
-                    return (!trimmed.is_empty()).then_some(trimmed);
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    let out = rx.recv_timeout(remaining).ok()?;
+                    let first = out.lines().map(str::trim).find(|l| !l.is_empty())?;
+                    // Real `exiftool -ver` prints only a dotted numeric version.
+                    let is_version = !first.is_empty()
+                        && first.contains('.')
+                        && first.chars().all(|c| c.is_ascii_digit() || c == '.')
+                        && !first.contains("..")
+                        && first.starts_with(|c: char| c.is_ascii_digit())
+                        && first.ends_with(|c: char| c.is_ascii_digit());
+                    return is_version.then(|| first.to_string());
                 }
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
@@ -365,6 +410,11 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
 }
 
 pub fn compute_file_md5_with_buf(path: &Path, buf: &mut [u8]) -> Result<String> {
+    if buf.is_empty() {
+        // A zero-length buffer would silently hash nothing (Ok(0) on first
+        // read) and return the empty-input digest for ANY file.
+        anyhow::bail!("md5 buffer must not be empty");
+    }
     let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut hasher = Md5::new();
     loop {
@@ -382,6 +432,34 @@ pub fn compute_file_md5_with_buf(path: &Path, buf: &mut [u8]) -> Result<String> 
 pub fn compute_file_md5(path: &Path) -> Result<String> {
     let mut buf = vec![0u8; 1024 * 1024];
     compute_file_md5_with_buf(path, &mut buf)
+}
+
+/// Chunked MD5 that polls cancellation between reads (a multi-GB file on
+/// slow media must not make cancel unresponsive for the whole hash).
+/// Returns `Ok(None)` when cancelled.
+fn md5_file_cancellable(
+    path: &Path,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+) -> Result<Option<String>> {
+    if buf.is_empty() {
+        anyhow::bail!("md5 buffer must not be empty");
+    }
+    let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut hasher = Md5::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let n = match f.read(buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
 }
 
 /// Writes matched GPS coordinates to RAW & JPEG photos using persistent
@@ -498,7 +576,7 @@ where
         .spawn()
         .with_context(|| format!("failed to spawn ExifTool at {}", bin.display()))?;
     let mut job_guard = ChildJobGuard::attach(child.id());
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| anyhow!("failed to open ExifTool stdin"))?;
@@ -511,9 +589,39 @@ where
         .take()
         .ok_or_else(|| anyhow!("failed to open ExifTool stderr"))?;
 
+    // Dedicated stdin writer thread: payload writes are acked over a channel
+    // so the worker can enforce cancel/per-file deadlines while a write to a
+    // wedged ExifTool is blocked on a full pipe (a synchronous write_all
+    // would hang forever past every timeout).
+    let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+    let (ack_tx, ack_rx) = mpsc::channel::<std::io::Result<()>>();
+    let stdin_handle = match std::thread::Builder::new()
+        .name("ts-exiftool-stdin".into())
+        .spawn(move || {
+            let mut stdin = stdin;
+            while let Ok(payload) = stdin_rx.recv() {
+                let result = stdin
+                    .write_all(payload.as_bytes())
+                    .and_then(|_| stdin.flush());
+                let failed = result.is_err();
+                if ack_tx.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            job_guard.terminate_and_close();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e).context("failed to spawn ExifTool stdin writer thread");
+        }
+    };
+    let _ = stdin_handle;
+
     // Dedicated stdout reader thread so the worker can poll with timeouts and live cancellation.
     let (stdout_tx, stdout_rx) = mpsc::channel::<Result<String, String>>();
-    let stdout_handle = std::thread::Builder::new()
+    let stdout_handle = match std::thread::Builder::new()
         .name("ts-exiftool-stdout".into())
         .spawn(move || {
             let mut r = BufReader::new(stdout);
@@ -534,12 +642,19 @@ where
                     }
                 }
             }
-        })
-        .ok();
+        }) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            job_guard.terminate_and_close();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e).context("failed to spawn ExifTool stdout reader thread");
+        }
+    };
 
     // Race-free stderr framing: ExifTool emits `{stderr_ready{seq}}` via `-echo4` right before `{ready{seq}}`.
     let (stderr_tx, stderr_rx) = mpsc::channel::<(usize, Vec<String>)>();
-    let stderr_handle = std::thread::Builder::new()
+    let stderr_handle = match std::thread::Builder::new()
         .name("ts-exiftool-stderr".into())
         .spawn(move || {
             let mut r = BufReader::new(stderr);
@@ -573,8 +688,15 @@ where
                     Err(_) => break,
                 }
             }
-        })
-        .ok();
+        }) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            job_guard.terminate_and_close();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e).context("failed to spawn ExifTool stderr reader thread");
+        }
+    };
 
     let mut md5_buf = vec![0u8; 1024 * 1024];
     let mut updated_records = Vec::new();
@@ -585,7 +707,7 @@ where
     let mut was_cancelled = false;
     let mut in_flight: Option<(String, PathBuf, Option<String>)> = None;
 
-    for (idx, item) in shard.iter().enumerate() {
+    'shard: for (idx, item) in shard.iter().enumerate() {
         if cancel.is_cancelled() {
             was_cancelled = true;
             break;
@@ -624,8 +746,12 @@ where
         };
         let track_md5 = needs_md5(&item.path);
         let pre_md5 = if track_md5 {
-            match compute_file_md5_with_buf(&canon_path, &mut md5_buf) {
-                Ok(h) => Some(h),
+            match md5_file_cancellable(&canon_path, &mut md5_buf, cancel) {
+                Ok(Some(h)) => Some(h),
+                Ok(None) => {
+                    was_cancelled = true;
+                    break;
+                }
                 Err(e) => {
                     failures.push((item.path.clone(), e.to_string()));
                     emit_progress(&item.filename);
@@ -687,10 +813,42 @@ where
         }
         let payload = format!("{}\n", args.join("\n"));
         in_flight = Some((item.path.clone(), canon_path.clone(), pre_md5.clone()));
-        if let Err(e) = stdin
-            .write_all(payload.as_bytes())
-            .and_then(|_| stdin.flush())
-        {
+        let file_deadline = Instant::now() + PER_FILE_TIMEOUT;
+        // Hand the payload to the writer thread and await its ack in slices
+        // so cancel/timeout stay enforceable while the write is blocked.
+        let mut write_failure: Option<String> = None;
+        if stdin_tx.send(payload).is_err() {
+            write_failure = Some("ExifTool stdin writer exited".to_string());
+        } else {
+            'ack_wait: loop {
+                match ack_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Ok(())) => break 'ack_wait,
+                    Ok(Err(e)) => {
+                        write_failure = Some(e.to_string());
+                        break 'ack_wait;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        write_failure = Some("ExifTool stdin writer exited".to_string());
+                        break 'ack_wait;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if cancel.is_cancelled() {
+                            was_cancelled = true;
+                            protocol_broken = true;
+                            break 'shard;
+                        }
+                        if Instant::now() >= file_deadline {
+                            write_failure = Some(format!(
+                                "timed out after {}s writing to ExifTool stdin",
+                                PER_FILE_TIMEOUT.as_secs()
+                            ));
+                            break 'ack_wait;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = write_failure {
             in_flight = None;
             protocol_broken = true;
             failures.push((
@@ -711,7 +869,6 @@ where
         let mut output_lines = Vec::new();
         let mut reached_ready = false;
         let mut timed_out = false;
-        let file_deadline = Instant::now() + PER_FILE_TIMEOUT;
         loop {
             if cancel.is_cancelled() {
                 was_cancelled = true;
@@ -882,15 +1039,14 @@ where
 
     let mut force_killed = false;
     if protocol_broken {
-        drop(stdin);
+        drop(stdin_tx);
         job_guard.terminate_and_close();
         let _ = child.kill();
         let _ = child.wait();
         force_killed = true;
     } else {
-        let _ = stdin.write_all(b"-stay_open\nFalse\n");
-        let _ = stdin.flush();
-        drop(stdin);
+        let _ = stdin_tx.send("-stay_open\nFalse\n".to_string());
+        drop(stdin_tx);
         let wait_deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match child.try_wait() {
@@ -999,7 +1155,10 @@ where
             continue;
         };
         if let Some(ele) = item.ele {
-            if !ele.is_finite() || !(-1000.0..=10_000.0).contains(&ele) {
+            // Finite-only: GPX/parser/interpolation accept any finite
+            // elevation (aircraft ≈10,668 m, mine surveys <−1,000 m are
+            // legitimate fixes that must still be tagged).
+            if !ele.is_finite() {
                 failures.push((item.path.clone(), format!("Invalid GPS altitude ({ele})")));
                 continue;
             }
@@ -1063,6 +1222,9 @@ where
         last_done: 0,
     });
 
+    // Retain the validated/deduped refs for the respawn-retry below: retry
+    // candidates must come from this prefiltered list, never raw `items`.
+    let validated_refs: Vec<&PhotoGpsMatch> = to_write.clone();
     let mut shards: Vec<Vec<&PhotoGpsMatch>> = (0..worker_count).map(|_| Vec::new()).collect();
     for (idx, item) in to_write.into_iter().enumerate() {
         shards[idx % worker_count].push(item);
@@ -1073,26 +1235,10 @@ where
         .map(|sh| sh.as_slice())
         .collect();
 
-    let worker_results: Vec<(&[&PhotoGpsMatch], Result<WorkerOutcome>)> = if active_shards.len()
-        == 1
-    {
-        let sh = active_shards[0];
-        vec![(
-            sh,
-            run_exiftool_worker(
-                &bin,
-                sh,
-                total,
-                bump_mtime,
-                cancel,
-                &done_counter,
-                &progress_gate,
-                &needs_md5,
-                &on_progress,
-                &on_updated,
-            ),
-        )]
-    } else {
+    // Always spawn+join, even for a single shard: a panic in the worker (or
+    // in caller callbacks) must become a per-shard Err, not unwind out of
+    // this function losing the whole batch result.
+    let worker_results: Vec<(&[&PhotoGpsMatch], Result<WorkerOutcome>)> = {
         std::thread::scope(|s| {
             let handles: Vec<_> = active_shards
                 .iter()
@@ -1158,27 +1304,37 @@ where
             .map(|(p, _)| p.clone())
             .collect();
         if !retry_paths.is_empty() && !cancel.is_cancelled() {
-            let retry_owned: Vec<PhotoGpsMatch> = items
+            // Rebuild from the validated/deduped refs (prefilter + dedup
+            // already applied), never raw `items`: a duplicate IPC entry
+            // must not get tagged twice or bypass validation.
+            let retry_refs: Vec<&PhotoGpsMatch> = validated_refs
                 .iter()
                 .filter(|i| retry_paths.contains(&i.path))
-                .cloned()
+                .copied()
                 .collect();
             failures.retain(|(p, m)| {
                 !(retry_paths.contains(p) && m.starts_with("Skipped after ExifTool"))
             });
-            let retry_refs: Vec<&PhotoGpsMatch> = retry_owned.iter().collect();
-            match run_exiftool_worker(
-                &bin,
-                &retry_refs,
-                total,
-                bump_mtime,
-                cancel,
-                &done_counter,
-                &progress_gate,
-                &needs_md5,
-                &on_progress,
-                &on_updated,
-            ) {
+            // Spawn+join the retry too: a panic must not unwind out.
+            let retry_result = std::thread::scope(|s| {
+                s.spawn(|| {
+                    run_exiftool_worker(
+                        &bin,
+                        &retry_refs,
+                        total,
+                        bump_mtime,
+                        cancel,
+                        &done_counter,
+                        &progress_gate,
+                        &needs_md5,
+                        &on_progress,
+                        &on_updated,
+                    )
+                })
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("ExifTool worker thread panicked")))
+            });
+            match retry_result {
                 Ok(out) => {
                     any_worker_ok = true;
                     tagged_count += out.tagged_count;
@@ -1188,7 +1344,7 @@ where
                     failures.extend(out.failures);
                 }
                 Err(e) => {
-                    for it in &retry_owned {
+                    for it in &retry_refs {
                         failures.push((it.path.clone(), e.to_string()));
                     }
                 }

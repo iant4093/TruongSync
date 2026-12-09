@@ -1,5 +1,6 @@
 //! System tray icon, native context menu, and main window show/focus helpers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -7,7 +8,12 @@ use tauri::{
     AppHandle, Emitter, Manager,
 };
 
+/// Bumped on every explicit window show; lets deferred-hide paths (macOS
+/// fullscreen close) avoid re-hiding a window the user just reopened.
+pub static WINDOW_SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 pub fn show_main_window(app: &AppHandle) {
+    WINDOW_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     {
         let _ = app.show();

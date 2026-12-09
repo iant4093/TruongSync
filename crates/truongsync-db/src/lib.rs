@@ -11,13 +11,28 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 /// Normalizes a stored target path for comparison/storage: trim, unify separators,
-/// strip trailing separators (except a filesystem root like `C:\` or `/`).
+/// collapse duplicate separators (preserving a leading UNC `//`), strip trailing
+/// separators (except a filesystem root like `C:\` or `/`).
 fn normalize_target_path(p: &str) -> String {
-    let t = p.trim().replace('\\', "/");
-    let trimmed = t.trim_end_matches('/');
+    let raw = p.trim().replace('\\', "/");
+    let collapsed: String = {
+        let mut out = String::with_capacity(raw.len());
+        let mut prev_slash = false;
+        for (i, ch) in raw.chars().enumerate() {
+            if ch == '/' && prev_slash && !(i == 1 && raw.starts_with("//")) {
+                continue;
+            }
+            // Keep the second char of a leading "//" (UNC prefix); collapse
+            // every other run to a single separator.
+            prev_slash = ch == '/';
+            out.push(ch);
+        }
+        out
+    };
+    let trimmed = collapsed.trim_end_matches('/');
     if trimmed.is_empty() {
         // Input was all separators (e.g. "/"): keep a single root slash.
-        if t.starts_with('/') {
+        if collapsed.starts_with('/') {
             "/".to_string()
         } else {
             String::new()
@@ -27,6 +42,37 @@ fn normalize_target_path(p: &str) -> String {
         format!("{trimmed}/")
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Target-path equality: normalized equality, plus case-insensitive equality
+/// on case-insensitive platforms (Windows/macOS) so a case-only edit of a
+/// local root does not spuriously reset sync freshness. Stored case is
+/// preserved; only the comparison folds.
+fn target_paths_equal(a: &str, b: &str) -> bool {
+    let (na, nb) = (normalize_target_path(a), normalize_target_path(b));
+    if na == nb {
+        return true;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        na.eq_ignore_ascii_case(&nb)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Sync-direction style normalization for preset `transfer_mode`: only an
+/// explicit "move" stays move; everything else is the safe default "copy".
+/// (Consumers treat anything != "copy" as move, so garbage must never be
+/// stored verbatim.)
+fn normalize_transfer_mode(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("move") {
+        "move".to_string()
+    } else {
+        "copy".to_string()
     }
 }
 
@@ -128,6 +174,30 @@ impl DbHandle {
         )
         .with_context(|| format!("failed to open SQLite db read-only at {}", path.display()))?;
         let _ = conn.pragma_update(None, "busy_timeout", 2000);
+        // Same future-version refusal as writable open: a helper must not act
+        // on a newer schema it would misread.
+        let has_migrations_table: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_migrations_table.is_some() {
+            let max_v: Option<i64> = conn
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            if let Some(max_v) = max_v {
+                if max_v > 3 {
+                    anyhow::bail!(
+                        "database schema version {max_v} is newer than this app understands (max 3); refusing to open"
+                    );
+                }
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -135,14 +205,22 @@ impl DbHandle {
 
     fn recover_stale_running_jobs(&self) -> Result<()> {
         let conn = self.conn.lock();
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        // Only recover jobs started well before this open: the app is
+        // single-instance, but a second writable open (tests/library use)
+        // must not falsify a job that started moments ago in a live owner.
+        // (A full owner-epoch fix would need a schema column; the age cutoff
+        // covers the realistic overlap window. Residual: a concurrent
+        // long-running job in another process can still be marked.)
+        let cutoff = (now - chrono::Duration::seconds(60)).to_rfc3339();
         let recovered = conn.execute(
             "UPDATE jobs
              SET status = 'interrupted',
                  finished_at = COALESCE(finished_at, ?1),
                  error_message = COALESCE(error_message, 'Interrupted (previous session ended)')
-             WHERE status = 'running'",
-            params![now],
+             WHERE status = 'running' AND started_at < ?2",
+            params![now_s, cutoff],
         )?;
         if recovered > 0 {
             tracing::warn!(
@@ -208,6 +286,47 @@ impl DbHandle {
                     "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                     params![ver, Utc::now().to_rfc3339()],
                 )?;
+            }
+        }
+        // Drift verification regardless of version rows: a partially restored
+        // DB whose v3 row exists but `direction` column is missing would
+        // otherwise brick every launch at the first SELECT. Repair the
+        // column; bail clearly if core tables are absent.
+        {
+            let has_cloud: Option<String> = tx
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cloud_profiles'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match has_cloud {
+                None => {
+                    anyhow::bail!(
+                        "database is missing the cloud_profiles table (damaged or partially restored state.db); refusing to open"
+                    );
+                }
+                Some(_) => {
+                    let mut stmt = tx.prepare("PRAGMA table_info(cloud_profiles)")?;
+                    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                    let mut has_direction = false;
+                    for c in cols {
+                        if c?.eq_ignore_ascii_case("direction") {
+                            has_direction = true;
+                            break;
+                        }
+                    }
+                    drop(stmt);
+                    if !has_direction {
+                        tracing::warn!(
+                            "repairing drifted schema: adding missing cloud_profiles.direction column"
+                        );
+                        tx.execute(
+                            "ALTER TABLE cloud_profiles ADD COLUMN direction TEXT NOT NULL DEFAULT 'two_way_additive'",
+                            [],
+                        )?;
+                    }
+                }
             }
         }
         tx.commit()?;
@@ -316,6 +435,9 @@ impl DbHandle {
         if preset_rows == 0 {
             // Built-in preset missing (custom-only DB): recreate it so settings
             // alignment keeps working instead of silently no-opping forever.
+            // It is inserted as THE default, so clear any existing default in
+            // the same transaction to keep exactly-one-default invariant.
+            tx.execute("UPDATE import_presets SET is_default = 0", [])?;
             tx.execute(
                 "INSERT OR IGNORE INTO import_presets (
                     id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder,
@@ -370,7 +492,9 @@ impl DbHandle {
                 jpeg_folder: r.get(6)?,
                 video_folder: r.get(7)?,
                 default_categories,
-                transfer_mode: r.get(9)?,
+                // Normalize legacy rows on read: anything but explicit
+                // "move" is the safe "copy" (never a destructive surprise).
+                transfer_mode: normalize_transfer_mode(&r.get::<_, String>(9)?),
                 auto_geotag: r.get::<_, i64>(10)? != 0,
                 auto_cloud_sync: r.get::<_, i64>(11)? != 0,
                 auto_external_sync: r.get::<_, i64>(12)? != 0,
@@ -382,6 +506,7 @@ impl DbHandle {
     }
 
     pub fn upsert_import_preset(&self, preset: &ImportPreset) -> Result<()> {
+        let transfer_mode = normalize_transfer_mode(&preset.transfer_mode);
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = if preset.id.trim().is_empty() {
@@ -427,7 +552,7 @@ impl DbHandle {
                 preset.jpeg_folder,
                 preset.video_folder,
                 serde_json::to_string(&preset.default_categories)?,
-                preset.transfer_mode,
+                transfer_mode,
                 preset.auto_geotag as i64,
                 preset.auto_cloud_sync as i64,
                 preset.auto_external_sync as i64,
@@ -467,7 +592,7 @@ impl DbHandle {
                 settings.jpeg_folder_name = preset.jpeg_folder.clone();
                 settings.video_folder_name = preset.video_folder.clone();
                 settings.default_categories = preset.default_categories.clone();
-                settings.transfer_mode = preset.transfer_mode.clone();
+                settings.transfer_mode = transfer_mode.clone();
                 settings.eject_after_move = preset.eject_after;
                 let settings = settings.clone().sanitized();
                 let json = serde_json::to_string(&settings)?;
@@ -503,12 +628,52 @@ impl DbHandle {
                 [],
             )?;
             if promoted == 0 {
-                tx.execute(
+                let promoted_existing = tx.execute(
                     "UPDATE import_presets SET is_default = 1 WHERE id = (
                         SELECT id FROM import_presets WHERE id != ?1 ORDER BY name ASC LIMIT 1
                     )",
                     params![id],
                 )?;
+                if promoted_existing == 0 {
+                    // No survivor at all (sole custom default, built-in
+                    // absent): seed the built-in preset in this transaction
+                    // so a default always exists instead of leaving the DB
+                    // preset-less until reopen.
+                    let seed_settings: AppSettings = {
+                        let raw_opt: Option<String> = tx
+                            .query_row(
+                                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                                [],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?;
+                        raw_opt
+                            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+                            .unwrap_or_default()
+                    };
+                    let seed_settings = seed_settings.sanitized();
+                    let seed_now = Utc::now().to_rfc3339();
+                    tx.execute(
+                        "INSERT OR IGNORE INTO import_presets (
+                            id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder,
+                            video_folder, default_categories_json, transfer_mode, auto_geotag,
+                            auto_cloud_sync, auto_external_sync, eject_after, is_default, updated_at
+                        ) VALUES ('default-photo-dump', 'Photography Default (Year / Category / Shoot M-dd / RAW·JPEG·VID)',
+                            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, 0, ?9, 1, ?10)",
+                        params![
+                            seed_settings.default_import_root,
+                            seed_settings.folder_template,
+                            seed_settings.date_format,
+                            seed_settings.raw_folder_name,
+                            seed_settings.jpeg_folder_name,
+                            seed_settings.video_folder_name,
+                            serde_json::to_string(&seed_settings.default_categories)?,
+                            seed_settings.transfer_mode,
+                            seed_settings.eject_after_move as i64,
+                            seed_now,
+                        ],
+                    )?;
+                }
             }
         }
         tx.execute("DELETE FROM import_presets WHERE id = ?1", params![id])?;
@@ -608,7 +773,7 @@ impl DbHandle {
             )
             .optional()?;
         let target_changed = existing_target.as_ref().is_some_and(|(lr, rn, rp, _)| {
-            normalize_target_path(lr) != local_root_n
+            !target_paths_equal(lr, &local_root_n)
                 || rn.trim().trim_end_matches(':') != remote_name_n
                 || normalize_target_path(rp.trim_matches('/')) != remote_path_n
         });
@@ -843,7 +1008,7 @@ impl DbHandle {
             // Volume label is identity only when there is no UUID on either side;
             // a rename with a stable UUID must not wipe the manifest.
             let label_matters = vu.trim().is_empty() && volume_uuid_n.is_empty();
-            normalize_target_path(lr) != local_root_n
+            !target_paths_equal(lr, &local_root_n)
                 || !vu.trim().eq_ignore_ascii_case(&volume_uuid_n)
                 || (label_matters && !vl.trim().eq_ignore_ascii_case(&volume_label_n))
                 || normalize_target_path(rd) != dest_path_n
