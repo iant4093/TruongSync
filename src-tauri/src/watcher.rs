@@ -35,7 +35,7 @@ fn volume_key(v: &DetectedVolume) -> (String, String) {
 /// require the expected label match. Any-match UUID alone would let a
 /// cloned serial/label impostor prompt and seed deferred syncs.
 /// All volumes matching a profile's identity (0 = absent, 1 = unique,
-/// >1 = ambiguous/cloned). Kept separate from the exactly-one matcher so
+/// more = ambiguous/cloned). Kept separate from the exactly-one matcher so
 /// purge logic can distinguish ABSENT (purge deferred) from AMBIGUOUS
 /// (retain deferred — the ambiguity may resolve when a clone is removed).
 fn external_profile_candidates<'a>(

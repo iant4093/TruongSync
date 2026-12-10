@@ -834,7 +834,7 @@ mod tests {
             "<trkpt lat=\"45.0\" lon=\"-121.0\"><time>2026-11-01T10:00:00Z</time></trkpt>",
             "<trkpt lat=\"45.3"
         );
-        let segs = parse_gpx_str(&mid_attr).expect("mid-attribute truncation must salvage");
+        let segs = parse_gpx_str(mid_attr).expect("mid-attribute truncation must salvage");
         let pts: usize = segs.iter().map(|s| s.points.len()).sum();
         assert_eq!(pts, 1);
 

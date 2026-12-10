@@ -1638,6 +1638,15 @@ fn scan_local_tree_excluding(
             prune_dirs.push(d);
         }
     }
+    // SUBTREE pruning is scoped to the actual data dir only. exclude_abs
+    // parents contribute exact-file prunes (prune_canon above) + sibling-name
+    // scoping below — pruning a whole parent subtree would nuke any tree
+    // sharing that parent (e.g. a conf placed in a temp/shared root).
+    let prune_subtree_dirs: Vec<PathBuf> =
+        std::fs::canonicalize(truongsync_db::models::StoragePaths::default_data_dir())
+            .ok()
+            .into_iter()
+            .collect();
     // Sibling prune targets in each managed dir (token-bearing backup and
     // DB journal files an exact-filename prune would miss, incl. hardlink
     // aliases of the .bak outside the dir).
@@ -1661,13 +1670,10 @@ fn scan_local_tree_excluding(
     // target can actually appear under this root (the common AppData-vs-
     // Photos layout is disjoint and pays nothing).
     let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let prune_overlap_possible = prune_dirs
+    let prune_overlap_possible = prune_subtree_dirs
         .iter()
         .any(|d| root_canon.starts_with(d) || d.starts_with(&root_canon))
-        || prune_canon.iter().any(|f| {
-            f.parent()
-                .is_some_and(|par| root_canon.starts_with(par) || par.starts_with(&root_canon))
-        });
+        || prune_canon.iter().any(|f| f.starts_with(&root_canon));
     let mut map = HashMap::new();
     let mut exact_collisions = HashSet::new();
     let mut ignored_mac = 0usize;
@@ -1739,7 +1745,9 @@ fn scan_local_tree_excluding(
                     return Err(e).with_context(|| format!("failed to resolve {}", p.display()));
                 }
             };
-            if prune_canon.contains(&canon) || prune_dirs.iter().any(|d| canon.starts_with(d)) {
+            if prune_canon.contains(&canon)
+                || prune_subtree_dirs.iter().any(|d| canon.starts_with(d))
+            {
                 ignored_mac += 1;
                 continue;
             }
