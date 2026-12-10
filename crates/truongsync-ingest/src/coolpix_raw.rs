@@ -134,11 +134,12 @@ pub fn parse_coolpix_footer(
         let expected_16 = pixels.checked_mul(2)?;
         let expected_12 = (size_y as u64).checked_mul(line_jump as u64)?;
         let min_row_bytes_12 = (size_x as usize * 3) / 2;
-        // A genuine 16-bit file has stride exactly 2*width, which also
-        // satisfies the 12-bit length equation — so 16-bit takes precedence
-        // only on that exact stride. Real 12-bit files carry padding
-        // (stride != 2*width), so they never match the 16-bit branch.
-        let is_16 = payload_len == expected_16 && (line_jump as u64) == 2 * size_x as u64;
+        // Firmware writes the SENSOR PITCH as line_jump in BOTH branches, so
+        // a genuine 16-bit file may carry stride > 2*width (row padding).
+        // 16-bit identity is therefore payload == 2*W*H with stride >= 2*W;
+        // the layouts are truly ambiguous only at stride == 2*W (both length
+        // equations hold), decided by sampling at unpack time.
+        let is_16 = payload_len == expected_16 && (line_jump as u64) >= 2 * size_x as u64;
         let is_12 = payload_len == expected_12 && (line_jump as usize) >= min_row_bytes_12;
         let ambiguous_layout = is_16 && is_12;
         let mode = if is_16 {
@@ -160,10 +161,17 @@ pub fn parse_coolpix_footer(
     };
 
     match (validate_block(0x30), validate_block(0x6C)) {
-        // Prefer the primary block on disagreement (e.g. only its Bayer byte
-        // corrupted to another legal value): consistent with accepting a
-        // single valid mirror outright.
-        (Some(a), _) => Some(a),
+        // Both mirrors valid but DISAGREEING (e.g. one Bayer byte corrupted
+        // to another legal value): reject rather than silently preferring
+        // the primary — a wrong-mode decode would corrupt the image.
+        (Some(a), Some(b)) => {
+            if a == b {
+                Some(a)
+            } else {
+                None
+            }
+        }
+        (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
@@ -189,6 +197,34 @@ pub fn probe_coolpix_raw_file(path: &Path) -> Option<CoolpixRawInfo> {
     parse_coolpix_footer(&footer, len)
 }
 
+/// Raw OS-string bytes for byte-wise stem comparisons (Unix: bytes;
+/// Windows: UTF-16 code units as little-endian bytes — equality-preserving).
+fn os_str_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        s.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().flat_map(|u| u.to_le_bytes()).collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        s.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Stem equality: ASCII case-insensitive when both sides are UTF-8,
+/// otherwise exact byte equality (non-UTF8 stems must not be dropped).
+fn os_stem_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => os_str_bytes(a) == os_str_bytes(b),
+    }
+}
+
 /// Finds a companion `DSCNxxxx.JPG` (or `.jpg`/`.JPEG`/`.jpeg`) next to `raw_path`.
 pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
     // Bare relative filenames have parent Some("") — read_dir("") always
@@ -197,9 +233,14 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let stem = raw_path.file_stem()?.to_string_lossy();
+    // Byte-wise stem handling: non-UTF8 stems must still match companions
+    // (lossy conversion never matches the real directory entry).
+    let stem_os = raw_path.file_stem()?;
     for ext in ["JPG", "jpg", "JPEG", "jpeg"] {
-        let cand = parent.join(format!("{stem}.{ext}"));
+        let mut cand_name = std::ffi::OsString::from(stem_os);
+        cand_name.push(".");
+        cand_name.push(ext);
+        let cand = parent.join(cand_name);
         if cand.is_file() {
             return Some(cand);
         }
@@ -214,13 +255,13 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
             if !p.is_file() {
                 continue;
             }
-            let Some(p_stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            let Some(p_stem) = p.file_stem() else {
                 continue;
             };
             let Some(p_ext) = p.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if p_stem.eq_ignore_ascii_case(&stem)
+            if os_stem_eq(p_stem, stem_os)
                 && (p_ext.eq_ignore_ascii_case("jpg") || p_ext.eq_ignore_ascii_case("jpeg"))
             {
                 matches.push(p);
@@ -236,8 +277,12 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
             }
         };
         matches.sort_by(|a, b| {
-            let a_exact = a.file_stem().and_then(|s| s.to_str()) == Some(stem.as_ref());
-            let b_exact = b.file_stem().and_then(|s| s.to_str()) == Some(stem.as_ref());
+            let a_exact = a
+                .file_stem()
+                .is_some_and(|s| os_stem_eq(s, stem_os) && s == stem_os);
+            let b_exact = b
+                .file_stem()
+                .is_some_and(|s| os_stem_eq(s, stem_os) && s == stem_os);
             b_exact
                 .cmp(&a_exact)
                 .then(ext_rank(a).cmp(&ext_rank(b)))
@@ -269,18 +314,64 @@ pub fn unpack_pixels_u16(payload: &[u8], info: &CoolpixRawInfo) -> Result<(Vec<u
     let mut max_px: u16 = 0;
 
     // Ambiguous layout (stride == 2*width satisfies both length equations):
-    // sample the first row's padding bytes — packed-12 pads with 0xFF while
-    // 16-bit low bytes (12-bit values shifted left 4) are multiples of 16.
+    // score BOTH signatures across many rows — packed-12 pads each row with
+    // 0xFF bytes, while genuine 16-bit low bytes (12-bit values shifted
+    // left 4) ALWAYS have a zero low nibble. The low-nibble test is the
+    // primary discriminator (a real packed-12 row 0 is never all-0xFF, so
+    // a row-0-only padding test misclassifies). Unclear scores bail.
     let effective_mode = if info.ambiguous_layout {
         let stride = info.line_jump as usize;
         let row_bytes = (w * 3) / 2;
-        let padding_all_ff = stride > row_bytes
-            && payload.len() >= stride
-            && payload[row_bytes..stride].iter().all(|&b| b == 0xFF);
-        if padding_all_ff {
+        let rows_to_check = h.min(128);
+        let row_step = (h / rows_to_check.max(1)).max(1);
+        let mut pad_total: u64 = 0;
+        let mut pad_ff: u64 = 0;
+        let mut low_total: u64 = 0;
+        let mut low_zero: u64 = 0;
+        let mut y = 0usize;
+        while y < h {
+            let base = y * stride;
+            if base + stride > payload.len() {
+                break;
+            }
+            if stride > row_bytes {
+                for &b in &payload[base + row_bytes..base + stride] {
+                    pad_total += 1;
+                    if b == 0xFF {
+                        pad_ff += 1;
+                    }
+                }
+            }
+            // 16-bit low bytes sit at odd offsets within the row payload.
+            let mut i = base + 1;
+            let row_end = base + stride;
+            while i + 1 <= row_end && i < payload.len() {
+                low_total += 1;
+                if payload[i] & 0x0F == 0 {
+                    low_zero += 1;
+                }
+                i += 2;
+            }
+            y += row_step;
+        }
+        let unpacked_score = if low_total > 0 {
+            low_zero as f64 / low_total as f64
+        } else {
+            0.0
+        };
+        let packed_score = if pad_total > 0 {
+            pad_ff as f64 / pad_total as f64
+        } else {
+            0.0
+        };
+        if unpacked_score >= 0.95 {
+            PackMode::Unpacked16BeMsb
+        } else if packed_score >= 0.90 || unpacked_score <= 0.50 {
             PackMode::Packed12Be
         } else {
-            PackMode::Unpacked16BeMsb
+            return Err(anyhow!(
+                "ambiguous Coolpix layout: signatures unclear (low-nibble-zero {unpacked_score:.2}, padding-0xFF {packed_score:.2})"
+            ));
         }
     } else {
         info.mode
@@ -594,6 +685,78 @@ impl<'a> TiffReader<'a> {
     }
 }
 
+/// Strict calendar validation for EXIF ASCII date-times ("YYYY:MM:DD
+/// HH:MM:SS"). Unvalidated strings propagate verbatim into the DNG header.
+fn valid_exif_datetime(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 19
+        || b[4] != b':'
+        || b[7] != b':'
+        || b[10] != b' '
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> { s.get(from..from + len)?.parse().ok() };
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(sec)) = (
+        num(0, 4),
+        num(5, 2),
+        num(8, 2),
+        num(11, 2),
+        num(14, 2),
+        num(17, 2),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 60 {
+        return false;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let dim = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    d >= 1 && d <= dim
+}
+
+/// Strict calendar validation for GPS date stamps ("YYYY:MM:DD").
+fn valid_gps_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b':' || b[7] != b':' {
+        return false;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> { s.get(from..from + len)?.parse().ok() };
+    let (Some(y), Some(mo), Some(d)) = (num(0, 4), num(5, 2), num(8, 2)) else {
+        return false;
+    };
+    if !(1..=12).contains(&mo) {
+        return false;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let dim = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    d >= 1 && d <= dim
+}
+
 fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
     let mut meta = CompanionExifMeta::default();
     let Some(reader) = TiffReader::new(tiff) else {
@@ -611,7 +774,9 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
             274 if typ == 3 => {
                 meta.orientation = reader.slice_u16(val).filter(|o| (1..=8).contains(o));
             }
-            306 if typ == 2 => meta.date_time = TiffReader::slice_ascii(val),
+            306 if typ == 2 => {
+                meta.date_time = TiffReader::slice_ascii(val).filter(|s| valid_exif_datetime(s))
+            }
             34665 if typ == 4 => exif_ifd_off = reader.slice_u32(val).map(|v| v as usize),
             34853 if typ == 4 => gps_ifd_off = reader.slice_u32(val).map(|v| v as usize),
             _ => {}
@@ -630,8 +795,14 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
                 34855 if typ == 3 => {
                     meta.iso = reader.slice_u16(val).filter(|v| *v > 0);
                 }
-                36867 if typ == 2 => meta.date_time_original = TiffReader::slice_ascii(val),
-                36868 if typ == 2 => meta.date_time_digitized = TiffReader::slice_ascii(val),
+                36867 if typ == 2 => {
+                    meta.date_time_original =
+                        TiffReader::slice_ascii(val).filter(|s| valid_exif_datetime(s))
+                }
+                36868 if typ == 2 => {
+                    meta.date_time_digitized =
+                        TiffReader::slice_ascii(val).filter(|s| valid_exif_datetime(s))
+                }
                 37380 if typ == 10 => meta.exposure_bias = reader.slice_srational(val),
                 37386 if typ == 5 => {
                     meta.focal_length = reader.slice_rational(val).filter(|(n, _)| *n > 0);
@@ -692,7 +863,9 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
                 }
                 17 if typ == 5 => img_dir = reader.slice_rational(val),
                 18 if typ == 2 => map_datum = TiffReader::slice_ascii(val),
-                29 if typ == 2 => date_stamp = TiffReader::slice_ascii(val),
+                29 if typ == 2 => {
+                    date_stamp = TiffReader::slice_ascii(val).filter(|s| valid_gps_date(s))
+                }
                 _ => {}
             }
         }
@@ -721,6 +894,11 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
             total <= max_deg as u128 * common
         };
         let all_zero = |t: &[(u32, u32); 3]| t.iter().all(|(n, _)| *n == 0);
+        // Bound altitude (≤1,000,000 m, cross-multiplied): drop the
+        // altitude PAIR only — a junk altitude must not poison an
+        // otherwise valid fix, nor propagate absurd values.
+        let alt =
+            alt.filter(|(n, d)| *d > 0 && (*n as u64) <= 1_000_000u64.saturating_mul(*d as u64));
         if let (Some(lat_ref), Some(lat), Some(lon_ref), Some(lon)) = (lat_ref, lat, lon_ref, lon) {
             // Zero-fix = BOTH axes zero (dummy indoor IFD). A genuine fix on
             // the equator (lat all-zero) or prime meridian (lon all-zero)
@@ -867,7 +1045,11 @@ fn estimate_wb_from_companion_jpeg(
             }
         }
     }
-    if raw_cnt <= 100 {
+    // Same meaningful-fraction requirement as the JPEG path below (both
+    // sides ≥5% of the center region, >100 samples) — an absolute count
+    // alone admits noise fringes on large sensors.
+    let raw_center = ((y1 - y0) as u64).saturating_mul((x1 - x0) as u64);
+    if raw_cnt <= 100 || raw_cnt * 20 < raw_center {
         return None;
     }
 
@@ -957,7 +1139,10 @@ fn tiff_type_size(typ: u16) -> usize {
     }
 }
 
-fn pack_ifd(mut entries: Vec<(u16, u16, Vec<u8>)>, base_offset: u32) -> Vec<u8> {
+fn pack_ifd(
+    mut entries: Vec<(u16, u16, Vec<u8>)>,
+    base_offset: u32,
+) -> std::result::Result<Vec<u8>, anyhow::Error> {
     entries.sort_by_key(|(tag, _, _)| *tag);
     let ifd_size = 2 + entries.len() * 12 + 4;
     let mut data_cursor = base_offset as usize + ifd_size;
@@ -967,11 +1152,14 @@ fn pack_ifd(mut entries: Vec<(u16, u16, Vec<u8>)>, base_offset: u32) -> Vec<u8> 
     let pad_after_ifd = data_cursor - (base_offset as usize + ifd_size);
 
     let mut out = Vec::with_capacity(ifd_size + 256);
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    let entry_count =
+        u16::try_from(entries.len()).map_err(|_| anyhow!("IFD entry count exceeds u16 range"))?;
+    out.extend_from_slice(&entry_count.to_le_bytes());
     let mut extra: Vec<u8> = Vec::new();
 
     for (tag, typ, val_bytes) in entries {
-        let count = (val_bytes.len() / tiff_type_size(typ)) as u32;
+        let count = u32::try_from(val_bytes.len() / tiff_type_size(typ))
+            .map_err(|_| anyhow!("IFD value count exceeds u32 range"))?;
         out.extend_from_slice(&tag.to_le_bytes());
         out.extend_from_slice(&typ.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
@@ -979,7 +1167,8 @@ fn pack_ifd(mut entries: Vec<(u16, u16, Vec<u8>)>, base_offset: u32) -> Vec<u8> 
             out.extend_from_slice(&val_bytes);
             out.resize(out.len() + (4 - val_bytes.len()), 0);
         } else {
-            let val_off = (data_cursor + extra.len()) as u32;
+            let val_off = u32::try_from(data_cursor + extra.len())
+                .map_err(|_| anyhow!("IFD value offset exceeds u32 range"))?;
             out.extend_from_slice(&val_off.to_le_bytes());
             extra.extend_from_slice(&val_bytes);
             if !extra.len().is_multiple_of(2) {
@@ -991,7 +1180,7 @@ fn pack_ifd(mut entries: Vec<(u16, u16, Vec<u8>)>, base_offset: u32) -> Vec<u8> 
     out.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
     out.resize(out.len() + pad_after_ifd, 0);
     out.extend_from_slice(&extra);
-    out
+    Ok(out)
 }
 
 fn ascii_nul(s: &str) -> Vec<u8> {
@@ -1258,7 +1447,7 @@ pub fn build_dng_header(
             },
         ),
         ifd0_offset,
-    );
+    )?;
     let mut cursor = ifd0_offset as usize + dummy_ifd0.len();
     if !cursor.is_multiple_of(4) {
         cursor += 4 - (cursor % 4);
@@ -1270,7 +1459,7 @@ pub fn build_dng_header(
         exif_offset = Some(
             u32::try_from(cursor).map_err(|_| anyhow!("DNG header layout exceeds u32 offsets"))?,
         );
-        exif_block = pack_ifd(exif_entries, exif_offset.unwrap());
+        exif_block = pack_ifd(exif_entries, exif_offset.unwrap())?;
         cursor += exif_block.len();
         if !cursor.is_multiple_of(4) {
             cursor += 4 - (cursor % 4);
@@ -1283,7 +1472,7 @@ pub fn build_dng_header(
         gps_offset = Some(
             u32::try_from(cursor).map_err(|_| anyhow!("DNG header layout exceeds u32 offsets"))?,
         );
-        gps_block = pack_ifd(gps_entries, gps_offset.unwrap());
+        gps_block = pack_ifd(gps_entries, gps_offset.unwrap())?;
         cursor += gps_block.len();
     }
 
@@ -1296,26 +1485,61 @@ pub fn build_dng_header(
     let final_ifd0 = pack_ifd(
         build_ifd0(strip_offset, exif_offset, gps_offset),
         ifd0_offset,
-    );
+    )?;
 
+    // Bounds-check BEFORE every resize: resize() silently truncates an
+    // over-long header to the target length, masking layout overflow.
     let mut header = Vec::with_capacity(strip_offset as usize);
     header.extend_from_slice(b"II");
     header.extend_from_slice(&42u16.to_le_bytes());
     header.extend_from_slice(&ifd0_offset.to_le_bytes());
     header.extend_from_slice(&final_ifd0);
     if let Some(off) = exif_offset {
+        if header.len() > off as usize {
+            anyhow::bail!("DNG header layout overflow before ExifIFD");
+        }
         header.resize(off as usize, 0);
         header.extend_from_slice(&exif_block);
     }
     if let Some(off) = gps_offset {
+        if header.len() > off as usize {
+            anyhow::bail!("DNG header layout overflow before GPSIFD");
+        }
         header.resize(off as usize, 0);
         header.extend_from_slice(&gps_block);
+    }
+    if header.len() > strip_offset as usize {
+        anyhow::bail!("DNG header layout overflow before pixel strip");
     }
     header.resize(strip_offset as usize, 0);
     if header.len() != strip_offset as usize {
         anyhow::bail!("DNG header length mismatch (layout overflow)");
     }
     Ok(header)
+}
+
+/// A companion candidate is usable when its JPEG headers decode (WB path)
+/// or its EXIF yields at least one field (metadata path). First-readable
+/// garbage must not be claimed as a full companion.
+fn companion_bytes_usable(bytes: &[u8]) -> bool {
+    let meta = parse_jpeg_exif_and_gps(bytes);
+    if meta.orientation.is_some()
+        || meta.date_time.is_some()
+        || meta.exposure_time.is_some()
+        || meta.f_number.is_some()
+        || meta.iso.is_some()
+        || meta.date_time_original.is_some()
+        || meta.date_time_digitized.is_some()
+        || meta.exposure_bias.is_some()
+        || meta.focal_length.is_some()
+        || meta.focal_length_35mm.is_some()
+        || meta.gps.is_some()
+    {
+        return true;
+    }
+    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
+    decoder.decode_headers().is_ok() && decoder.info().is_some()
 }
 
 #[allow(dead_code)] // provenance fields retained for diagnostics/future use
@@ -1375,16 +1599,42 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
     } else {
         "unreadable".to_string()
     };
+    // 64 MiB cap enforced BEFORE reading (metadata precheck + capped
+    // read): a whole-file read first would allocate unboundedly on a
+    // crafted/huge sibling. A candidate counts only when USABLE (JPEG
+    // headers decode or EXIF yields any field) — first-readable must not
+    // be claimed "full" regardless of content.
+    const COMPANION_CAP: u64 = 64 * 1024 * 1024;
+    let mut saw_bytes = false;
     for cand in &planned {
-        match std::fs::read(cand) {
-            Ok(bytes) if bytes.len() <= 64 * 1024 * 1024 => {
-                jpg_bytes = Some(bytes);
-                companion_status = "full".to_string();
-                break;
-            }
-            Ok(_) => companion_status = "oversized".to_string(),
-            Err(_) => {}
+        let Ok(meta) = std::fs::metadata(cand) else {
+            continue;
+        };
+        if meta.len() > COMPANION_CAP {
+            companion_status = "oversized".to_string();
+            continue;
         }
+        let bytes: Option<Vec<u8>> = std::fs::File::open(cand)
+            .ok()
+            .and_then(|f| {
+                use std::io::Read as _;
+                let mut buf = Vec::with_capacity(meta.len() as usize);
+                f.take(COMPANION_CAP + 1)
+                    .read_to_end(&mut buf)
+                    .ok()
+                    .map(|_| buf)
+            })
+            .filter(|b| (b.len() as u64) <= COMPANION_CAP);
+        let Some(bytes) = bytes else { continue };
+        saw_bytes = true;
+        if companion_bytes_usable(&bytes) {
+            jpg_bytes = Some(bytes);
+            companion_status = "full".to_string();
+            break;
+        }
+    }
+    if jpg_bytes.is_none() && saw_bytes && companion_status == "unreadable" {
+        companion_status = "unusable".to_string();
     }
 
     let exif_meta = jpg_bytes

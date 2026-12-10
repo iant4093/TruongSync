@@ -80,6 +80,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -89,6 +90,10 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -98,6 +103,9 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
 }
 
@@ -133,6 +141,13 @@ pub fn sanitize_segment(input: &str) -> String {
         return "Untitled".into();
     }
     if is_windows_reserved_name(&s) {
+        if s.len() >= 255 {
+            let mut c2 = s.len() - 1;
+            while c2 > 0 && !s.is_char_boundary(c2) {
+                c2 -= 1;
+            }
+            s.truncate(c2);
+        }
         s.insert(0, '_');
     }
     // Cap at the 255-byte component limit on a char boundary, then re-clean
@@ -143,13 +158,28 @@ pub fn sanitize_segment(input: &str) -> String {
             cut -= 1;
         }
         s.truncate(cut);
+        // Unicode-whitespace trim (not just ASCII '.'/' '): the reserved
+        // check trims Unicode whitespace, so "CON"+NBSPs must collapse to
+        // "CON" HERE before re-checking — otherwise '_' insertion over a
+        // 255-byte string breaches the cap.
+        s = s.trim_end().to_string();
         while s.ends_with('.') || s.ends_with(' ') {
             s.pop();
         }
+        s = s.trim_end().to_string();
         if s.is_empty() {
             return "Untitled".into();
         }
         if is_windows_reserved_name(&s) {
+            if s.len() >= 255 {
+                // Drop one char so the '_' prefix stays within the cap.
+                let mut c2 = s.len() - 1;
+                while c2 > 0 && !s.is_char_boundary(c2) {
+                    c2 -= 1;
+                }
+                s.truncate(c2);
+                s = s.trim_end().to_string();
+            }
             s.insert(0, '_');
         }
     }
@@ -187,33 +217,48 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
     // length: ~90 CJK chars + ext can exceed 255 bytes), preserving the
     // extension and re-applying trailing/reserved cleanup within budget.
     if cleaned.len() > 255 {
+        // Only preserve extensions ≤251 bytes: a 255-byte ext leaves no
+        // stem budget and the "file" fallback would overflow the cap.
         let (stem, ext) = match cleaned.rfind('.') {
-            Some(i) if i > 0 && cleaned.len() - i <= 255 => {
+            Some(i) if i > 0 && cleaned.len() - i <= 251 => {
                 (cleaned[..i].to_string(), cleaned[i..].to_string())
             }
             _ => (cleaned.clone(), String::new()),
         };
         let budget = 255usize.saturating_sub(ext.len());
-        let mut cut = stem.len().min(budget);
-        while cut > 0 && !stem.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let mut stem2 = stem[..cut].to_string();
-        while stem2.ends_with('.') || stem2.ends_with(' ') {
-            stem2.pop();
-        }
+        let truncate_stem = |stem: &str, budget: usize| -> String {
+            let mut cut = stem.len().min(budget);
+            while cut > 0 && !stem.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let mut s = stem[..cut].to_string();
+            while s.ends_with('.') || s.ends_with(' ') {
+                s.pop();
+            }
+            s
+        };
+        let mut stem2 = truncate_stem(&stem, budget);
         if stem2.is_empty() {
+            // Truncate the fallback to budget (budget ≥ 4 since ext ≤ 251,
+            // but stay safe if ext grew via the no-preserve path).
             stem2 = "file".to_string();
+            if stem2.len() > budget {
+                stem2.truncate(budget);
+            }
         }
         cleaned = format!("{stem2}{ext}");
         if is_windows_reserved_name(&cleaned) {
-            // '_' prefix would overflow again: drop one stem char first.
+            // '_' prefix would overflow again: drop one stem char first,
+            // then re-cap (fallback included).
             stem2.pop();
             while stem2.ends_with('.') || stem2.ends_with(' ') {
                 stem2.pop();
             }
             if stem2.is_empty() {
                 stem2 = "file".to_string();
+                if stem2.len() > budget.saturating_sub(1) {
+                    stem2.truncate(budget.saturating_sub(1));
+                }
             }
             cleaned = format!("_{stem2}{ext}");
         }
@@ -326,13 +371,30 @@ pub fn resolve_destination_dir(ctx: &TemplateContext<'_>) -> PathBuf {
     dest
 }
 
+/// True when a template segment contains a `{type}` placeholder token.
+/// Expansion trims token whitespace (`{ Type }` expands), so detection must
+/// parse brace tokens and compare trim+lowercase — a raw substring check
+/// misses spaced tokens and overruns the shoot root into later segments.
+fn segment_is_type_token(seg: &str) -> bool {
+    let mut rest = seg;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else { break };
+        if after[..close].trim().eq_ignore_ascii_case("type") {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
+}
+
 /// Resolves the shoot root folder (the ancestor directory preceding any `{Type}` segment).
 pub fn resolve_shoot_root_dir(ctx: &TemplateContext<'_>) -> PathBuf {
     let before_type = ctx
         .template
         .replace('\\', "/")
         .split('/')
-        .take_while(|s| !s.to_ascii_lowercase().contains("{type}"))
+        .take_while(|s| !segment_is_type_token(s))
         .collect::<Vec<_>>()
         .join("/");
     let sub = TemplateContext {
@@ -380,12 +442,25 @@ pub fn list_or_init_year_categories(
     if !year_dir.exists() {
         if create_if_missing && !base_root.as_os_str().is_empty() {
             std::fs::create_dir_all(&year_dir)?;
+            // Revalidate AFTER creation: a swap of year_dir for a symlink
+            // to an outside dir during create_dir_all must be caught
+            // before any category lands outside base_root. (The residual
+            // check-then-create race needs handle-relative mkdir.) Also
+            // single-level create_dir on the verified parent so a planted
+            // symlink errors instead of being followed where possible.
+            ensure_contained(&year_dir)?;
             for cat in default_categories {
                 let c = sanitize_segment(cat);
                 if !c.is_empty() {
+                    ensure_contained(&year_dir)?;
                     let cat_dir = year_dir.join(c);
                     ensure_contained(&cat_dir)?;
-                    std::fs::create_dir_all(cat_dir)?;
+                    match std::fs::create_dir(&cat_dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(_) => std::fs::create_dir_all(&cat_dir)?,
+                    }
+                    ensure_contained(&cat_dir)?;
                 }
             }
         } else {
@@ -398,11 +473,20 @@ pub fn list_or_init_year_categories(
     let mut categories = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&year_dir) {
         for entry in rd.flatten() {
-            if entry.path().is_dir() {
-                let name: String = entry.file_name().to_string_lossy().nfc().collect();
-                if !name.starts_with('.') {
-                    categories.push(name);
-                }
+            // DirEntry::file_type does NOT follow symlinks: a planted
+            // year/<name> symlink to an outside dir must not be listed as
+            // a category (selection would write outside the root). Skip
+            // symlink entries entirely, and any entry resolving outside.
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            if ensure_contained(&entry.path()).is_err() {
+                continue;
+            }
+            let name: String = entry.file_name().to_string_lossy().nfc().collect();
+            if !name.starts_with('.') {
+                categories.push(name);
             }
         }
     }
