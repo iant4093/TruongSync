@@ -29,51 +29,75 @@ fn is_macos_real_volume_mount(vol_mount: &Path) -> bool {
     m_meta.dev() != vols_meta.dev()
 }
 
+/// macOS mount guard for `/Volumes/<name>` paths: absolutize, lexically
+/// resolve `.`/`..` FAILING CLOSED when a `..` would pop a nonexistent or
+/// symlinked segment (kernel resolution differs there), then require the
+/// CANONICAL target to be a real mount under /Volumes — a symlink alias to
+/// a stale placeholder dir (same dev as /Volumes) is not mounted. The only
+/// symlink exemption is the firmlink resolving exactly to `/`.
+#[cfg(target_os = "macos")]
+fn macos_volumes_guard(path: &Path) -> Result<()> {
+    use std::path::Component;
+    let abs: PathBuf = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut segs: Vec<String> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir => segs.push("/".into()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if segs.len() > 1 {
+                    // Pop only a REAL directory segment: nonexistent or
+                    // symlink segments resolve differently in the kernel.
+                    let cur: PathBuf = segs.iter().collect();
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(m) if !m.file_type().is_symlink() => {
+                            segs.pop();
+                        }
+                        _ => {
+                            return Err(anyhow!(
+                                "Destination volume '{}' is not mounted.",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
+            Component::Prefix(_) => {}
+        }
+    }
+    if segs.first().map(String::as_str) == Some("/")
+        && segs
+            .get(1)
+            .is_some_and(|s| s.eq_ignore_ascii_case("Volumes"))
+    {
+        if let Some(first) = segs.get(2) {
+            let vol_mount = Path::new("/Volumes").join(first);
+            return match std::fs::canonicalize(&vol_mount) {
+                Ok(c) if c == Path::new("/") => Ok(()),
+                Ok(c) if is_macos_real_volume_mount(&c) => Ok(()),
+                _ => Err(anyhow!(
+                    "Destination volume '{}' is not mounted.",
+                    vol_mount.display()
+                )),
+            };
+        }
+    }
+    Ok(())
+}
+
 /// Returns free bytes available on the filesystem containing `path`.
 /// Refuses to silently fall back to Macintosh HD or `C:` when a target volume/drive/UNC share
 /// is not mounted.
 pub fn disk_free_bytes(path: &Path) -> Result<u64> {
     #[cfg(target_os = "macos")]
-    {
-        use std::path::Component;
-        // Lexically normalize ./.. FIRST: `/Volumes/../Volumes/<X>` or a
-        // home-symlink alias must not skip the mount check below.
-        let mut segs: Vec<String> = Vec::new();
-        for comp in path.components() {
-            match comp {
-                Component::RootDir => segs.push("/".into()),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if segs.last().is_some_and(|l| l != "/") {
-                        segs.pop();
-                    }
-                }
-                Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
-                Component::Prefix(_) => {}
-            }
-        }
-        if segs.first().map(String::as_str) == Some("/")
-            && segs
-                .get(1)
-                .is_some_and(|s| s.eq_ignore_ascii_case("Volumes"))
-        {
-            if let Some(first) = segs.get(2) {
-                let first = std::path::OsStr::new(first);
-                let vol_mount = Path::new("/Volumes").join(first);
-                let is_root_symlink = std::fs::symlink_metadata(&vol_mount)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
-                if !vol_mount.exists()
-                    || (!is_root_symlink && !is_macos_real_volume_mount(&vol_mount))
-                {
-                    return Err(anyhow!(
-                        "Destination volume '{}' is not mounted.",
-                        vol_mount.display()
-                    ));
-                }
-            }
-        }
-    }
+    macos_volumes_guard(path)?;
 
     let probe = existing_ancestor(path)?;
     #[cfg(unix)]
@@ -131,6 +155,12 @@ pub fn disk_free_bytes(path: &Path) -> Result<u64> {
 
 /// Checks OS filesystem read-only mount status (`ST_RDONLY` on Unix / `FILE_READ_ONLY_VOLUME` on Windows).
 pub fn is_filesystem_readonly(path: &Path) -> Option<bool> {
+    // Unmounted /Volumes targets answer None (unknown), never the boot
+    // volume's flags via ancestor fallback.
+    #[cfg(target_os = "macos")]
+    if macos_volumes_guard(path).is_err() {
+        return None;
+    }
     let probe = existing_ancestor(path).ok()?;
     #[cfg(unix)]
     {
@@ -566,7 +596,27 @@ fn is_windows_volume_pnp_removable(handle: windows::Win32::Foundation::HANDLE) -
     let Some(mut cur) = matched_devinst else {
         return false;
     };
-    for _ in 0..4 {
+    // Check capabilities at EVERY node (including bridges) before any
+    // service-name break, and walk deep enough for Thunderbolt/USB4
+    // enclosures (disk -> bridge -> PCI -> USB4 router -> ...). The old
+    // service-first break at "pci" plus a 4-node cap missed those.
+    for _ in 0..10 {
+        let mut caps: u32 = 0;
+        let mut cap_len = std::mem::size_of::<u32>() as u32;
+        if unsafe {
+            CM_Get_DevNode_Registry_PropertyW(
+                cur,
+                CM_DRP_CAPABILITIES,
+                None,
+                Some((&mut caps as *mut u32).cast()),
+                &mut cap_len,
+                0,
+            )
+        } == CR_SUCCESS
+            && (caps & CM_DEVCAP_REMOVABLE.0) != 0
+        {
+            return true;
+        }
         let mut svc_buf = [0u16; 128];
         let mut svc_len = std::mem::size_of_val(&svc_buf) as u32;
         if unsafe {
@@ -587,28 +637,9 @@ fn is_windows_volume_pnp_removable(handle: windows::Win32::Foundation::HANDLE) -
             let svc = OsString::from_wide(&svc_buf[..end])
                 .to_string_lossy()
                 .to_ascii_lowercase();
-            if matches!(
-                svc.as_str(),
-                "usbhub" | "usbhub3" | "usbhub2" | "pci" | "acpi" | "usbxhci" | "usbehci"
-            ) {
+            if matches!(svc.as_str(), "acpi" | "root" | "swenum") {
                 break;
             }
-        }
-        let mut caps: u32 = 0;
-        let mut cap_len = std::mem::size_of::<u32>() as u32;
-        if unsafe {
-            CM_Get_DevNode_Registry_PropertyW(
-                cur,
-                CM_DRP_CAPABILITIES,
-                None,
-                Some((&mut caps as *mut u32).cast()),
-                &mut cap_len,
-                0,
-            )
-        } == CR_SUCCESS
-            && (caps & CM_DEVCAP_REMOVABLE.0) != 0
-        {
-            return true;
         }
         let mut parent = 0u32;
         if unsafe { CM_Get_Parent(&mut parent, cur, 0) } != CR_SUCCESS || parent == 0 {
@@ -692,11 +723,15 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
     .is_ok()
         && (desc_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
 
-    // Variable-length descriptor strings can exceed the fixed 512-byte buf:
-    // retry once with the required size (capped) before giving up.
+    // Variable-length descriptor strings can exceed the fixed 512-byte buf.
+    // On ERROR_INSUFFICIENT_BUFFER, lpBytesReturned is only the bytes
+    // COPIED (≤512) — the REQUIRED size lives in the descriptor header's
+    // Size field (first u32). Read that and retry once (capped).
+    let header_required = (desc_buf[0] & 0xFFFF_FFFF) as u32;
+    let required_total = desc_bytes.max(header_required);
     let mut desc_storage: Vec<u64> = Vec::new();
-    if !ok && desc_bytes > std::mem::size_of_val(&desc_buf) as u32 && desc_bytes <= 64 * 1024 {
-        desc_storage = vec![0u64; (desc_bytes as usize).div_ceil(8)];
+    if required_total > std::mem::size_of_val(&desc_buf) as u32 && required_total <= 64 * 1024 {
+        desc_storage = vec![0u64; (required_total as usize).div_ceil(8)];
         let mut retry_bytes = 0u32;
         ok = unsafe {
             DeviceIoControl(
@@ -705,7 +740,7 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
                 Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
                 std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
                 Some(desc_storage.as_mut_ptr().cast()),
-                desc_bytes,
+                required_total,
                 Some(&mut retry_bytes),
                 None,
             )
@@ -802,10 +837,13 @@ fn list_windows_volumes() -> Vec<DetectedVolume> {
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
+    // Normalize via the strict validator ("C:", "C:\", "\\?\C:\" all map
+    // to the bare root) so the system-drive skip cannot be bypassed by
+    // env spelling; fall back to C: for listing purposes only.
     let sys_drive = std::env::var("SystemDrive")
-        .unwrap_or_else(|_| "C:".into())
-        .trim_end_matches('\\')
-        .to_string()
+        .ok()
+        .and_then(|v| validate_windows_drive_root(v.trim()))
+        .unwrap_or_else(|| "C:".to_string())
         + "\\";
 
     let mut buf = vec![0u16; 512];
@@ -931,16 +969,19 @@ pub fn find_mounted_volume(volume_uuid: &str, volume_label: &str) -> Option<Dete
         // For `label:<name>` the expected label comes from the UUID itself;
         // for `serial:<n>` it comes from the stored profile label. An absent
         // expected label never matches (no empty-label exemption).
-        let expected_label: Option<String> =
-            if uuid.len() > 6 && uuid[..6].eq_ignore_ascii_case("label:") {
-                let expected = uuid[6..].trim().to_string();
-                (!expected.is_empty()).then_some(expected)
-            } else if synthetic {
-                let expected = volume_label.trim().to_string();
-                (!expected.is_empty()).then_some(expected)
-            } else {
-                None
-            };
+        let expected_label: Option<String> = if uuid.len() > 6
+            && uuid
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("label:"))
+        {
+            let expected = uuid[6..].trim().to_string();
+            (!expected.is_empty()).then_some(expected)
+        } else if synthetic {
+            let expected = volume_label.trim().to_string();
+            (!expected.is_empty()).then_some(expected)
+        } else {
+            None
+        };
         let mut matches: Vec<DetectedVolume> = vols
             .into_iter()
             .filter(|v| {
@@ -1121,9 +1162,21 @@ pub fn eject_volume(mount_path: &Path) -> Result<()> {
                     mount_path.display()
                 )
             })?;
-        if let Ok(sys_drive) = std::env::var("SystemDrive") {
-            if sys_drive.trim().eq_ignore_ascii_case(&drive) {
+        // System-drive guard, fail-closed: normalize via the strict drive
+        // validator (handles "C:", "C:\", missing var) — if the system
+        // drive cannot be determined, refuse rather than guess.
+        let sys_drive = std::env::var("SystemDrive")
+            .ok()
+            .and_then(|v| validate_windows_drive_root(v.trim()));
+        match sys_drive {
+            Some(sys) if sys.eq_ignore_ascii_case(&drive) => {
                 return Err(anyhow!("Refusing to eject Windows system drive {drive}."));
+            }
+            Some(_) => {}
+            None => {
+                return Err(anyhow!(
+                    "Could not determine the Windows system drive; refusing to eject {drive}."
+                ));
             }
         }
 
@@ -1231,6 +1284,14 @@ pub fn eject_volume(mount_path: &Path) -> Result<()> {
                 )
             }
             .map_err(|e| anyhow!("Could not identify storage device for {drive}: {e}"))?;
+            // Require the full struct back: a short/zero return would leave
+            // sdn zeroed and could match a zeroed candidate device node,
+            // ejecting the WRONG device.
+            if returned < std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32 {
+                return Err(anyhow!(
+                    "Could not identify storage device for {drive} (short device-number response)."
+                ));
+            }
             sdn
         };
 
@@ -1344,6 +1405,7 @@ pub fn eject_volume(mount_path: &Path) -> Result<()> {
                 )
             }
             .is_ok()
+                && ret >= std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32
                 && disk_sdn.DeviceType == vol_num.DeviceType
                 && disk_sdn.DeviceNumber == vol_num.DeviceNumber
             {
@@ -1463,7 +1525,7 @@ pub fn eject_volume(mount_path: &Path) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = mount_path;
-        Ok(())
+        Err(anyhow!("Safe eject is not supported on this platform"))
     }
 }
 

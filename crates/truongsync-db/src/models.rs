@@ -2,12 +2,40 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
+/// DOS/Win32 segment classification (mirrors the single-pass rule in
+/// commands' lexical resolver): trim trailing SPACES only first — exactly
+/// `..` is a parent; otherwise strip trailing dots/spaces (".. ." and
+/// "..." are current-dir, "Photos." is "Photos"). Sync keys must use these
+/// canonical forms on every platform because the same tree syncs to
+/// Windows volumes where the kernel applies them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelSegKind {
+    Normal(String),
+    Current,
+    Parent,
+}
+
+pub fn classify_rel_segment(seg: &str) -> RelSegKind {
+    let t = seg.trim_end_matches(' ');
+    if t == ".." {
+        return RelSegKind::Parent;
+    }
+    let v = seg.trim_end_matches(['.', ' ']);
+    if v.is_empty() {
+        RelSegKind::Current
+    } else {
+        RelSegKind::Normal(v.to_string())
+    }
+}
+
 /// Normalizes a relative path into OS-agnostic forward-slash NFC form so macOS and Windows
 /// share identical keys in `sync_manifest` and verification diffs.
 pub fn normalize_rel_path(path: &str) -> String {
-    // Segment-wise canonicalization: unify separators, drop empty and `.` segments
-    // (so `./a`, `a//b`, `a/./b`, trailing `/` all key as `a/b`). `..` segments are
-    // preserved here so callers can quarantine them rather than silently flattening.
+    // Segment-wise DOS canonicalization: unify separators, drop empty and
+    // current-dir segments (including DOS dots/spaces-only forms, so
+    // `./a`, `a//b`, `a/./b`, `a/.../b`, `Photos.` all key canonically).
+    // Parent segments canonicalize to exactly `..` so callers can
+    // quarantine them rather than silently flattening.
     let joined = path.replace('\\', "/");
     let joined = if joined.is_ascii() {
         joined
@@ -16,7 +44,11 @@ pub fn normalize_rel_path(path: &str) -> String {
     };
     joined
         .split('/')
-        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .filter_map(|seg| match classify_rel_segment(seg) {
+            RelSegKind::Current => None,
+            RelSegKind::Parent => Some("..".to_string()),
+            RelSegKind::Normal(v) => Some(v),
+        })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -85,6 +117,12 @@ pub fn default_backup_exclude_patterns() -> Vec<String> {
 pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
+    wildcard_match_lower(&p, &t)
+}
+
+/// Glob match over PRE-lowercased char slices (hot paths lowercase once
+/// per pattern/path instead of per prefix probe).
+fn wildcard_match_lower(p: &[char], t: &[char]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_idx, mut match_idx) = (None, 0usize);
 
@@ -120,9 +158,36 @@ pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
     if norm.is_empty() {
         return false;
     }
+    // Slash matching runs on DOS-canonical forms (normalize_rel_path now
+    // canonicalizes trailing dots/spaces per segment on BOTH sides) with a
+    // raw fallback, so `2026/Private.` matches `2026/Private/x.jpg`
+    // wherever the tree was created. Lowercasing happens once per
+    // pattern/path; prefix probes reuse the lowered slices.
+    fn slash_matches(pat: &str, norm: &str) -> bool {
+        let pat_chars: Vec<char> = pat.to_lowercase().chars().collect();
+        let norm_chars: Vec<char> = norm.to_lowercase().chars().collect();
+        if wildcard_match_lower(&pat_chars, &norm_chars) {
+            return true;
+        }
+        // Slash patterns also exclude everything under a matched ancestor
+        // dir (e.g. `2026/Private` excludes `2026/Private/IMG.jpg`).
+        let mut prefix: Vec<char> = Vec::new();
+        for seg in norm.split('/') {
+            if !prefix.is_empty() && wildcard_match_lower(&pat_chars, &prefix) {
+                return true;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.extend(seg.to_lowercase().chars());
+        }
+        false
+    }
+    let norm_raw = path.replace('\\', "/");
     for raw in patterns {
         let pat_owned = raw.trim().replace('\\', "/");
         let pat_owned: String = pat_owned.trim_matches('/').nfc().collect();
+        let pat_raw = pat_owned.clone();
         // Segment-normalize like paths (drop empty/`.` segments) so
         // `./2026/Private`, `2026//Private`, `2026/./Private` match.
         let pat_owned = normalize_rel_path(&pat_owned);
@@ -131,20 +196,14 @@ pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
             continue;
         }
         if pat.contains('/') {
-            if wildcard_match_ci(pat, &norm) {
+            if slash_matches(pat, &norm) {
                 return true;
             }
-            // Slash patterns also exclude everything under a matched ancestor dir
-            // (e.g. `2026/Private` excludes `2026/Private/IMG.jpg`).
-            let mut prefix = String::new();
-            for seg in norm.split('/') {
-                if !prefix.is_empty() && wildcard_match_ci(pat, &prefix) {
-                    return true;
-                }
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(seg);
+            if pat_raw.contains('/')
+                && (pat_raw != pat || norm_raw != norm)
+                && slash_matches(pat_raw.trim_matches('/'), &norm_raw)
+            {
+                return true;
             }
         } else if norm.split('/').any(|seg| {
             wildcard_match_ci(pat, seg) || wildcard_match_ci(pat, seg.trim_end_matches(['.', ' ']))
@@ -610,13 +669,26 @@ pub fn relative_normalized(root: &Path, full_path: &Path) -> Option<String> {
     if root.as_os_str().is_empty() {
         return None;
     }
-    // A relative result escaping via `..` is NOT containment.
+    // A relative result escaping via `..` is NOT containment. Structural
+    // DOS segments are rejected too: parent forms (any dots/spaces-only
+    // spelling canonicalizing to `..`) and drive-prefixed segments
+    // ("C:...") can never be legitimate relative sync keys.
     let checked = |rel: String| -> Option<String> {
-        if rel.split('/').any(|seg| seg == "..") {
-            None
-        } else {
-            Some(rel)
+        for seg in rel.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            match classify_rel_segment(seg) {
+                RelSegKind::Parent => return None,
+                RelSegKind::Current => return None,
+                RelSegKind::Normal(_) => {}
+            }
+            let b = seg.as_bytes();
+            if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+                return None;
+            }
         }
+        Some(rel)
     };
     if let Ok(rel) = full_path.strip_prefix(root) {
         return checked(normalize_rel_path(&rel.to_string_lossy()));
