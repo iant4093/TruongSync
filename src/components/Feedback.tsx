@@ -7,32 +7,48 @@ const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
   const dismiss = useFeedback((s) => s.dismiss);
   const hovered = useRef(false);
   const focused = useRef(false);
+  const timerRef = useRef<number | undefined>(undefined);
+  const deadlineRef = useRef(0);
+  const remainingRef = useRef(toast.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
+  const arm = useCallback(
+    (ms: number) => {
+      window.clearTimeout(timerRef.current);
+      remainingRef.current = ms;
+      deadlineRef.current = Date.now() + ms;
+      timerRef.current = window.setTimeout(() => dismiss(toast.id), ms);
+    },
+    [dismiss, toast.id],
+  );
+  const pause = useCallback(() => {
+    window.clearTimeout(timerRef.current);
+    remainingRef.current = Math.max(0, deadlineRef.current - Date.now());
+  }, []);
+  const maybeResume = useCallback(() => {
+    if (!hovered.current && !focused.current) arm(remainingRef.current);
+  }, [arm]);
   useEffect(() => {
-    let timer: number;
-    const arm = () => {
-      timer = window.setTimeout(() => {
-        if (hovered.current || focused.current) arm();
-        else dismiss(toast.id);
-      }, toast.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
-    };
-    arm();
-    return () => window.clearTimeout(timer);
-  }, [toast.id, toast.tone, dismiss]);
+    arm(toast.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
+    return () => window.clearTimeout(timerRef.current);
+  }, [toast.id, toast.tone, arm]);
   return (
     <div
       className={`toast toast-${toast.tone}`}
       role={toast.tone === 'error' ? 'alert' : 'status'}
       onMouseEnter={() => {
         hovered.current = true;
+        pause();
       }}
       onMouseLeave={() => {
         hovered.current = false;
+        maybeResume();
       }}
       onFocus={() => {
         focused.current = true;
+        pause();
       }}
       onBlur={() => {
         focused.current = false;
+        maybeResume();
       }}
     >
       <span className="toast-text">{toast.message}</span>
@@ -66,7 +82,10 @@ const ConfirmDialog: React.FC = () => {
         event.preventDefault();
         event.stopPropagation();
         answer(false);
-      } else if (event.key === 'Tab' && isTopEscapeLayer(layer)) {
+      } else if (event.key === 'Tab') {
+        // Trap Tab whenever the confirm is present (even if another layer
+        // sits above): aria-modal focus must never escape behind it. Only
+        // Escape handling stays top-layer-gated.
         const focusables = [cancelRef.current, confirmRef.current].filter(
           (el): el is HTMLButtonElement => Boolean(el),
         );
@@ -143,10 +162,61 @@ export const StatusBanner: React.FC = () => {
       dismiss(visible.id);
     }
   }, [visible, dismiss]);
+  // Same hover/focus pause-with-remaining as ToastItem: the banner must not
+  // expire (unmounting a focused close button) while interacted with.
+  const hovered = useRef(false);
+  const focused = useRef(false);
+  const timerRef = useRef<number | undefined>(undefined);
+  const deadlineRef = useRef(0);
+  const remainingRef = useRef(TOAST_MS);
+  const armBanner = useCallback(
+    (ms: number) => {
+      window.clearTimeout(timerRef.current);
+      remainingRef.current = ms;
+      deadlineRef.current = Date.now() + ms;
+      timerRef.current = window.setTimeout(dismissLatest, ms);
+    },
+    [dismissLatest],
+  );
+  const pauseBanner = useCallback(() => {
+    window.clearTimeout(timerRef.current);
+    remainingRef.current = Math.max(0, deadlineRef.current - Date.now());
+  }, []);
+  const maybeResumeBanner = useCallback(() => {
+    if (!hovered.current && !focused.current) armBanner(remainingRef.current);
+  }, [armBanner]);
+  const visibleId = visible?.id;
+  const visibleTone = visible?.tone;
+  useEffect(() => {
+    if (!visibleId) return;
+    armBanner(visibleTone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
+    return () => window.clearTimeout(timerRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleId, visibleTone]);
   return (
     <div className="status-banner-slot">
       {visible && (
-        <div key={visible.id} className={`status-banner status-${visible.tone}`} title={visible.message}>
+        <div
+          key={visible.id}
+          className={`status-banner status-${visible.tone}`}
+          title={visible.message}
+          onMouseEnter={() => {
+            hovered.current = true;
+            pauseBanner();
+          }}
+          onMouseLeave={() => {
+            hovered.current = false;
+            maybeResumeBanner();
+          }}
+          onFocus={() => {
+            focused.current = true;
+            pauseBanner();
+          }}
+          onBlur={() => {
+            focused.current = false;
+            maybeResumeBanner();
+          }}
+        >
           <span className="status-banner-text">{visible.message}</span>
           <button type="button" className="status-banner-close" aria-label="Dismiss" onClick={dismissLatest}>
             <X size={12} />

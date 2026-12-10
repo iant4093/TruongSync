@@ -94,6 +94,10 @@ pub struct CardScanResult {
     pub ignored_mac_metadata_count: usize,
     pub zero_byte_files: Vec<String>,
     pub unreadable_files: Vec<String>,
+    /// Media/dir symlinks are skipped by design (follow_links(false)) but are
+    /// not unreadable media: non-blocking warnings.
+    #[serde(default)]
+    pub symlink_warnings: Vec<String>,
     #[serde(default)]
     pub coolpix_raw_count: usize,
 }
@@ -183,7 +187,9 @@ fn plausible_capture_datetime(naive: &NaiveDateTime) -> bool {
     if !(1980..=2100).contains(&y) {
         return false;
     }
-    !(y == 2000
+    // Zero-epoch sentinels: EXIF unset-clock 2000-01-01T00:00:00 and
+    // Matroska DateUTC=0 (2001-01-01T00:00:00Z, the MKV epoch).
+    !((y == 2000 || y == 2001)
         && naive.month() == 1
         && naive.day() == 1
         && naive.hour() == 0
@@ -324,10 +330,16 @@ fn read_exif_capture_metadata(
 
     let offset_for = |tag: ExifTag| -> Option<FixedOffset> {
         let candidates: &[ExifTag] = match tag {
-            ExifTag::DateTimeOriginal => {
-                &[ExifTag::OffsetTimeOriginal, ExifTag::OffsetTimeDigitized]
-            }
-            ExifTag::CreateDate => &[ExifTag::OffsetTimeDigitized, ExifTag::OffsetTimeOriginal],
+            ExifTag::DateTimeOriginal => &[
+                ExifTag::OffsetTimeOriginal,
+                ExifTag::OffsetTimeDigitized,
+                ExifTag::OffsetTime,
+            ],
+            ExifTag::CreateDate => &[
+                ExifTag::OffsetTimeDigitized,
+                ExifTag::OffsetTimeOriginal,
+                ExifTag::OffsetTime,
+            ],
             _ => &[
                 ExifTag::OffsetTime,
                 ExifTag::OffsetTimeOriginal,
@@ -353,8 +365,21 @@ fn read_exif_capture_metadata(
                     if !plausible_capture_datetime(&dt.naive_local()) {
                         continue;
                     }
+                    // nom-exif attaches ONE first-found global offset to every
+                    // DateTime value — it may belong to a sibling tag. Prefer
+                    // THIS tag's explicit offset; ignore the global one and
+                    // fall back to host-local when no per-tag offset exists.
+                    if let Some(off) = explicit_offset {
+                        if let Some(fixed) = dt.naive_local().and_local_timezone(off).single() {
+                            return (
+                                Some((fixed.date_naive(), fixed.with_timezone(&Utc))),
+                                camera_model,
+                            );
+                        }
+                    }
+                    let naive = dt.naive_local();
                     return (
-                        Some((dt.date_naive(), dt.with_timezone(&Utc))),
+                        Some((naive.date(), resolve_local_naive_to_utc(naive))),
                         camera_model,
                     );
                 }
@@ -442,16 +467,32 @@ pub fn scan_media_source_cancellable(
     let mut candidate_paths = Vec::new();
     let mut ignored_mac = 0usize;
     let mut walk_errors = Vec::new();
+    let mut symlink_warnings: Vec<String> = Vec::new();
+    // Junk-named dirs are pruned by filter_entry and never yielded, so count
+    // their regular files here for an honest ignored count.
+    let pruned_junk_files = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pruned_counter = std::sync::Arc::clone(&pruned_junk_files);
 
     for entry_res in WalkDir::new(&walk_root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             if e.depth() == 0 || !e.file_type().is_dir() {
                 return true;
             }
             let name = e.file_name().to_string_lossy();
-            !is_mac_metadata_path(&name)
+            if is_mac_metadata_path(&name) {
+                let count = WalkDir::new(e.path())
+                    .follow_links(false)
+                    .into_iter()
+                    .flatten()
+                    .filter(|inner| inner.file_type().is_file())
+                    .take(100_000)
+                    .count();
+                pruned_counter.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            true
         })
     {
         if cancel.is_cancelled() {
@@ -467,10 +508,27 @@ pub fn scan_media_source_cancellable(
             }
             Ok(entry) => {
                 if entry.path_is_symlink() {
-                    walk_errors.push(format!(
-                        "{}: skipped symlink (scan the target folder directly to include it)",
-                        entry.path().display()
-                    ));
+                    // Junk-named links are ignored metadata; non-media links
+                    // are irrelevant to the import; media/dir links are a
+                    // non-blocking warning (never a bad-sectors blocker).
+                    let link_rel = entry
+                        .path()
+                        .strip_prefix(&walk_root)
+                        .unwrap_or(entry.path())
+                        .to_string_lossy()
+                        .to_string();
+                    if is_mac_metadata_path(&link_rel) {
+                        ignored_mac += 1;
+                        continue;
+                    }
+                    let is_media_link = classify_extension(entry.path(), settings).is_some()
+                        || entry.path().is_dir();
+                    if is_media_link {
+                        symlink_warnings.push(format!(
+                            "{}: skipped symlink (scan the target folder directly to include it)",
+                            entry.path().display()
+                        ));
+                    }
                     continue;
                 }
                 if !entry.file_type().is_file() {
@@ -551,12 +609,10 @@ pub fn scan_media_source_cancellable(
                 } else {
                     None
                 };
-                if *require_coolpix && coolpix_info.is_none() {
-                    // A zero-byte `.RAW` is a truncated capture, not an unrelated
-                    // file: surface it instead of silently vanishing.
-                    if size == 0 {
-                        unreadable.lock().push(path.to_string_lossy().to_string());
-                    }
+                if *require_coolpix && coolpix_info.is_none() && size > 0 {
+                    // Non-zero non-Coolpix .RAW = unrelated file: ignore.
+                    // Zero-byte .RAW falls through as a suspicious-zero Raw
+                    // (same warning-only treatment as zero-byte JPG/CR3).
                     return None;
                 }
 
@@ -640,7 +696,10 @@ pub fn scan_media_source_cancellable(
             MediaKind::Video => video_count += 1,
         }
         if let Some(ref ts) = f.captured_at_utc {
-            if !f.suspicious_zero_bytes {
+            {
+                // Zero-byte files contribute their timestamp to the range
+                // too: counts/groups include them, so [earliest,latest]
+                // must cover date_groups (GPX lookup is range-gated).
                 let ts_dt = DateTime::parse_from_rfc3339(ts).ok();
                 let is_earlier = match (&earliest, &ts_dt) {
                     (Some(e), Some(t)) => DateTime::parse_from_rfc3339(e)
@@ -689,9 +748,11 @@ pub fn scan_media_source_cancellable(
         total_bytes,
         earliest_utc: earliest,
         latest_utc: latest,
-        ignored_mac_metadata_count: ignored_mac,
+        ignored_mac_metadata_count: ignored_mac
+            + pruned_junk_files.load(std::sync::atomic::Ordering::Relaxed),
         zero_byte_files,
         unreadable_files: unreadable.into_inner(),
+        symlink_warnings,
         coolpix_raw_count,
     })
 }
@@ -745,7 +806,27 @@ fn run_preflight_checks_inner(
     } else if !is_move {
         !is_filesystem_readonly(source).unwrap_or(false)
     } else if probe_writable {
-        check_source_writable_for_move(source)
+        // Probe every distinct parent directory of scanned files, not just
+        // the root: a writable root with a locked DCIM subdir must not
+        // proceed into copy-then-failed-delete Moves.
+        let mut parents: Vec<PathBuf> = Vec::new();
+        for f in &scan.files {
+            if let Some(parent) = Path::new(&f.path).parent() {
+                if !parents.iter().any(|p| p == parent) {
+                    parents.push(parent.to_path_buf());
+                }
+            }
+            if parents.len() >= 64 {
+                break;
+            }
+        }
+        if parents.is_empty() {
+            check_source_writable_for_move(source)
+        } else {
+            parents
+                .iter()
+                .all(|dir| check_source_writable_for_move(dir))
+        }
     } else if is_filesystem_readonly(source) == Some(true) {
         false
     } else {
@@ -841,6 +922,12 @@ fn run_preflight_checks_inner(
             scan.unreadable_files.len()
         ));
     }
+    if !scan.symlink_warnings.is_empty() {
+        warnings.push(format!(
+            "{} symlink(s) on the card were skipped (scan the target folder directly to include them).",
+            scan.symlink_warnings.len()
+        ));
+    }
 
     PreflightReport {
         source_readable,
@@ -885,9 +972,13 @@ fn check_source_writable_for_move(dir: &Path) -> bool {
     false
 }
 
-/// Lexically absolutized, dot-resolved path components for overlap checks
-/// (no filesystem access; case-folded on Windows).
+/// Absolutized, alias-resolved path components for overlap checks: the
+/// existing ancestor is canonicalized (resolving symlinks/junctions/SUBST/
+/// mapped drives/8.3 names), the non-existent tail appended lexically.
+/// Case-folded on Windows AND macOS (case-insensitive APFS), NFC-folded
+/// everywhere; `..` only pops a Normal component (clamped at root/prefix).
 fn normalized_abs_components(p: &Path) -> Vec<String> {
+    use std::path::Component;
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -895,28 +986,107 @@ fn normalized_abs_components(p: &Path) -> Vec<String> {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(p)
     };
-    let mut out: Vec<String> = Vec::new();
+    // Resolve `..` left-to-right against canonical form when the accumulated
+    // prefix exists (junction targets change the parent).
+    let mut lex = PathBuf::new();
     for comp in abs.components() {
-        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if lex.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(&lex) {
+                        lex = canon;
+                    }
+                }
+                lex.pop();
+            }
+            other => lex.push(other.as_os_str()),
+        }
+    }
+    let resolved = match std::fs::canonicalize(&lex) {
+        Ok(c) => c,
+        Err(_) => {
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let mut cur = lex.clone();
+            let mut found = false;
+            while !cur.exists() {
+                let Some(name) = cur.file_name() else { break };
+                tail.push(name.to_os_string());
+                match cur.parent() {
+                    Some(parent) if parent != cur && !parent.as_os_str().is_empty() => {
+                        cur = parent.to_path_buf();
+                    }
+                    _ => break,
+                }
+                if cur.exists() {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                base
+            } else {
+                lex
+            }
+        }
+    };
+    // Strip Windows verbatim prefix for stable comparison.
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    let resolved_str = strip_verbatim_prefix(&resolved_str);
+    let mut out: Vec<String> = Vec::new();
+    for comp in Path::new(&resolved_str).components() {
         match comp {
             Component::RootDir => out.push("/".into()),
             Component::Prefix(prefix) => {
-                out.push(prefix.as_os_str().to_string_lossy().into_owned())
+                let v = prefix.as_os_str().to_string_lossy().into_owned();
+                out.push(fold_component(&v));
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                // Clamp: only pop Normal components, never root/prefix.
+                if out.last().is_some_and(|last| {
+                    last != "/" && !last.ends_with(':') && !last.starts_with("\\\\")
+                }) {
+                    out.pop();
+                }
             }
             Component::Normal(s) => {
                 let v = s.to_string_lossy().into_owned();
-                #[cfg(windows)]
-                out.push(v.to_lowercase());
-                #[cfg(not(windows))]
-                out.push(v);
+                out.push(fold_component(&v));
             }
         }
     }
     out
+}
+
+fn fold_component(v: &str) -> String {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use unicode_normalization::UnicodeNormalization as _;
+        v.nfc().collect::<String>().to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        use unicode_normalization::UnicodeNormalization as _;
+        v.nfc().collect()
+    }
+}
+
+fn strip_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -928,6 +1098,43 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
         (&cb, &ca)
     };
     long.iter().take(short.len()).eq(short.iter())
+}
+
+/// Suffixed candidate with the final component capped at 255 bytes:
+/// truncates the stem at a char boundary to `stem_budget` bytes, keeping
+/// `_<n><ext>`. Pair groups pass one shared budget so pair stems stay equal.
+fn suffix_dest_path_capped(dest: &str, n: usize, stem_budget: usize) -> String {
+    let candidate = suffix_dest_path(dest, n);
+    let p = Path::new(&candidate);
+    let Some(fname) = p.file_name().map(|f| f.to_string_lossy().into_owned()) else {
+        return candidate;
+    };
+    if fname.len() <= 255 {
+        return candidate;
+    }
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let suffix = format!("_{n}{ext}");
+    let own_budget = 255usize.saturating_sub(suffix.len());
+    let budget = stem_budget.min(own_budget);
+    let mut end = stem.len().min(budget);
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = &stem[..end];
+    match p.parent() {
+        Some(parent) => parent
+            .join(format!("{truncated}{suffix}"))
+            .to_string_lossy()
+            .into_owned(),
+        None => format!("{truncated}{suffix}"),
+    }
 }
 
 fn suffix_dest_path(dest: &str, n: usize) -> String {
@@ -1191,11 +1398,11 @@ pub fn build_import_plan_with_options(
     {
         use std::collections::{HashMap, HashSet};
         let dest_key = |d: &str| -> String {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 d.to_lowercase()
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 d.to_string()
             }
@@ -1203,13 +1410,16 @@ pub fn build_import_plan_with_options(
         // Pair identity from the actual linkage (RAW item's
         // companion_source_path), not stem+parent similarity: a Coolpix RAW
         // and its companion JPG form one group and always share a suffix.
+        // Keys are reservation-normalized so case/separator variants of the
+        // same companion path still link (constructed DSCN0001.JPG from
+        // find_companion_jpg vs scanned dscn0001.jpg on CI filesystems).
         let mut jpg_to_raw: HashMap<String, String> = HashMap::new();
         for item in &items {
             if item.convert_coolpix_to_dng {
                 if let Some(companion) = &item.companion_source_path {
                     jpg_to_raw
-                        .entry(companion.clone())
-                        .or_insert_with(|| item.source_path.clone());
+                        .entry(normalize_reservation_key(Path::new(companion)))
+                        .or_insert_with(|| normalize_reservation_key(Path::new(&item.source_path)));
                 }
             }
         }
@@ -1217,8 +1427,10 @@ pub fn build_import_plan_with_options(
         let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, item) in items.iter().enumerate() {
             let pk = if item.convert_coolpix_to_dng {
-                item.source_path.clone()
-            } else if let Some(raw_source) = jpg_to_raw.get(&item.source_path) {
+                normalize_reservation_key(Path::new(&item.source_path))
+            } else if let Some(raw_source) =
+                jpg_to_raw.get(&normalize_reservation_key(Path::new(&item.source_path)))
+            {
                 raw_source.clone()
             } else {
                 format!("\0single:{}", item.source_path)
@@ -1228,47 +1440,25 @@ pub fn build_import_plan_with_options(
             }
             groups.entry(pk).or_default().push(idx);
         }
-        // Suffixed candidate with the final component capped at 255 bytes
-        // (truncate the stem at a char boundary, keeping `_<n><ext>`).
-        let suffixed_capped = |dest: &str, n: usize| -> String {
-            let candidate = suffix_dest_path(dest, n);
-            let p = Path::new(&candidate);
-            let Some(fname) = p.file_name().map(|f| f.to_string_lossy().into_owned()) else {
-                return candidate;
-            };
-            if fname.len() <= 255 {
-                return candidate;
-            }
-            let stem = p
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let ext = p
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy()))
-                .unwrap_or_default();
-            let suffix = format!("_{n}{ext}");
-            let stem_budget = 255usize.saturating_sub(suffix.len());
-            let mut end = stem.len().min(stem_budget);
-            while end > 0 && !stem.is_char_boundary(end) {
-                end -= 1;
-            }
-            let truncated = &stem[..end];
-            match p.parent() {
-                Some(parent) => parent
-                    .join(format!("{truncated}{suffix}"))
-                    .to_string_lossy()
-                    .into_owned(),
-                None => format!("{truncated}{suffix}"),
-            }
-        };
+        // (Capped suffixing via suffix_dest_path_capped, shared with executor.)
         // Assign each group the smallest suffix (0 = canonical) whose
         // suffixed destinations are all still unused, so a suffixed name can
         // never collide with a real planned file (IMG.jpg, IMG_1.jpg, IMG.jpg).
         let mut seen_dest: HashSet<String> = HashSet::new();
         // Seed with files already present in the destination directories so
-        // the preview matches where the executor will actually land files.
+        // the preview matches where the executor will actually land files —
+        // EXCEPT identity: an existing file byte-identical to the planned
+        // source must not force a suffix (the executor hash-detects it as a
+        // duplicate at the canonical name; seeding it would break idempotent
+        // re-imports into unbounded _1,_2,... duplication).
         {
+            let mut planned_by_key: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, item) in items.iter().enumerate() {
+                planned_by_key
+                    .entry(dest_key(&item.dest_path))
+                    .or_default()
+                    .push(i);
+            }
             let mut dirs: Vec<PathBuf> = Vec::new();
             for item in &items {
                 if let Some(parent) = Path::new(&item.dest_path).parent() {
@@ -1277,10 +1467,49 @@ pub fn build_import_plan_with_options(
                     }
                 }
             }
+            let mut hash_buf = vec![0u8; 256 * 1024];
+            let hash_token = tokio_util::sync::CancellationToken::new();
             for dir in dirs {
                 if let Ok(rd) = std::fs::read_dir(&dir) {
                     for entry in rd.flatten() {
-                        seen_dest.insert(dest_key(&entry.path().to_string_lossy()));
+                        let entry_path = entry.path();
+                        let key = dest_key(&entry_path.to_string_lossy());
+                        if let Some(idxs) = planned_by_key.get(&key) {
+                            let entry_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                            let identical = idxs.iter().any(|&i| {
+                                let item = &items[i];
+                                if entry_len != item.size_bytes {
+                                    return false;
+                                }
+                                if item.convert_coolpix_to_dng {
+                                    // RAW vs DNG bytes never compare; equal
+                                    // planned size is the identity signal and
+                                    // the executor's hash walk decides.
+                                    return true;
+                                }
+                                let src_hash = hash_file_blake3(
+                                    Path::new(&item.source_path),
+                                    &hash_token,
+                                    false,
+                                    &mut hash_buf,
+                                )
+                                .ok()
+                                .flatten();
+                                let dst_hash = hash_file_blake3(
+                                    &entry_path,
+                                    &hash_token,
+                                    false,
+                                    &mut hash_buf,
+                                )
+                                .ok()
+                                .flatten();
+                                src_hash.is_some() && src_hash == dst_hash
+                            });
+                            if identical {
+                                continue;
+                            }
+                        }
+                        seen_dest.insert(key);
                     }
                 }
             }
@@ -1291,11 +1520,29 @@ pub fn build_import_plan_with_options(
                 .iter()
                 .any(|&i| seen_dest.contains(&dest_key(&items[i].dest_path)));
             let mut n = 0usize;
+            // Shared stem budget across pair members for a given n.
+            let shared_budget_for = |n: usize| -> usize {
+                idxs.iter()
+                    .map(|&i| {
+                        let ext_len = Path::new(&items[i].dest_path)
+                            .extension()
+                            .map(|e| e.to_string_lossy().len() + 1)
+                            .unwrap_or(0);
+                        255usize.saturating_sub(format!("_{n}").len() + ext_len)
+                    })
+                    .min()
+                    .unwrap_or(255)
+            };
             if needs_suffix {
                 n = 1;
                 loop {
+                    let budget = shared_budget_for(n);
                     let free = idxs.iter().all(|&i| {
-                        !seen_dest.contains(&dest_key(&suffixed_capped(&items[i].dest_path, n)))
+                        !seen_dest.contains(&dest_key(&suffix_dest_path_capped(
+                            &items[i].dest_path,
+                            n,
+                            budget,
+                        )))
                     });
                     if free {
                         break;
@@ -1303,9 +1550,15 @@ pub fn build_import_plan_with_options(
                     n += 1;
                 }
             }
+            let shared_budget = if n > 0 {
+                shared_budget_for(n)
+            } else {
+                usize::MAX
+            };
             for &i in idxs {
                 if n > 0 {
-                    items[i].dest_path = suffixed_capped(&items[i].dest_path, n);
+                    items[i].dest_path =
+                        suffix_dest_path_capped(&items[i].dest_path, n, shared_budget);
                 }
                 seen_dest.insert(dest_key(&items[i].dest_path));
             }
@@ -1314,8 +1567,46 @@ pub fn build_import_plan_with_options(
     Ok(items)
 }
 
-/// (src, dst, expect_companion, expected_dst_size, dst_is_duplicate_of_src)
-type PendingUnlink = (PathBuf, PathBuf, bool, u64, bool);
+/// (src, dst, is_photo, nbytes, is_dup, src_len, src_mtime, dst_len)
+type PendingUnlink = (
+    PathBuf,
+    PathBuf,
+    bool,
+    u64,
+    bool,
+    u64,
+    Option<std::time::SystemTime>,
+    u64,
+);
+
+/// Snapshot captured at outcome time for deferred-unlink revalidation.
+fn unlink_snapshot(src: &Path, dst: &Path) -> (u64, Option<std::time::SystemTime>, u64) {
+    let (src_len, src_mtime) = match std::fs::metadata(src) {
+        Ok(m) => (m.len(), m.modified().ok()),
+        Err(_) => (0, None),
+    };
+    let dst_len = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+    (src_len, src_mtime, dst_len)
+}
+
+/// Revalidates both sides immediately before a deferred source unlink:
+/// source must be the exact file verified at outcome time and the
+/// destination must still hold the verified copy.
+fn unlink_still_valid(
+    src: &Path,
+    dst: &Path,
+    src_len: u64,
+    src_mtime: Option<std::time::SystemTime>,
+    dst_len: u64,
+) -> bool {
+    if is_same_file_path(src, dst) {
+        return false;
+    }
+    let src_ok = std::fs::metadata(src)
+        .is_ok_and(|m| m.is_file() && m.len() == src_len && m.modified().ok() == src_mtime);
+    let dst_ok = std::fs::metadata(dst).is_ok_and(|m| m.is_file() && m.len() == dst_len);
+    src_ok && dst_ok
+}
 
 /// Executes a multithreaded two-phase verified move (or copy) across `plan`.
 /// Uses per-transfer unique `.truongsync.part` files with RAII cleanup, shared destination
@@ -1329,6 +1620,32 @@ pub fn execute_import_plan<F>(
     deep_verify: bool,
     cancel: &CancellationToken,
     on_progress: F,
+) -> Result<ImportExecutionResult>
+where
+    F: Fn(TransferProgress) + Send + Sync,
+{
+    execute_import_plan_with_md5_map(
+        plan,
+        is_move,
+        threads,
+        deep_verify,
+        cancel,
+        on_progress,
+        None,
+    )
+}
+
+/// `execute_import_plan` with a post-tag → pre-tag MD5 map (from recorded
+/// GPS intentional updates) so geotagged destinations are hash-recognized as
+/// duplicates on Copy-mode re-imports instead of duplicated unboundedly.
+pub fn execute_import_plan_with_md5_map<F>(
+    plan: &[ImportPlanItem],
+    is_move: bool,
+    threads: usize,
+    deep_verify: bool,
+    cancel: &CancellationToken,
+    on_progress: F,
+    md5_post_to_pre: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<ImportExecutionResult>
 where
     F: Fn(TransferProgress) + Send + Sync,
@@ -1386,7 +1703,16 @@ where
         .collect();
     let companion_sources: HashSet<String> = companion_to_raw.keys().cloned().collect();
     let succeeded_raws: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let mut deferred_companion_unlinks: Vec<(PathBuf, PathBuf, u64, bool)> = Vec::new();
+    type DeferredCompanionUnlink = (
+        PathBuf,
+        PathBuf,
+        u64,
+        bool,
+        u64,
+        Option<std::time::SystemTime>,
+        u64,
+    );
+    let mut deferred_companion_unlinks: Vec<DeferredCompanionUnlink> = Vec::new();
 
     // Process in chunks of 64 so Move mode batches `sync_parent_dir` ONCE per unique dirty
     // destination directory per chunk before unlinking verified SD sources (up to 64x fewer
@@ -1416,9 +1742,18 @@ where
                             &reserved_dests,
                             io_buf,
                             &warnings,
+                            md5_post_to_pre,
                         )
                     } else {
-                        transfer_single_file(src, dst, deep_verify, cancel, &reserved_dests, io_buf)
+                        transfer_single_file(
+                            src,
+                            dst,
+                            deep_verify,
+                            cancel,
+                            &reserved_dests,
+                            io_buf,
+                            md5_post_to_pre,
+                        )
                     };
 
                     match outcome {
@@ -1428,15 +1763,19 @@ where
                                 succeeded_raws.lock().insert(normalize_reservation_key(src));
                             }
                             let is_photo = matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg);
-                            let bd = bytes_done.fetch_add(nbytes, Ordering::Relaxed) + nbytes;
-                            let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            bytes_done.fetch_add(nbytes, Ordering::Relaxed);
+                            files_done.fetch_add(1, Ordering::Relaxed);
                             if is_move {
+                                let (slen, smtime, dlen) = unlink_snapshot(src, &final_dst);
                                 pending_unlinks.lock().push((
                                     src.to_path_buf(),
                                     final_dst,
                                     is_photo,
                                     nbytes,
                                     false,
+                                    slen,
+                                    smtime,
+                                    dlen,
                                 ));
                             } else {
                                 files_moved.fetch_add(1, Ordering::Relaxed);
@@ -1452,23 +1791,25 @@ where
                                 &on_progress,
                                 started,
                                 files_total,
-                                fd,
+                                &files_done,
+                                &bytes_done,
                                 bytes_total,
-                                bd,
                                 &item.source_path,
                             );
                         }
                         Ok(SingleOutcome::SkippedDuplicate(final_dst)) => {
                             shoot_roots_set.lock().insert(item.shoot_root.clone());
-                            if item.convert_coolpix_to_dng {
+                            // Same-file aliases (dst hardlink/symlink of RAW) are
+                            // NOT conversion successes for companion gating:
+                            // no DNG was produced, so the companion must stay.
+                            if item.convert_coolpix_to_dng && !is_same_file_path(src, &final_dst) {
                                 succeeded_raws.lock().insert(normalize_reservation_key(src));
                             }
                             files_skipped.fetch_add(1, Ordering::Relaxed);
                             // Credit progress bytes (progress-only) so duplicate-heavy
                             // runs can reach 100% instead of stalling at 0 bytes.
-                            let bd = bytes_done.fetch_add(item.size_bytes, Ordering::Relaxed)
-                                + item.size_bytes;
-                            let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            bytes_done.fetch_add(item.size_bytes, Ordering::Relaxed);
+                            files_done.fetch_add(1, Ordering::Relaxed);
                             if matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg) {
                                 let p = final_dst.to_string_lossy().to_string();
                                 dest_photos.lock().push(p.clone());
@@ -1480,12 +1821,16 @@ where
                                 && !cancel.is_cancelled()
                                 && !is_same_file_path(src, &final_dst)
                             {
+                                let (slen, smtime, dlen) = unlink_snapshot(src, &final_dst);
                                 pending_unlinks.lock().push((
                                     src.to_path_buf(),
                                     final_dst.clone(),
                                     matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg),
                                     item.size_bytes,
                                     true,
+                                    slen,
+                                    smtime,
+                                    dlen,
                                 ));
                             }
                             emit_throttled(
@@ -1493,16 +1838,16 @@ where
                                 &on_progress,
                                 started,
                                 files_total,
-                                fd,
+                                &files_done,
+                                &bytes_done,
                                 bytes_total,
-                                bd,
                                 &item.source_path,
                             );
                         }
                         Ok(SingleOutcome::Cancelled) => {}
                         Err(err) => {
                             files_failed.fetch_add(1, Ordering::Relaxed);
-                            let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            files_done.fetch_add(1, Ordering::Relaxed);
                             failures
                                 .lock()
                                 .push((item.source_path.clone(), format!("{err:#}")));
@@ -1511,9 +1856,9 @@ where
                                 &on_progress,
                                 started,
                                 files_total,
-                                fd,
+                                &files_done,
+                                &bytes_done,
                                 bytes_total,
-                                bytes_done.load(Ordering::Relaxed),
                                 &item.source_path,
                             );
                         }
@@ -1526,7 +1871,7 @@ where
             let unlinks = pending_unlinks.into_inner();
             if !unlinks.is_empty() {
                 let mut synced_dirs: HashMap<PathBuf, Result<(), String>> = HashMap::new();
-                for (_, final_dst, _, _, _) in &unlinks {
+                for (_, final_dst, _, _, _, _, _, _) in &unlinks {
                     if cancel.is_cancelled() {
                         break;
                     }
@@ -1536,7 +1881,9 @@ where
                         synced_dirs.insert(parent.to_path_buf(), res);
                     }
                 }
-                for (src, final_dst, is_photo, nbytes, is_dup) in unlinks {
+                for (src, final_dst, is_photo, nbytes, is_dup, src_len, src_mtime, dst_len) in
+                    unlinks
+                {
                     if cancel.is_cancelled() {
                         // Credit the verified destination copy (source retained);
                         // entries must not vanish from moved/dest accounting.
@@ -1558,6 +1905,9 @@ where
                                 .lock()
                                 .push(final_dst.to_string_lossy().to_string());
                         }
+                        if is_dup {
+                            files_skipped.fetch_sub(1, Ordering::Relaxed);
+                        }
                         files_failed.fetch_add(1, Ordering::Relaxed);
                         failures.lock().push((
                             src.to_string_lossy().to_string(),
@@ -1573,6 +1923,9 @@ where
                             .push(final_dst.to_string_lossy().to_string());
                     }
                     if is_same_file_path(&src, &final_dst) {
+                        if is_dup {
+                            files_skipped.fetch_sub(1, Ordering::Relaxed);
+                        }
                         files_failed.fetch_add(1, Ordering::Relaxed);
                         failures.lock().push((
                             src.to_string_lossy().to_string(),
@@ -1583,10 +1936,31 @@ where
                     if !companion_sources.is_empty()
                         && companion_sources.contains(&normalize_reservation_key(&src))
                     {
-                        deferred_companion_unlinks.push((src, final_dst, nbytes, is_dup));
+                        deferred_companion_unlinks
+                            .push((src, final_dst, nbytes, is_dup, src_len, src_mtime, dst_len));
+                        continue;
+                    }
+                    // Revalidate both sides immediately before deletion: the
+                    // outcome snapshot must still match (source untouched,
+                    // verified destination copy still present at same size).
+                    if !unlink_still_valid(&src, &final_dst, src_len, src_mtime, dst_len) {
+                        if is_dup {
+                            files_skipped.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        files_failed.fetch_add(1, Ordering::Relaxed);
+                        failures.lock().push((
+                            src.to_string_lossy().to_string(),
+                            format!(
+                                "Source or destination changed after copy verification (source kept safely): {}",
+                                final_dst.display()
+                            ),
+                        ));
                         continue;
                     }
                     if let Err(err) = remove_source_file(&src) {
+                        if is_dup {
+                            files_skipped.fetch_sub(1, Ordering::Relaxed);
+                        }
                         files_failed.fetch_add(1, Ordering::Relaxed);
                         failures.lock().push((
                             src.to_string_lossy().to_string(),
@@ -1605,7 +1979,9 @@ where
     }
 
     if is_move {
-        for (src, final_dst, nbytes, is_dup) in deferred_companion_unlinks {
+        for (src, final_dst, nbytes, is_dup, src_len, src_mtime, dst_len) in
+            deferred_companion_unlinks
+        {
             if cancel.is_cancelled() {
                 if !is_dup {
                     files_moved.fetch_add(1, Ordering::Relaxed);
@@ -1619,6 +1995,9 @@ where
                 .get(&normalize_reservation_key(&src))
                 .is_none_or(|raw_key| succeeded_raws.lock().contains(raw_key));
             if !raw_ok {
+                if is_dup {
+                    files_skipped.fetch_sub(1, Ordering::Relaxed);
+                }
                 files_failed.fetch_add(1, Ordering::Relaxed);
                 failures.lock().push((
                     src.to_string_lossy().to_string(),
@@ -1627,7 +2006,24 @@ where
                 ));
                 continue;
             }
+            if !unlink_still_valid(&src, &final_dst, src_len, src_mtime, dst_len) {
+                if is_dup {
+                    files_skipped.fetch_sub(1, Ordering::Relaxed);
+                }
+                files_failed.fetch_add(1, Ordering::Relaxed);
+                failures.lock().push((
+                    src.to_string_lossy().to_string(),
+                    format!(
+                        "Companion source or destination changed after copy verification (source kept safely): {}",
+                        final_dst.display()
+                    ),
+                ));
+                continue;
+            }
             if let Err(err) = remove_source_file(&src) {
+                if is_dup {
+                    files_skipped.fetch_sub(1, Ordering::Relaxed);
+                }
                 files_failed.fetch_add(1, Ordering::Relaxed);
                 failures.lock().push((
                     src.to_string_lossy().to_string(),
@@ -1704,28 +2100,35 @@ fn emit_throttled<F>(
     on_progress: &F,
     started: Instant,
     files_total: usize,
-    files_done: usize,
+    files_counter: &std::sync::atomic::AtomicUsize,
+    bytes_counter: &std::sync::atomic::AtomicU64,
     bytes_total: u64,
-    bytes_done: u64,
     current_file: &str,
 ) where
     F: Fn(TransferProgress),
 {
-    let mut guard = last_emit.lock();
-    if files_done < files_total && guard.elapsed().as_millis() < 80 {
-        return;
-    }
-    *guard = Instant::now();
-    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-    let bytes_done = bytes_done.min(bytes_total);
-    on_progress(TransferProgress {
-        files_total,
-        files_done,
-        bytes_total,
-        bytes_done,
-        speed_bps: bytes_done.saturating_mul(1000) / elapsed_ms,
-        current_file: current_file.to_string(),
-    });
+    // Reload counters under the emit lock and invoke the callback after
+    // dropping it: a worker preempted between increment and emit must never
+    // publish stale (regressing) progress ahead of a newer worker's emit.
+    let progress = {
+        let mut guard = last_emit.lock();
+        let files_done = files_counter.load(Ordering::Relaxed);
+        if files_done < files_total && guard.elapsed().as_millis() < 80 {
+            return;
+        }
+        *guard = Instant::now();
+        let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+        let bytes_done = bytes_counter.load(Ordering::Relaxed).min(bytes_total);
+        TransferProgress {
+            files_total,
+            files_done,
+            bytes_total,
+            bytes_done,
+            speed_bps: bytes_done.saturating_mul(1000) / elapsed_ms,
+            current_file: current_file.to_string(),
+        }
+    };
+    on_progress(progress);
 }
 
 enum SingleOutcome {
@@ -1751,11 +2154,14 @@ impl PartCleanup {
 impl Drop for PartCleanup {
     fn drop(&mut self) {
         if self.armed {
-            for _ in 0..3 {
+            // Longer backoff: AV/indexer locks routinely outlast 75ms.
+            for attempt in 0..10 {
                 if std::fs::remove_file(&self.path).is_ok() || !self.path.exists() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(std::time::Duration::from_millis(
+                    25 * (attempt as u64 + 1).min(10),
+                ));
             }
         }
     }
@@ -1817,21 +2223,153 @@ fn hash_file_blake3(
 }
 
 fn normalize_reservation_key(p: &Path) -> String {
-    normalize_rel_path(&p.to_string_lossy()).to_lowercase()
+    // Lexically resolve `.`/`..` (normalize_rel_path preserves `..`) so
+    // aliases collapse; case-fold only on case-insensitive platforms
+    // (distinct IMG.jpg/img.jpg on case-sensitive FS must not collide).
+    let normalized = normalize_rel_path(&p.to_string_lossy());
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        joined.to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        joined
+    }
 }
 
-fn suffixed_candidate(desired: &Path, idx: u32) -> PathBuf {
-    let stem = desired
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".into());
-    let ext = desired.extension().map(|e| e.to_string_lossy().to_string());
-    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
-    let name = match &ext {
-        Some(e) if !e.is_empty() => format!("{stem}_{idx}.{e}"),
-        _ => format!("{stem}_{idx}"),
+/// Releases a previously reserved destination key (failed/superseded
+/// reservations must not leak for the whole run).
+fn release_reservation(reserved: &Mutex<HashSet<String>>, path: &Path) {
+    reserved.lock().remove(&normalize_reservation_key(path));
+}
+
+/// Streaming MD5 (hex lowercase) over a caller buffer.
+pub fn compute_file_md5_with_buf(path: &Path, buf: &mut [u8]) -> Result<String> {
+    use md5::Digest;
+    use std::io::Read as _;
+    if buf.is_empty() {
+        // A zero-length buffer would silently hash nothing (Ok(0) on first
+        // read) and return the empty-input digest for ANY file.
+        anyhow::bail!("md5 buffer must not be empty");
+    }
+    let mut f =
+        std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut hasher = md5::Md5::new();
+    loop {
+        let n = match f.read(buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn compute_file_md5(path: &Path) -> Result<String> {
+    let mut buf = vec![0u8; 1024 * 1024];
+    compute_file_md5_with_buf(path, &mut buf)
+}
+
+/// Streaming MD5 (hex lowercase) with cancellation polling; None = cancelled.
+fn md5_file_hex(path: &Path, cancel: &CancellationToken, buf: &mut [u8]) -> Option<String> {
+    use md5::{Digest, Md5};
+    if buf.is_empty() {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let mut hasher = Md5::new();
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        match f.read(buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Re-hashes `src` and compares to `expected`: Ok(Some(true)) unchanged,
+/// Ok(Some(false)) changed/unreadable, Ok(None) cancelled.
+fn source_hash_matches(
+    src: &Path,
+    expected: &blake3::Hash,
+    cancel: &CancellationToken,
+    buf: &mut [u8],
+) -> Result<Option<bool>> {
+    match hash_file_blake3(src, cancel, false, buf) {
+        Ok(Some(h)) => Ok(Some(h == *expected)),
+        Ok(None) => Ok(None),
+        Err(_) => Ok(Some(false)),
+    }
+}
+
+/// Existing suffixed candidates for `dst` in its directory, canonical first
+/// then ascending suffix index — enumerated once instead of stat-ing up to
+/// 10,000 non-existent names per file.
+fn existing_suffixed_candidates(dst: &Path) -> Vec<PathBuf> {
+    let Some(parent) = dst.parent() else {
+        return Vec::new();
     };
-    parent.join(name)
+    let stem = dst
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = dst.extension().map(|e| e.to_string_lossy().into_owned());
+    let mut indexed: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fstem) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let fext = p.extension().map(|e| e.to_string_lossy().into_owned());
+            if fext != ext {
+                continue;
+            }
+            if fstem == stem {
+                indexed.push((0, p));
+            } else if let Some(rest) = fstem.strip_prefix(&format!("{stem}_")) {
+                if let Ok(n) = rest.parse::<u32>() {
+                    if n >= 1 {
+                        indexed.push((n, p));
+                    }
+                }
+            }
+        }
+    }
+    indexed.sort_by_key(|(n, _)| *n);
+    indexed.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Preserves the source timestamp unless the filesystem genuinely cannot
+/// represent it (out-of-range / unsupported): those degrade silently,
+/// genuine I/O errors propagate.
+fn set_modified_lenient(file: &File, mtime: std::time::SystemTime, ctx: &str) -> Result<()> {
+    match file.set_modified(mtime) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => Ok(()),
+        Err(e) => Err(e).with_context(|| ctx.to_string()),
+    }
 }
 
 fn reserve_unique_dest(desired: &Path, reserved: &Mutex<HashSet<String>>) -> Result<PathBuf> {
@@ -1929,10 +2467,30 @@ fn atomic_place_no_overwrite(part_path: &Path, final_dst: &Path) -> Result<bool>
                         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
                         Err(e) => return Err(e.into()),
                     }
+                    // Inode-check the placeholder: only rename over OUR file,
+                    // and only remove it on failure if it is still ours.
+                    let placeholder_id = std::fs::symlink_metadata(final_dst).ok().map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        (m.dev(), m.ino())
+                    });
+                    let still_ours = |id: &Option<(u64, u64)>| -> bool {
+                        match (id, std::fs::symlink_metadata(final_dst)) {
+                            (Some(expected), Ok(m)) => {
+                                use std::os::unix::fs::MetadataExt;
+                                (m.dev(), m.ino()) == *expected
+                            }
+                            _ => false,
+                        }
+                    };
+                    if !still_ours(&placeholder_id) {
+                        return Ok(false);
+                    }
                     match std::fs::rename(part_path, final_dst) {
                         Ok(()) => Ok(true),
                         Err(e) => {
-                            let _ = std::fs::remove_file(final_dst);
+                            if still_ours(&placeholder_id) {
+                                let _ = std::fs::remove_file(final_dst);
+                            }
                             Err(e.into())
                         }
                     }
@@ -1977,7 +2535,8 @@ fn atomic_place_no_overwrite(part_path: &Path, final_dst: &Path) -> Result<bool>
                     return Ok(false);
                 }
                 Err(e) => {
-                    let code = e.code().0 as u32;
+                    // e.code() is an HRESULT; the Win32 error is its low word.
+                    let code = (e.code().0 & 0xFFFF) as u32;
                     if matches!(code, 5 | 32 | 33) && attempt < 3 {
                         std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
                         continue;
@@ -2069,6 +2628,7 @@ fn transfer_single_file(
     cancel: &CancellationToken,
     reserved_dests: &Mutex<HashSet<String>>,
     buf: &mut [u8],
+    md5_post_to_pre: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<SingleOutcome> {
     if is_same_file_path(src, dst) {
         return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
@@ -2084,55 +2644,79 @@ fn transfer_single_file(
             src.display()
         ));
     }
-    // Re-stat guard: the captured len/mtime snapshot must still match before
-    // we place the copy (and definitely before any caller deletes the
-    // source). A same-size in-place rewrite during the copy would otherwise
-    // "verify" against itself and the changed source would be deleted.
-    let src_unchanged = |src: &Path| -> bool {
-        match std::fs::metadata(src) {
-            Ok(m) => m.is_file() && m.len() == src_len && m.modified().ok() == src_mtime,
-            Err(_) => false,
-        }
-    };
-
     // Identity-aware duplicate check across the desired path AND suffixed
     // candidates: re-imports must recognize copies placed by earlier runs
-    // instead of allocating a fresh `_N` every time.
+    // instead of allocating a fresh `_N` every time. Candidates are enumerated
+    // from the destination directory once (no per-file 10k stat sweep).
     {
         let mut src_hash: Option<Option<blake3::Hash>> = None;
-        for idx in 0..10_000u32 {
-            let cand = if idx == 0 {
-                dst.to_path_buf()
-            } else {
-                suffixed_candidate(dst, idx)
-            };
-            // Continue past gaps (deleted/dangling/locked candidates): an
-            // identical copy may survive at a later suffix.
+        let mut src_md5: Option<Option<String>> = None;
+        for cand in existing_suffixed_candidates(dst) {
             let Ok(cand_meta) = std::fs::metadata(&cand) else {
                 continue;
             };
-            if cand_meta.is_file() && cand_meta.len() == src_len {
-                if src_hash.is_none() {
-                    src_hash = Some(hash_file_blake3(src, cancel, false, buf)?);
+            if !cand_meta.is_file() || cand_meta.len() != src_len {
+                continue;
+            }
+            if src_hash.is_none() {
+                src_hash = Some(hash_file_blake3(src, cancel, false, buf)?);
+            }
+            let Some(sh) = src_hash.as_ref().unwrap() else {
+                return Ok(SingleOutcome::Cancelled);
+            };
+            // Vanished candidate (NotFound) is simply not a match; any other
+            // hash error (e.g. locked by AV) must fail the file rather than
+            // silently downgrade to a duplicate copy at `_N`.
+            let ch = match hash_file_blake3(&cand, cancel, false, buf) {
+                Ok(Some(ch)) => ch,
+                Ok(None) => return Ok(SingleOutcome::Cancelled),
+                Err(e) => {
+                    let kind = e
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                        .map(|io| io.kind());
+                    if kind == Some(ErrorKind::NotFound) {
+                        continue;
+                    }
+                    return Err(e);
                 }
-                let Some(sh) = src_hash.as_ref().unwrap() else {
-                    return Ok(SingleOutcome::Cancelled);
-                };
-                // A candidate that vanished/locked between stat and hash is
-                // simply not a match — never abort the whole transfer for it.
-                let ch = match hash_file_blake3(&cand, cancel, false, buf) {
-                    Ok(Some(ch)) => ch,
-                    Ok(None) => return Ok(SingleOutcome::Cancelled),
-                    Err(_) => continue,
-                };
-                if *sh == ch {
-                    if !src_unchanged(src) {
+            };
+            let mut is_duplicate = *sh == ch;
+            if !is_duplicate {
+                // Geotagged re-import: the destination bytes changed by
+                // design (GPS written). Recognize it via the recorded
+                // post-tag → pre-tag MD5 map instead of duplicating.
+                if let Some(map) = md5_post_to_pre {
+                    if src_md5.is_none() {
+                        src_md5 = Some(md5_file_hex(src, cancel, buf));
+                    }
+                    if let Some(src_md5_str) = src_md5.as_ref().unwrap() {
+                        if let Some(cand_md5) = md5_file_hex(&cand, cancel, buf) {
+                            if map
+                                .get(&cand_md5.to_ascii_lowercase())
+                                .is_some_and(|pre| pre.eq_ignore_ascii_case(src_md5_str))
+                            {
+                                is_duplicate = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if is_duplicate {
+                // Hash identity (not len+mtime): a same-size rewrite that
+                // preserves mtime must not pass, a touch-only bump must.
+                match source_hash_matches(src, sh, cancel, buf) {
+                    Ok(Some(true)) => {
+                        return Ok(SingleOutcome::SkippedDuplicate(cand));
+                    }
+                    Ok(Some(false)) => {
                         return Err(anyhow!(
                             "source {} changed during duplicate check; refusing to treat as duplicate",
                             src.display()
                         ));
                     }
-                    return Ok(SingleOutcome::SkippedDuplicate(cand));
+                    Ok(None) => return Ok(SingleOutcome::Cancelled),
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -2143,20 +2727,38 @@ fn transfer_single_file(
 
     let mut reader =
         File::open(src).with_context(|| format!("failed to open source {}", src.display()))?;
-    let mut writer = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part_path)
-        .with_context(|| format!("failed to create part file {}", part_path.display()))?;
+    // Create the part file, retrying with a fresh sequence on AlreadyExists
+    // (stale part from a crashed run whose pid was reused).
+    let mut part_path = part_path;
+    let mut writer = {
+        let mut attempt = 0u32;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+            {
+                Ok(w) => break w,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                    part_path = make_unique_part_path(&final_dst);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to create part file {}", part_path.display())
+                    });
+                }
+            }
+        }
+    };
     // Arm cleanup only after we actually created the part file.
     let mut cleanup = PartCleanup::new(part_path.clone());
 
     let mut copied = 0u64;
-    let mut src_hasher = if deep_verify {
-        Some(blake3::Hasher::new())
-    } else {
-        None
-    };
+    // Always hash the copied stream: len+mtime cannot prove the source did
+    // not change under us (same-size rewrite preserving mtime, FAT ticks).
+    let mut src_hasher = Some(blake3::Hasher::new());
 
     loop {
         if cancel.is_cancelled() {
@@ -2180,11 +2782,13 @@ fn transfer_single_file(
     // then issue a single full sync_all() durability barrier.
     if let Some(mtime) = src_mtime {
         writer.sync_data()?;
-        // Never silently drop the preserved timestamp: Move mode deletes the
-        // source afterwards, so a failed set_modified would lose it forever.
-        writer
-            .set_modified(mtime)
-            .with_context(|| format!("failed to preserve timestamp on {}", part_path.display()))?;
+        // Preserve the timestamp unless the FS genuinely cannot represent
+        // it (out-of-range/unsupported degrade; genuine I/O propagates).
+        set_modified_lenient(
+            &writer,
+            mtime,
+            &format!("failed to preserve timestamp on {}", part_path.display()),
+        )?;
     }
     writer.sync_all()?;
     drop(writer);
@@ -2200,11 +2804,12 @@ fn transfer_single_file(
         ));
     }
 
-    if let Some(expected_hash) = src_hasher.map(|h| h.finalize()) {
+    let copied_hash = src_hasher.map(|h| h.finalize()).expect("always hashing");
+    if deep_verify {
         let Some(actual_hash) = hash_file_blake3(&part_path, cancel, true, buf)? else {
             return Ok(SingleOutcome::Cancelled);
         };
-        if actual_hash != expected_hash {
+        if actual_hash != copied_hash {
             return Err(anyhow!(
                 "blake3 checksum mismatch on destination for {}",
                 src.display()
@@ -2212,13 +2817,19 @@ fn transfer_single_file(
         }
     }
 
-    // Source must be byte-identical to the snapshot we copied before placing
-    // anything (callers may delete the source on Transferred).
-    if !src_unchanged(src) {
-        return Err(anyhow!(
-            "source {} changed during copy; refusing to place copy or delete source",
-            src.display()
-        ));
+    // Source must still hash-identical to the bytes we copied before placing
+    // anything (callers may delete the source on Transferred). Hash identity
+    // subsumes the old len+mtime re-stat (which same-size rewrites defeat).
+    match source_hash_matches(src, &copied_hash, cancel, buf) {
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => {
+            return Err(anyhow!(
+                "source {} changed during copy; refusing to place copy or delete source",
+                src.display()
+            ));
+        }
+        Ok(None) => return Ok(SingleOutcome::Cancelled),
+        Err(e) => return Err(e),
     }
 
     // Non-overwriting atomic placement (retries with a fresh unique name if another process raced)
@@ -2233,28 +2844,34 @@ fn transfer_single_file(
         // fresh read of the source path.
         if let Ok(m) = std::fs::metadata(&final_dst) {
             if m.is_file() && m.len() == src_len {
-                let same = match (
-                    hash_file_blake3(&part_path, cancel, false, buf),
-                    hash_file_blake3(&final_dst, cancel, false, buf),
-                ) {
-                    (Ok(Some(a)), Ok(Some(b))) => a == b,
-                    (Ok(None), _) | (_, Ok(None)) => return Ok(SingleOutcome::Cancelled),
-                    _ => false,
+                // Compare the raced destination against the COPIED bytes hash.
+                let same = match hash_file_blake3(&final_dst, cancel, false, buf) {
+                    Ok(Some(b)) => b == copied_hash,
+                    Ok(None) => return Ok(SingleOutcome::Cancelled),
+                    Err(_) => false,
                 };
                 if same {
-                    if !src_unchanged(src) {
-                        return Err(anyhow!(
-                            "source {} changed during copy; refusing to treat raced destination as duplicate",
-                            src.display()
-                        ));
+                    match source_hash_matches(src, &copied_hash, cancel, buf) {
+                        Ok(Some(true)) => {
+                            return Ok(SingleOutcome::SkippedDuplicate(final_dst));
+                        }
+                        Ok(Some(false)) => {
+                            return Err(anyhow!(
+                                "source {} changed during copy; refusing to treat raced destination as duplicate",
+                                src.display()
+                            ));
+                        }
+                        Ok(None) => return Ok(SingleOutcome::Cancelled),
+                        Err(e) => return Err(e),
                     }
-                    return Ok(SingleOutcome::SkippedDuplicate(final_dst));
                 }
             }
         }
+        release_reservation(reserved_dests, &final_dst);
         final_dst = reserve_unique_dest(dst, reserved_dests)?;
     }
     if cleanup.armed {
+        release_reservation(reserved_dests, &final_dst);
         return Err(anyhow!(
             "could not place {} without colliding with existing destination files",
             src.display()
@@ -2268,6 +2885,7 @@ fn transfer_single_file(
         .map(|m| m.len() == src_len)
         .unwrap_or(false);
     if !verified {
+        release_reservation(reserved_dests, &final_dst);
         let _ = std::fs::remove_file(&final_dst);
         return Err(anyhow!(
             "post-rename verification failed for {}",
@@ -2276,13 +2894,19 @@ fn transfer_single_file(
     }
 
     // Final guard before the caller may unlink the source (unlinks can be
-    // deferred to chunk/end-of-run, widening the mutation window).
-    if !src_unchanged(src) {
-        return Err(anyhow!(
-            "source {} changed during transfer; copy placed at {} but source kept on card",
-            src.display(),
-            final_dst.display()
-        ));
+    // deferred to chunk/end-of-run, widening the mutation window; the drain
+    // revalidates again immediately before deletion).
+    match source_hash_matches(src, &copied_hash, cancel, buf) {
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => {
+            return Err(anyhow!(
+                "source {} changed during transfer; copy placed at {} but source kept on card",
+                src.display(),
+                final_dst.display()
+            ));
+        }
+        Ok(None) => return Ok(SingleOutcome::Cancelled),
+        Err(e) => return Err(e),
     }
 
     Ok(SingleOutcome::Transferred(final_dst, copied))
@@ -2298,6 +2922,7 @@ fn convert_single_coolpix_raw(
     reserved_dests: &Mutex<HashSet<String>>,
     buf: &mut [u8],
     warnings: &Mutex<Vec<(String, String)>>,
+    md5_post_to_pre: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<SingleOutcome> {
     if cancel.is_cancelled() {
         return Ok(SingleOutcome::Cancelled);
@@ -2317,29 +2942,75 @@ fn convert_single_coolpix_raw(
         .and_then(|m| m.modified().ok())
         .or_else(|| std::fs::metadata(src).ok().and_then(|m| m.modified().ok()));
 
-    let part_path = make_unique_part_path(dst);
+    // Snapshot source hashes BEFORE conversion: Move mode deletes src (and
+    // gated companion) afterwards, so any rewrite during conversion must be
+    // detected by hash identity before placement/returns.
+    let src_hash0 = match hash_file_blake3(src, cancel, false, buf)? {
+        Some(h) => h,
+        None => return Ok(SingleOutcome::Cancelled),
+    };
+    let companion_hash0 = match companion_jpg {
+        Some(cpath) => match hash_file_blake3(cpath, cancel, false, buf)? {
+            Some(h) => Some(h),
+            None => return Ok(SingleOutcome::Cancelled),
+        },
+        None => None,
+    };
+    let src_still_original = |buf: &mut [u8]| -> Result<Option<bool>> {
+        let src_ok = source_hash_matches(src, &src_hash0, cancel, buf)?;
+        let comp_ok = match (companion_jpg, &companion_hash0) {
+            (Some(cpath), Some(ch)) => Some(source_hash_matches(cpath, ch, cancel, buf)?),
+            _ => Some(Some(true)),
+        };
+        Ok(match (src_ok, comp_ok) {
+            (Some(a), Some(Some(b))) => Some(a && b),
+            (None, _) | (_, Some(None)) => None,
+            _ => Some(false),
+        })
+    };
 
-    let mut writer = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part_path)
-        .with_context(|| format!("failed to create part file {}", part_path.display()))?;
+    let mut part_path = make_unique_part_path(dst);
+    let mut writer = {
+        let mut attempt = 0u32;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+            {
+                Ok(w) => break w,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                    part_path = make_unique_part_path(dst);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to create part file {}", part_path.display())
+                    });
+                }
+            }
+        }
+    };
     let mut cleanup = PartCleanup::new(part_path.clone());
 
     let stats = convert_coolpix_raw_to_dng_writer(src, &companion_candidates, &mut writer)?;
 
-    if stats.companion_status != "full" && !companion_candidates.is_empty() {
+    if stats.wb_source != "companion" {
+        warnings.lock().push((
+            src.to_string_lossy().to_string(),
+            format!(
+                "Coolpix conversion used fallback white balance ({}) — colors may be off",
+                stats.wb_source
+            ),
+        ));
+    } else if stats.companion_status != "full" {
         warnings.lock().push((
             src.to_string_lossy().to_string(),
             format!(
                 "Coolpix conversion degraded: companion JPEG {} (EXIF/GPS/WB may be missing)",
                 stats.companion_status
             ),
-        ));
-    } else if stats.wb_source == "hardcoded_daylight" {
-        warnings.lock().push((
-            src.to_string_lossy().to_string(),
-            "Coolpix conversion used fallback daylight white balance".into(),
         ));
     }
 
@@ -2348,9 +3019,26 @@ fn convert_single_coolpix_raw(
         return Ok(SingleOutcome::Cancelled);
     }
 
+    // Source/companion must be byte-identical to the pre-conversion snapshot.
+    match src_still_original(buf) {
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => {
+            return Err(anyhow!(
+                "Coolpix source {} changed during conversion; refusing to place DNG or delete sources",
+                src.display()
+            ));
+        }
+        Ok(None) => return Ok(SingleOutcome::Cancelled),
+        Err(e) => return Err(e),
+    }
+
     if let Some(mtime) = preserved_mtime {
         writer.sync_data()?;
-        let _ = writer.set_modified(mtime);
+        set_modified_lenient(
+            &writer,
+            mtime,
+            &format!("failed to preserve timestamp on {}", part_path.display()),
+        )?;
     }
     writer.sync_all()?;
     drop(writer);
@@ -2358,14 +3046,41 @@ fn convert_single_coolpix_raw(
         return Ok(SingleOutcome::Cancelled);
     }
 
-    // Check if an identical converted DNG already exists at `dst` (e.g. re-importing in Copy mode).
-    if let Ok(dst_meta) = std::fs::metadata(dst) {
-        if dst_meta.is_file() && dst_meta.len() == stats.bytes_written {
-            let Some(dst_hash) = hash_file_blake3(dst, cancel, false, buf)? else {
-                return Ok(SingleOutcome::Cancelled);
+    // Duplicate walk across canonical + existing suffixed DNGs (re-imports
+    // whose plan was seeded to _1 must still recognize the canonical copy).
+    {
+        let mut src_md5: Option<Option<String>> = None;
+        for cand in existing_suffixed_candidates(dst) {
+            let Ok(cm) = std::fs::metadata(&cand) else {
+                continue;
             };
-            if dst_hash == stats.blake3_hash {
-                return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
+            if !cm.is_file() || cm.len() != stats.bytes_written {
+                continue;
+            }
+            let mut is_dup = match hash_file_blake3(&cand, cancel, false, buf) {
+                Ok(Some(h)) => h == stats.blake3_hash,
+                Ok(None) => return Ok(SingleOutcome::Cancelled),
+                Err(_) => continue,
+            };
+            if !is_dup {
+                if let Some(map) = md5_post_to_pre {
+                    if src_md5.is_none() {
+                        src_md5 = Some(md5_file_hex(src, cancel, buf));
+                    }
+                    if let Some(src_md5_str) = src_md5.as_ref().unwrap() {
+                        if let Some(cand_md5) = md5_file_hex(&cand, cancel, buf) {
+                            if map
+                                .get(&cand_md5.to_ascii_lowercase())
+                                .is_some_and(|pre| pre.eq_ignore_ascii_case(src_md5_str))
+                            {
+                                is_dup = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if is_dup {
+                return Ok(SingleOutcome::SkippedDuplicate(cand));
             }
         }
     }
@@ -2389,9 +3104,11 @@ fn convert_single_coolpix_raw(
             cleanup.disarm();
             break;
         }
+        release_reservation(reserved_dests, &final_dst);
         final_dst = reserve_unique_dest(dst, reserved_dests)?;
     }
     if cleanup.armed {
+        release_reservation(reserved_dests, &final_dst);
         return Err(anyhow!(
             "could not place converted DNG for {} without colliding with existing destination files",
             src.display()
@@ -2403,6 +3120,7 @@ fn convert_single_coolpix_raw(
     // canonical destination name.
     let verified_len = std::fs::metadata(&final_dst).map(|m| m.len()).unwrap_or(0);
     if verified_len != stats.bytes_written {
+        release_reservation(reserved_dests, &final_dst);
         let _ = std::fs::remove_file(&final_dst);
         return Err(anyhow!(
             "post-rename size verification failed for converted DNG {}",
@@ -2415,6 +3133,7 @@ fn convert_single_coolpix_raw(
         .is_ok()
         && &magic == b"II\x2A\x00";
     if !magic_ok {
+        release_reservation(reserved_dests, &final_dst);
         let _ = std::fs::remove_file(&final_dst);
         return Err(anyhow!(
             "post-rename header verification failed for converted DNG {}",
@@ -2422,13 +3141,21 @@ fn convert_single_coolpix_raw(
         ));
     }
 
-    Ok(SingleOutcome::Transferred(final_dst, stats.bytes_written))
-}
+    // Final source-identity guard before the caller may delete RAW/companion.
+    match src_still_original(buf) {
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => {
+            return Err(anyhow!(
+                "Coolpix source {} changed during conversion; DNG placed at {} but sources kept on card",
+                src.display(),
+                final_dst.display()
+            ));
+        }
+        Ok(None) => return Ok(SingleOutcome::Cancelled),
+        Err(e) => return Err(e),
+    }
 
-pub fn set_file_mtime(path: &Path, mtime: SystemTime) -> Result<()> {
-    let f = OpenOptions::new().write(true).open(path)?;
-    f.set_modified(mtime)?;
-    Ok(())
+    Ok(SingleOutcome::Transferred(final_dst, stats.bytes_written))
 }
 
 #[cfg(test)]

@@ -91,58 +91,151 @@ fn write_seen_atomic(path: &std::path::Path, set: &HashSet<String>) -> Result<()
     Ok(())
 }
 
-/// Best-effort cross-process lockfile serializing seen-file read-modify-write
-/// between the GUI (baseline seeding) and the `--check-mounts` helper, so a
-/// stale helper snapshot cannot rename over a newer GUI baseline. Times out
-/// into an unlocked no-op guard rather than blocking forever; stale locks
-/// (>10s) are broken.
+/// Cross-process lockfile serializing seen-file read-modify-write between
+/// the GUI (baseline seeding) and the `--check-mounts` helper, so a stale
+/// helper snapshot cannot rename over a newer GUI baseline.
+///
+/// Ownership is proven by a unique token written into the lock file (plus
+/// inode on Unix): Drop unlinks ONLY while the file still carries our
+/// token — never a successor's lock. Contention past the deadline returns
+/// `None` and callers must FAIL CLOSED (skip the read-modify-write):
+/// proceeding unlocked was the old race. Stale locks are broken only when
+/// the holder pid is provably dead (Unix) or the lock is >30s old with an
+/// unchanged token (Windows), re-verified immediately before unlink.
 struct SeenFileLock {
-    path: Option<PathBuf>,
-    _file: Option<std::fs::File>,
+    path: PathBuf,
+    token: String,
+    #[cfg(unix)]
+    ino: u64,
+    _file: std::fs::File,
+}
+
+fn lock_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}:{}:{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+        nanos
+    )
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM: process exists but owned by someone else. ESRCH: dead.
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 impl SeenFileLock {
-    fn acquire(seen_path: &std::path::Path) -> Self {
+    fn acquire(seen_path: &std::path::Path) -> Option<Self> {
         let lock_path = PathBuf::from(format!("{}.lock", seen_path.display()));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let token = lock_token();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&lock_path)
             {
-                Ok(file) => {
-                    return Self {
-                        path: Some(lock_path),
-                        _file: Some(file),
-                    }
-                }
-                Err(_) => {
-                    let stale = std::fs::metadata(&lock_path)
-                        .and_then(|m| m.modified())
-                        .map(|t| t.elapsed().map(|d| d.as_secs() > 10).unwrap_or(false))
-                        .unwrap_or(false);
-                    if stale {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    if file.write_all(token.as_bytes()).is_err() {
+                        drop(file);
                         let _ = std::fs::remove_file(&lock_path);
+                        return None;
+                    }
+                    #[cfg(unix)]
+                    let ino = {
+                        use std::os::unix::fs::MetadataExt;
+                        file.metadata().map(|m| m.ino()).unwrap_or(0)
+                    };
+                    return Some(Self {
+                        path: lock_path,
+                        token,
+                        #[cfg(unix)]
+                        ino,
+                        _file: file,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Self::try_break_stale(&lock_path) {
                         continue;
                     }
                     if std::time::Instant::now() >= deadline {
-                        return Self {
-                            path: None,
-                            _file: None,
-                        };
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             }
         }
     }
+
+    /// Breaks a stale lock only with strong evidence, re-verifying the
+    /// token is unchanged immediately before unlinking.
+    fn try_break_stale(lock_path: &std::path::Path) -> bool {
+        let content = match std::fs::read_to_string(lock_path) {
+            Ok(c) => c.trim().to_string(),
+            Err(_) => return false,
+        };
+        let holder_pid: Option<u32> = content.split(':').next().and_then(|p| p.parse().ok());
+        let age_secs = std::fs::metadata(lock_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let stale = match holder_pid {
+            #[cfg(unix)]
+            Some(pid) => age_secs > 10 && !pid_alive(pid),
+            #[cfg(not(unix))]
+            Some(_) => age_secs > 30,
+            None => age_secs > 30,
+        };
+        if !stale {
+            return false;
+        }
+        // Re-check: only unlink if the SAME token is still there.
+        match std::fs::read_to_string(lock_path) {
+            Ok(again) if again.trim() == content => std::fs::remove_file(lock_path).is_ok(),
+            _ => false,
+        }
+    }
 }
 
 impl Drop for SeenFileLock {
     fn drop(&mut self) {
-        if let Some(path) = &self.path {
-            let _ = std::fs::remove_file(path);
+        // Unlink only OUR lock: token (and inode on Unix) must still match,
+        // so a displaced holder can never delete a successor's fresh lock.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(&self.path) {
+                Ok(m) if m.ino() == self.ino && self.ino != 0 => {}
+                _ => return,
+            }
+        }
+        if let Ok(current) = std::fs::read_to_string(&self.path) {
+            if current.trim() == self.token {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
 }
@@ -155,13 +248,23 @@ fn seen_mounts_file() -> PathBuf {
     paths.data_dir.join("launch_agent_seen_mounts.json")
 }
 
+/// `None` when enumeration is unusable (unreadable /Volumes, or an empty
+/// probe result while entries exist) so seeding can fail closed instead of
+/// baselining everything as seen (which would suppress real launches).
 #[cfg(target_os = "macos")]
-fn snapshot_current_dcim_keys() -> HashSet<String> {
-    truongsync_ingest::volumes::list_mounted_volumes()
-        .into_iter()
-        .filter(|v| v.has_dcim)
-        .map(|v| format!("{}|{}", v.mount_path, v.volume_uuid))
-        .collect()
+fn snapshot_current_dcim_keys() -> Option<HashSet<String>> {
+    let entries = std::fs::read_dir("/Volumes").ok()?;
+    let entry_count = entries.count();
+    let vols = truongsync_ingest::volumes::list_mounted_volumes();
+    if vols.is_empty() && entry_count > 0 {
+        return None;
+    }
+    Some(
+        vols.into_iter()
+            .filter(|v| v.has_dcim)
+            .map(|v| format!("{}|{}", v.mount_path, v.volume_uuid))
+            .collect(),
+    )
 }
 
 pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
@@ -180,6 +283,26 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
             // the previously working agent instead of leaving it dead.
             let plist_backup: Option<Vec<u8>> = std::fs::read(&plist_path).ok();
             let seen_file = seen_mounts_file();
+            // Seed FIRST, before touching the agent: snapshot + lock +
+            // baseline write happen while no NEW agent can fire, and a
+            // still-loaded OLD agent's helper fails closed (skips its RMW)
+            // if it races the lock. Any failure here aborts with zero OS
+            // mutation; the seen backup is restored if bootstrap later fails.
+            let Some(current_keys) = snapshot_current_dcim_keys() else {
+                anyhow::bail!(
+                    "Could not enumerate mounted volumes to baseline the LaunchAgent seen set; nothing was changed."
+                );
+            };
+            let seen_backup: Option<Vec<u8>> = std::fs::read(&seen_file).ok();
+            {
+                let Some(_seen_lock) = SeenFileLock::acquire(&seen_file) else {
+                    anyhow::bail!(
+                        "Could not lock the seen-mounts file to baseline it; nothing was changed."
+                    );
+                };
+                write_seen_atomic(&seen_file, &current_keys)
+                    .context("failed to seed seen-mounts file")?;
+            }
 
             let exe =
                 std::env::current_exe().context("failed to resolve TruongSync executable path")?;
@@ -210,7 +333,14 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
 </plist>
 "#
             );
-            std::fs::write(&plist_path, plist_xml)?;
+            // Temp+rename so a failed write (ENOSPC) can never truncate the
+            // previously working plist into unloadable garbage.
+            {
+                let tmp_path =
+                    plist_path.with_extension(format!("plist.tmp{}", std::process::id()));
+                std::fs::write(&tmp_path, &plist_xml)?;
+                std::fs::rename(&tmp_path, &plist_path)?;
+            }
             // Bootout any prior registration before bootstrapping cleanly
             let _ = std::process::Command::new("/bin/launchctl")
                 .args(["bootout", &service_target])
@@ -222,31 +352,52 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                 .context("failed to invoke launchctl bootstrap")?;
             if !boot_out.status.success() {
                 let stderr = String::from_utf8_lossy(&boot_out.stderr).trim().to_string();
-                // Restore the previous plist (if any) and re-bootstrap it
-                // best-effort so a transient failure doesn't kill a working
-                // agent; only remove the plist when there was no prior one.
-                match plist_backup {
+                // Roll back BOTH mutations: restore the seen baseline, then
+                // restore the prior plist (bootout first so the restore
+                // bootstrap isn't blocked by a still-loaded broken service).
+                if let Some(_lk) = SeenFileLock::acquire(&seen_file) {
+                    match &seen_backup {
+                        Some(bytes) => {
+                            let _ = std::fs::write(&seen_file, bytes);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&seen_file);
+                        }
+                    }
+                }
+                let restore_note = match plist_backup {
                     Some(bytes) => {
-                        let _ = std::fs::write(&plist_path, bytes);
                         let _ = std::process::Command::new("/bin/launchctl")
-                            .args(["bootstrap", &gui_domain])
-                            .arg(&plist_path)
+                            .args(["bootout", &service_target])
                             .output();
+                        match std::fs::write(&plist_path, bytes) {
+                            Ok(()) => {
+                                let rb = std::process::Command::new("/bin/launchctl")
+                                    .args(["bootstrap", &gui_domain])
+                                    .arg(&plist_path)
+                                    .output();
+                                match rb {
+                                    Ok(o) if o.status.success() => {
+                                        "previous agent restored".to_string()
+                                    }
+                                    Ok(o) => format!(
+                                        "restore bootstrap failed: {}",
+                                        String::from_utf8_lossy(&o.stderr).trim()
+                                    ),
+                                    Err(e) => format!("restore bootstrap could not run: {e}"),
+                                }
+                            }
+                            Err(e) => format!("restore plist write failed: {e}"),
+                        }
                     }
                     None => {
                         let _ = std::fs::remove_file(&plist_path);
+                        "no previous agent to restore".to_string()
                     }
-                }
-                anyhow::bail!("macOS LaunchAgent failed to load: {stderr}");
-            }
-            // Seed currently-mounted DCIM cards only AFTER the agent loaded
-            // successfully, so already-inserted cards don't false-trigger on
-            // the next mount event (and a failed enable baselines nothing).
-            {
-                let _seen_lock = SeenFileLock::acquire(&seen_file);
-                let current_keys = snapshot_current_dcim_keys();
-                write_seen_atomic(&seen_file, &current_keys)
-                    .context("failed to seed seen-mounts file")?;
+                };
+                anyhow::bail!(
+                    "macOS LaunchAgent failed to load: {stderr} ({restore_note}; seen baseline restored)"
+                );
             }
             Ok(format!(
                 "Installed macOS LaunchAgent at {}",
@@ -372,48 +523,75 @@ fn set_windows_autoplay_registry(enabled: bool) -> Result<String> {
 
         Ok("Registered Windows AutoPlay handler (HKCU). Select TruongSync once in Windows AutoPlay settings for memory cards.".into())
     } else {
+        // Delete event-handler values FIRST (a later bail must not leave a
+        // dangling handler pointing at a deleted ProgID), attempt every
+        // cleanup step, and surface the first real error only at the end.
+        // Only ERROR_FILE_NOT_FOUND (2) is benign; other open failures are
+        // reported instead of being silently treated as "removed".
+        let mut first_err: Option<String> = None;
         unsafe {
-            let hk = to_wide(&handler_key);
-            let r = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(hk.as_ptr()));
-            if r.0 != 0 && r.0 != 2 {
-                anyhow::bail!("RegDeleteTreeW failed for AutoPlay handler: {r:?}");
-            }
-            let pk = to_wide(prog_key);
-            let r = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(pk.as_ptr()));
-            if r.0 != 0 && r.0 != 2 {
-                anyhow::bail!("RegDeleteTreeW failed for AutoPlay ProgID: {r:?}");
-            }
             let val_name = to_wide("TruongSyncImportHandler");
             for evt in events {
                 let ev_key = to_wide(&format!(r"{base}\EventHandlers\{evt}"));
                 let mut h = HKEY::default();
-                if RegOpenKeyExW(
+                let open_rv = RegOpenKeyExW(
                     HKEY_CURRENT_USER,
                     PCWSTR(ev_key.as_ptr()),
                     Some(0),
                     KEY_SET_VALUE,
                     &mut h,
-                )
-                .is_ok()
-                {
+                );
+                if open_rv.0 == 0 {
                     let rv = RegDeleteValueW(h, PCWSTR(val_name.as_ptr()));
-                    if rv.0 != 0 && rv.0 != 2 {
-                        let _ = RegCloseKey(h);
-                        anyhow::bail!("RegDeleteValueW failed for AutoPlay event handler: {rv:?}");
+                    if rv.0 != 0 && rv.0 != 2 && first_err.is_none() {
+                        first_err = Some(format!(
+                            "RegDeleteValueW failed for AutoPlay event handler {evt}: {rv:?}"
+                        ));
                     }
                     let _ = RegCloseKey(h);
+                } else if open_rv.0 != 2 && first_err.is_none() {
+                    // 2 = ERROR_FILE_NOT_FOUND (benign); anything else is real.
+                    first_err = Some(format!(
+                        "RegOpenKeyExW failed for AutoPlay event handler {evt}: {open_rv:?}"
+                    ));
                 }
             }
+            let hk = to_wide(&handler_key);
+            let r = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(hk.as_ptr()));
+            if r.0 != 0 && r.0 != 2 && first_err.is_none() {
+                first_err = Some(format!("RegDeleteTreeW failed for AutoPlay handler: {r:?}"));
+            }
+            let pk = to_wide(prog_key);
+            let r = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(pk.as_ptr()));
+            if r.0 != 0 && r.0 != 2 && first_err.is_none() {
+                first_err = Some(format!("RegDeleteTreeW failed for AutoPlay ProgID: {r:?}"));
+            }
+        }
+        if let Some(e) = first_err {
+            anyhow::bail!("{e}");
         }
         Ok("Removed Windows AutoPlay handler.".into())
     }
 }
 
+/// Parses one persisted `mount|uuid` key. The UUID never contains `|`, so
+/// rsplit is unambiguous even when the mount path itself contains pipes.
+fn parse_seen_key(key: &str) -> Option<(String, String)> {
+    let (mount, uuid) = key.rsplit_once('|')?;
+    if mount.is_empty() {
+        return None;
+    }
+    Some((mount.to_string(), uuid.to_string()))
+}
+
+fn seen_key(mount: &str, uuid: &str) -> String {
+    format!("{mount}|{uuid}")
+}
+
 /// Fast headless check invoked by macOS LaunchAgent (`truongsync --check-mounts`).
-/// Respects `settings.auto_open_on_sd_insert`, tracks `(mount_path, volume_uuid)` pairs, and
-/// returns `Some(mount_path)` if a brand-new camera card arrived.
-pub fn check_new_sd_card_for_launch_agent() -> Vec<String> {
-    let _seen_lock = SeenFileLock::acquire(&seen_mounts_file());
+/// Respects `settings.auto_open_on_sd_insert`, tracks `(mount_path, volume_uuid)`
+/// pairs, and returns the pairs that are brand-new camera cards.
+pub fn check_new_sd_card_for_launch_agent() -> Vec<(String, String)> {
     let paths = truongsync_db::models::StoragePaths::from_data_dir(
         truongsync_db::models::StoragePaths::default_data_dir(),
     );
@@ -435,86 +613,111 @@ pub fn check_new_sd_card_for_launch_agent() -> Vec<String> {
         }
     }
 
+    // Enumerate BEFORE locking: the (slow) volume probe must not hold the
+    // seen lock, and sections inside the lock stay tiny.
+    let vols = truongsync_ingest::volumes::list_mounted_volumes();
     let seen_file = seen_mounts_file();
-    let (prev, seen_corrupt) = match std::fs::read_to_string(&seen_file) {
-        Ok(s) => match serde_json::from_str::<HashSet<String>>(&s) {
-            Ok(set) => (set, false),
-            Err(_) => (HashSet::new(), true),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashSet::new(), false),
-        Err(_) => (HashSet::new(), true),
+    // Advisory pre-lock guard only: an empty enumeration while a previous
+    // baseline exists is a transient probe failure, not mass removal.
+    if vols.is_empty() {
+        if let Ok(s) = std::fs::read_to_string(&seen_file) {
+            if serde_json::from_str::<HashSet<String>>(&s)
+                .map(|set| !set.is_empty())
+                .unwrap_or(false)
+            {
+                return Vec::new();
+            }
+        }
+    }
+
+    // Fail closed on lock timeout: never RMW the seen file unlocked.
+    let Some(_seen_lock) = SeenFileLock::acquire(&seen_file) else {
+        return Vec::new();
     };
 
-    let vols = truongsync_ingest::volumes::list_mounted_volumes();
-    // An empty enumeration while prev is non-empty almost certainly means a
-    // transient enumeration failure (per-volume probe missed everything),
-    // NOT that every card was removed. Abort without touching the seen file
-    // so the next successful enumeration doesn't relaunch known cards.
-    if vols.is_empty() && !prev.is_empty() {
-        return Vec::new();
-    }
+    let (prev_pairs, seen_corrupt): (HashSet<(String, String)>, bool) =
+        match std::fs::read_to_string(&seen_file) {
+            Ok(s) => match serde_json::from_str::<HashSet<String>>(&s) {
+                Ok(set) => (
+                    set.iter().filter_map(|k| parse_seen_key(k)).collect(),
+                    false,
+                ),
+                Err(_) => (HashSet::new(), true),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashSet::new(), false),
+            Err(_) => (HashSet::new(), true),
+        };
+
     let all_mounts: HashSet<String> = vols.iter().map(|v| v.mount_path.clone()).collect();
     let current_dcim: Vec<(String, String)> = vols
         .into_iter()
         .filter(|v| v.has_dcim)
-        .map(|v| (format!("{}|{}", v.mount_path, v.volume_uuid), v.mount_path))
+        .map(|v| (v.mount_path, v.volume_uuid))
         .collect();
-    let current_set: HashSet<String> = current_dcim.iter().map(|(k, _)| k.clone()).collect();
+    let current_set: HashSet<(String, String)> = current_dcim.iter().cloned().collect();
 
     if seen_corrupt {
         // Fail closed: baseline current cards as seen, launch nothing.
-        let _ = write_seen_atomic(&seen_file, &current_set);
+        let keys: HashSet<String> = current_set.iter().map(|(m, u)| seen_key(m, u)).collect();
+        let _ = write_seen_atomic(&seen_file, &keys);
         return Vec::new();
     }
 
-    let new_mounts: Vec<String> = current_dcim
+    let new_pairs: Vec<(String, String)> = current_dcim
         .iter()
-        .filter(|(k, _)| !prev.contains(k))
-        .map(|(_, m)| m.clone())
+        .filter(|pair| !prev_pairs.contains(pair))
+        .cloned()
         .collect();
 
+    // Prev entries whose mount path still exists on disk (enumerated, or a
+    // dangling /Volumes entry the probe missed) are preserved, so a
+    // transient DCIM miss can't drop a known card back to "new".
+    let mut persist: HashSet<(String, String)> = current_set
+        .iter()
+        .filter(|pair| prev_pairs.contains(pair))
+        .cloned()
+        .collect();
+    for pair in &prev_pairs {
+        if all_mounts.contains(&pair.0) || std::fs::symlink_metadata(&pair.0).is_ok() {
+            persist.insert(pair.clone());
+        }
+    }
+
     if !auto_open_enabled {
-        // Mark everything seen so re-enabling never spuriously launches.
-        if write_seen_atomic(&seen_file, &current_set).is_err() {
+        // Mark everything seen (union, preserving DCIM-invisible prev) so
+        // re-enabling never spuriously launches.
+        persist.extend(current_set.iter().cloned());
+        let keys: HashSet<String> = persist.iter().map(|(m, u)| seen_key(m, u)).collect();
+        if write_seen_atomic(&seen_file, &keys).is_err() {
             return Vec::new();
         }
         return Vec::new();
     }
 
-    // Persist prev ∪ current-minus-new: new mounts are marked seen only after
-    // a successful launch (record_launch_agent_seen), never before. Prev
-    // entries whose mount is still enumerated (DCIM momentarily invisible)
-    // are preserved so a transient DCIM miss can't drop them to "new".
-    let new_keys: HashSet<&String> = current_dcim
-        .iter()
-        .filter(|(k, _)| !prev.contains(k))
-        .map(|(k, _)| k)
-        .collect();
-    let mut persist: HashSet<String> = current_set
-        .iter()
-        .filter(|k| !new_keys.contains(k))
-        .cloned()
-        .collect();
-    for key in &prev {
-        let mount = key.rsplit('|').nth(1).unwrap_or(key.as_str());
-        if all_mounts.contains(mount) {
-            persist.insert(key.clone());
-        }
-    }
-    if write_seen_atomic(&seen_file, &persist).is_err() {
+    // Persist preserved+known pairs only: new pairs are marked seen only
+    // after a successful launch (record_launch_agent_seen with exact pairs).
+    let keys: HashSet<String> = persist.iter().map(|(m, u)| seen_key(m, u)).collect();
+    if write_seen_atomic(&seen_file, &keys).is_err() {
         return Vec::new();
     }
-    new_mounts
+    new_pairs
 }
 
-/// Records successfully launched mounts in the seen file (called by the
-/// `--check-mounts` entry point only after `launch_gui_for_volume` succeeds).
-pub fn record_launch_agent_seen(mounts: &[String]) {
-    if mounts.is_empty() {
+/// Records successfully launched `(mount, uuid)` pairs in the seen file
+/// (called by the `--check-mounts` entry point only after
+/// `launch_gui_for_volume` succeeds). Pairs are re-validated against a
+/// fresh enumeration: if the card was swapped at the same mount during
+/// launch, the NEW card's pair is not marked seen (it launches next event).
+pub fn record_launch_agent_seen(pairs: &[(String, String)]) {
+    if pairs.is_empty() {
         return;
     }
     let seen_file = seen_mounts_file();
-    let _seen_lock = SeenFileLock::acquire(&seen_file);
+    // Enumerate before locking (slow probe outside the critical section).
+    let vols_now = truongsync_ingest::volumes::list_mounted_volumes();
+    let Some(_seen_lock) = SeenFileLock::acquire(&seen_file) else {
+        return;
+    };
     // Abort on a corrupt seen file: resetting to empty here would forget
     // every other seen card and relaunch them all on the next event. The
     // fail-closed baseline path in check_new owns corruption recovery.
@@ -532,11 +735,14 @@ pub fn record_launch_agent_seen(mounts: &[String]) {
             return;
         }
     };
-    // Re-derive keys for the launched mounts from current volumes.
-    let vols = truongsync_ingest::volumes::list_mounted_volumes();
-    for v in vols.iter().filter(|v| v.has_dcim) {
-        if mounts.iter().any(|m| m == &v.mount_path) {
-            set.insert(format!("{}|{}", v.mount_path, v.volume_uuid));
+    // Insert the exact launched pairs, re-validated against NOW: same
+    // mount + same uuid + DCIM currently visible.
+    for (mount, uuid) in pairs {
+        if vols_now
+            .iter()
+            .any(|v| v.has_dcim && &v.mount_path == mount && &v.volume_uuid == uuid)
+        {
+            set.insert(seen_key(mount, uuid));
         }
     }
     if let Err(e) = write_seen_atomic(&seen_file, &set) {
@@ -560,8 +766,13 @@ pub fn launch_gui_for_volume(mount_path: &str) -> bool {
             .and_then(|p| p.parent())
             .filter(|p| p.extension().is_some_and(|e| e == "app"))
         {
+            // `-n` is load-bearing: without it, `open -a` on an already-
+            // running GUI (or a second card in the same batch) activates the
+            // existing instance and silently discards `--args`, while the
+            // caller records the card seen — it would never import.
             // Wait for `/usr/bin/open` to finish handing off to LaunchServices before helper exits
             return std::process::Command::new("/usr/bin/open")
+                .arg("-n")
                 .arg("-a")
                 .arg(app_bundle)
                 .args(["--args", "--import-volume", mount_path])

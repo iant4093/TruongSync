@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ use truongsync_db::models::{
     AppSettings, CloudProfile, IntentionalUpdate, ManifestEntry,
 };
 use truongsync_db::DbHandle;
-use truongsync_geo::exiftool::{compute_file_md5, compute_file_md5_with_buf, ToolAvailability};
+use truongsync_ingest::transfer::{compute_file_md5, compute_file_md5_with_buf};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +98,13 @@ pub fn validate_rclone_remote_name(raw: &str) -> Result<String> {
             "Remote name '{clean}' must start with a letter or digit."
         ));
     }
+    // A single letter (`C`, `C:`) would build `C:path` specs that rclone
+    // reads as a drive-relative LOCAL path, not a remote.
+    if clean.len() == 1 && bytes[0].is_ascii_alphabetic() {
+        return Err(anyhow!(
+            "Remote name '{clean}' is a single letter and would be interpreted as a local Windows drive path."
+        ));
+    }
     if !clean
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -110,9 +117,11 @@ pub fn validate_rclone_remote_name(raw: &str) -> Result<String> {
 }
 
 /// Runs `rclone version` with a 5s deadline and kill-on-expiry (mirrors the
-/// ExifTool probe), returning the first output line. Never blocks unboundedly.
+/// ExifTool probe). Lines stream in incrementally so a descendant holding
+/// stdout open cannot stall acceptance; real output (`rclone vX.Y.Z` plus
+/// `- os/version:`/`- go/version:` lines) is required. Never blocks unboundedly.
 fn probe_rclone_version(bin: &Path) -> Option<String> {
-    use std::io::Read;
+    use std::io::BufRead as _;
     let mut child = new_rclone_cmd(bin)
         .arg("version")
         .stdin(std::process::Stdio::null())
@@ -122,36 +131,77 @@ fn probe_rclone_version(bin: &Path) -> Option<String> {
         .ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        // Cap the drain: a broken/shim candidate spewing output must not grow
-        // memory unboundedly inside the probe window.
-        let mut buf = Vec::new();
-        let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
+    let spawned = std::thread::Builder::new()
+        .name("ts-rclone-probe".into())
+        .spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout.by_ref().take(64 * 1024));
+            loop {
+                let mut line = Vec::new();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    if spawned.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut version_line: Option<String> = None;
+    let mut saw_os_line = false;
+    let mut check_lines = |line: &[u8]| -> Option<String> {
+        let text = String::from_utf8_lossy(line);
+        let trimmed = text.trim();
+        if trimmed.starts_with("- os/version:") || trimmed.starts_with("- go/version:") {
+            saw_os_line = true;
+        }
+        if version_line.is_none()
+            && trimmed
+                .strip_prefix("rclone v")
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            version_line = Some(trimmed.to_string());
+        }
+        if saw_os_line {
+            version_line.clone()
+        } else {
+            None
+        }
+    };
     loop {
+        while let Ok(line) = rx.try_recv() {
+            if let Some(v) = check_lines(&line) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(v);
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return None;
                 }
-                // Drain what the reader captured within the same deadline
-                // (a fixed short recv could false-negative a slow pipe).
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let buf = rx.recv_timeout(remaining).ok()?;
-                let text = String::from_utf8_lossy(&buf);
-                // Real `rclone version` first non-empty line is `rclone vX.Y.Z`;
-                // anything else is not rclone regardless of exit 0.
-                let first = text
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())?
-                    .to_string();
-                let is_rclone_version = first
-                    .strip_prefix("rclone v")
-                    .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()));
-                return is_rclone_version.then_some(first);
+                // Drain remaining buffered lines briefly within the deadline.
+                let drain_deadline = Instant::now() + Duration::from_millis(250);
+                let hard = deadline.min(drain_deadline);
+                while Instant::now() < hard {
+                    match rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(line) => {
+                            if let Some(v) = check_lines(&line) {
+                                return Some(v);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                return None;
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -159,7 +209,7 @@ fn probe_rclone_version(bin: &Path) -> Option<String> {
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -234,6 +284,11 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            // Skip empty/relative PATH entries: `dir.join(name)` would yield
+            // a bare/relative candidate resolved via CWD/app-dir (shadowing).
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             push(dir.join(name), false, &mut out);
         }
     }
@@ -241,41 +296,57 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
 }
 
 /// Locates `rclone` binary across user override, bundled resources, Homebrew,
-/// and PATH. Without an override, candidates are probed in order and the
-/// first that answers `rclone version` wins, so a broken bundled/common
-/// binary cannot shadow a working PATH install. With no candidate passing,
-/// the first existing candidate is returned for diagnostics.
+/// and PATH. Without an override, candidates are probed in order (within a
+/// total budget) and the first that answers `rclone version` wins, so a
+/// broken bundled/common binary cannot shadow a working PATH install.
+/// Execution callers get `None` when nothing passes probing — a definitively
+/// rejected shim must never be spawned for real operations. (Diagnostics use
+/// `check_rclone`, which reports the first candidate separately.)
 pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
     let candidates = rclone_candidates(override_path);
     if override_path.is_some_and(|s| !s.trim().is_empty()) {
         return candidates.into_iter().next();
     }
-    let mut first_existing: Option<(PathBuf, bool)> = None;
+    let budget = Instant::now() + Duration::from_secs(15);
     for cand in candidates {
-        if first_existing.is_none() {
-            first_existing = Some(cand.clone());
+        if Instant::now() >= budget {
+            break;
         }
         if probe_rclone_version(&cand.0).is_some() {
             return Some(cand);
         }
     }
-    first_existing
+    None
 }
 
 pub fn resolve_rclone_binary(override_path: Option<&str>) -> Option<PathBuf> {
     resolve_rclone_with_origin(override_path).map(|(p, _)| p)
 }
 
-pub fn check_rclone(override_path: Option<&str>) -> ToolAvailability {
+/// Sync-local availability result (same JSON shape as the geo crate's
+/// exiftool availability) so sync does not depend on the geo crate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RcloneAvailability {
+    pub available: bool,
+    pub bundled: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+}
+
+pub fn check_rclone(override_path: Option<&str>) -> RcloneAvailability {
     let candidates = rclone_candidates(override_path);
     let override_active = override_path.is_some_and(|s| !s.trim().is_empty());
     let mut diagnosed: Option<(PathBuf, bool)> = None;
+    let budget = Instant::now() + Duration::from_secs(15);
     for (bin, bundled) in &candidates {
         if diagnosed.is_none() {
             diagnosed = Some((bin.clone(), *bundled));
         }
+        if Instant::now() >= budget {
+            break;
+        }
         if let Some(ver) = probe_rclone_version(bin) {
-            return ToolAvailability {
+            return RcloneAvailability {
                 available: true,
                 bundled: *bundled,
                 path: Some(bin.to_string_lossy().to_string()),
@@ -287,13 +358,13 @@ pub fn check_rclone(override_path: Option<&str>) -> ToolAvailability {
         }
     }
     match diagnosed {
-        Some((bin, bundled)) => ToolAvailability {
+        Some((bin, bundled)) => RcloneAvailability {
             available: false,
             bundled,
             path: Some(bin.to_string_lossy().to_string()),
             version: None,
         },
-        None => ToolAvailability {
+        None => RcloneAvailability {
             available: false,
             bundled: false,
             path: None,
@@ -337,20 +408,34 @@ fn run_rclone_cancellable_with_timeout(
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
 
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+    // Detached capped drainers feeding channels: a descendant inheriting the
+    // pipes must never wedge this runner via join() after child exit.
+    const DRAIN_CAP: usize = 256 * 1024;
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let _ = std::thread::Builder::new()
+        .name("ts-rclone-stdout".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut p) = out_pipe {
+                use std::io::Read as _;
+                let _ = p.by_ref().take(DRAIN_CAP as u64).read_to_end(&mut buf);
+            }
+            let _ = out_tx.send(buf);
+        });
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let _ = std::thread::Builder::new()
+        .name("ts-rclone-stderr".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut p) = err_pipe {
+                use std::io::Read as _;
+                let _ = p.by_ref().take(DRAIN_CAP as u64).read_to_end(&mut buf);
+            }
+            let _ = err_tx.send(buf);
+        });
+    let collect = |rx: &std::sync::mpsc::Receiver<Vec<u8>>| -> Vec<u8> {
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+    };
 
     let started = Instant::now();
     let mut poll_ms = 5u64;
@@ -363,24 +448,18 @@ fn run_rclone_cancellable_with_timeout(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
                 return Err(e).context("failed to poll rclone process status");
             }
         }
         if cancel.is_cancelled() {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
             return Err(anyhow!("Sync cancelled."));
         }
         if let Some(limit) = timeout {
             if started.elapsed() >= limit {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
                 return Err(anyhow!("Operation timed out waiting for browser/rclone."));
             }
         }
@@ -392,8 +471,8 @@ fn run_rclone_cancellable_with_timeout(
         };
     };
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let stdout = collect(&out_rx);
+    let stderr = collect(&err_rx);
     Ok(CmdOutput {
         success: status.success(),
         stdout,
@@ -473,86 +552,122 @@ where
     let mut out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
 
-    let (status, stdout, stderr) = std::thread::scope(
-        |s| -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-            let out_handle = s.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(ref mut p) = out_pipe {
-                    let _ = p.read_to_end(&mut buf);
-                }
-                buf
-            });
-            let on_stats_ref = &on_stats;
-            let err_handle = s.spawn(move || {
-                let mut err_msgs: Vec<String> = Vec::new();
-                if let Some(p) = err_pipe {
-                    let reader = BufReader::new(p);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if let Some(st) = parse_rclone_stats_line(&line) {
-                            on_stats_ref(st);
-                            continue;
-                        }
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if let Ok(log_line) = serde_json::from_str::<RcloneJsonLogLine>(trimmed) {
-                            let is_err = log_line.level.as_deref().is_some_and(|l| {
-                                l.eq_ignore_ascii_case("error")
-                                    || l.eq_ignore_ascii_case("critical")
-                            });
-                            if is_err {
-                                if let Some(m) = log_line.msg {
-                                    let clean = m.trim();
-                                    if !clean.is_empty() && err_msgs.len() < 20 {
-                                        err_msgs.push(clean.to_string());
-                                    }
-                                }
+    // Detached channel drainers (never joined): a descendant holding the
+    // pipes open must not wedge the runner after the child exits.
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let _ = std::thread::Builder::new()
+        .name("ts-rclone-stdout".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut p) = out_pipe {
+                use std::io::Read as _;
+                let _ = p.by_ref().take(256 * 1024).read_to_end(&mut buf);
+            }
+            let _ = out_tx.send(buf);
+        });
+    // Stderr reader forwards RAW lines to this thread; stats parsing and the
+    // caller's on_stats callback run HERE (borrowing callers stay valid, and
+    // a callback panic is isolated via catch_unwind without stopping drain).
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let _ = std::thread::Builder::new()
+        .name("ts-rclone-stderr".into())
+        .spawn(move || {
+            use std::io::BufRead as _;
+            if let Some(p) = err_pipe {
+                let mut reader = BufReader::new(p);
+                loop {
+                    let mut raw_line = Vec::new();
+                    match reader.read_until(b'\n', &mut raw_line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if err_tx.send(raw_line).is_err() {
+                                break;
                             }
-                        } else if err_msgs.len() < 20 {
-                            err_msgs.push(trimmed.to_string());
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     }
                 }
-                err_msgs.join("; ").into_bytes()
+            }
+        });
+    let mut err_msgs: Vec<String> = Vec::new();
+    let mut retained_bytes: usize = 0;
+    let mut process_stderr_line = |raw_line: &[u8]| {
+        let line = String::from_utf8_lossy(raw_line).into_owned();
+        if let Some(st) = parse_rclone_stats_line(&line) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_stats(st)));
+            return;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || err_msgs.len() >= 20 || retained_bytes > 256 * 1024 {
+            return;
+        }
+        let mut push_msg = |msg: &str, err_msgs: &mut Vec<String>| {
+            let clean: String = msg.trim().chars().take(512).collect();
+            if !clean.is_empty() {
+                retained_bytes += clean.len();
+                err_msgs.push(clean);
+            }
+        };
+        if let Ok(log_line) = serde_json::from_str::<RcloneJsonLogLine>(trimmed) {
+            let is_err = log_line.level.as_deref().is_some_and(|l| {
+                l.eq_ignore_ascii_case("error") || l.eq_ignore_ascii_case("critical")
             });
-
-            let mut poll_ms = 10u64;
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break st,
-                    Ok(None) => {}
-                    Err(e) => {
-                        // Kill before propagating: inside thread::scope the
-                        // drainers cannot finish (and cancel stops being
-                        // polled) while the child owns the pipes.
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = out_handle.join();
-                        let _ = err_handle.join();
-                        return Err(e).context("failed to poll rclone process status");
-                    }
+            if is_err {
+                if let Some(m) = &log_line.msg {
+                    push_msg(m, &mut err_msgs);
                 }
-                if cancel.is_cancelled() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(anyhow!("Sync cancelled."));
-                }
-                std::thread::sleep(Duration::from_millis(poll_ms));
-                poll_ms = match poll_ms {
-                    10 => 25,
-                    25 => 75,
-                    _ => 150,
-                };
-            };
+            }
+        } else {
+            push_msg(trimmed, &mut err_msgs);
+        }
+    };
 
-            let stdout = out_handle.join().unwrap_or_default();
-            let stderr = err_handle.join().unwrap_or_default();
-            Ok((status, stdout, stderr))
-        },
-    )?;
+    let mut poll_ms = 10u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e).context("failed to poll rclone process status");
+            }
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("Sync cancelled."));
+        }
+        while let Ok(raw_line) = err_rx.try_recv() {
+            process_stderr_line(&raw_line);
+        }
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = match poll_ms {
+            10 => 25,
+            25 => 75,
+            _ => 150,
+        };
+    };
+
+    // Final stderr drain (bounded): lines already forwarded by the reader.
+    {
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match err_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(raw_line) => process_stderr_line(&raw_line),
+                Err(_) => break,
+            }
+        }
+    }
+    let stdout = out_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr = err_msgs.join("; ").into_bytes();
 
     Ok(CmdOutput {
         success: status.success(),
@@ -608,22 +723,46 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
             source_conf.display()
         ));
     }
-    let meta = std::fs::metadata(source_conf)?;
-    if meta.len() > 1024 * 1024 {
-        return Err(anyhow!(
-            "Selected rclone.conf exceeds maximum allowed size (1 MiB)."
-        ));
-    }
-    let contents = std::fs::read(source_conf)?;
+    // Read once through a capped handle (metadata+bytes from the same open
+    // file): a stat-then-read pair would let a growing/swapped file bypass
+    // the 1 MiB cap.
+    let contents: Vec<u8> = {
+        use std::io::Read as _;
+        let mut f = std::fs::File::open(source_conf)
+            .with_context(|| format!("failed to open {}", source_conf.display()))?;
+        let mut buf = Vec::new();
+        std::io::Read::take(&mut f, 1024 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("failed to read {}", source_conf.display()))?;
+        if buf.len() > 1024 * 1024 {
+            return Err(anyhow!(
+                "Selected rclone.conf exceeds maximum allowed size (1 MiB)."
+            ));
+        }
+        buf
+    };
     let raw_txt = std::str::from_utf8(&contents)
         .map_err(|_| anyhow!("Selected rclone.conf is not valid UTF-8 INI text."))?;
     let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(raw_txt);
-    let mut remotes = Vec::new();
-    let mut section_has_type: Vec<bool> = Vec::new();
+    // Strict rclone-grammar validation: rclone's INI parser is case-sensitive
+    // with exact key `type`, non-empty values, last-wins duplicates — and it
+    // hard-fails the WHOLE file on garbage lines. Mirror that here before
+    // replacing a working config.
+    let mut remotes: Vec<String> = Vec::new();
+    let mut section_type_counts: Vec<usize> = Vec::new();
+    let mut section_type_values: Vec<String> = Vec::new();
     for line in txt.lines() {
         let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
         if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
-            let raw_name = &t[1..t.len() - 1];
+            let raw_name = t[1..t.len() - 1].trim();
+            if raw_name.contains(':') {
+                return Err(anyhow!(
+                    "Invalid remote section '[{raw_name}]' in rclone.conf: ':' is not allowed in on-disk section names"
+                ));
+            }
             let valid = validate_rclone_remote_name(raw_name).map_err(|e| {
                 anyhow!("Invalid remote section '[{raw_name}]' in rclone.conf: {e}")
             })?;
@@ -633,11 +772,28 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
                 ));
             }
             remotes.push(valid);
-            section_has_type.push(false);
-        } else if let Some(last) = section_has_type.last_mut() {
-            if t.to_ascii_lowercase().starts_with("type") && t.contains('=') {
-                *last = true;
+            section_type_counts.push(0);
+            section_type_values.push(String::new());
+        } else if let Some(eq) = t.find('=') {
+            let key = t[..eq].trim();
+            if key.is_empty() {
+                return Err(anyhow!(
+                    "Unparseable line in rclone.conf (empty key): '{t}'"
+                ));
             }
+            if key == "type" {
+                if let (Some(count), Some(value)) = (
+                    section_type_counts.last_mut(),
+                    section_type_values.last_mut(),
+                ) {
+                    *count += 1;
+                    *value = t[eq + 1..].trim().to_string();
+                }
+            }
+        } else {
+            return Err(anyhow!(
+                "Unparseable line in rclone.conf (expected 'key = value'): '{t}'"
+            ));
         }
     }
     if remotes.is_empty() {
@@ -645,14 +801,15 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
             "Selected file does not contain any valid [remote] sections."
         ));
     }
-    if let Some((name, _)) = remotes
+    for (name, (count, value)) in remotes
         .iter()
-        .zip(section_has_type.iter())
-        .find(|(_, has_type)| !**has_type)
+        .zip(section_type_counts.iter().zip(section_type_values.iter()))
     {
-        return Err(anyhow!(
-            "Remote section '[{name}]' in rclone.conf has no 'type =' entry; refusing to replace the working config."
-        ));
+        if *count != 1 || value.is_empty() {
+            return Err(anyhow!(
+                "Remote section '[{name}]' in rclone.conf must have exactly one non-empty 'type =' entry; refusing to replace the working config."
+            ));
+        }
     }
     if let (Ok(cs), Ok(cm)) = (
         std::fs::canonicalize(source_conf),
@@ -668,12 +825,22 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
         .ok_or_else(|| anyhow!("Invalid managed rclone.conf path"))?;
     std::fs::create_dir_all(parent)?;
 
-    // Snapshot the current working config before replacing it.
+    // Snapshot the current working config before replacing it. The backup
+    // holds OAuth tokens: write it via a same-directory 0600 temp file and
+    // propagate every failure (fs::copy would create it world-readable
+    // under umask 022 and only chmod afterwards, swallowing errors).
     if managed_conf.is_file() {
         let bak = managed_conf.with_extension("conf.bak");
-        if std::fs::copy(managed_conf, &bak).is_ok() {
-            let _ = enforce_private_conf_perms(&bak);
-        }
+        let existing = std::fs::read(managed_conf)
+            .context("failed to read current managed config for backup")?;
+        let mut bak_tmp = NamedTempFile::new_in(parent)?;
+        bak_tmp.write_all(&existing)?;
+        bak_tmp.flush()?;
+        bak_tmp.as_file().sync_all()?;
+        bak_tmp
+            .persist(&bak)
+            .map_err(|e| anyhow!("Failed to write rclone.conf backup: {}", e.error))?;
+        enforce_private_conf_perms(&bak)?;
     }
     let mut tmp = NamedTempFile::new_in(parent)?;
     enforce_private_conf_perms(tmp.path())?;
@@ -686,31 +853,44 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
     Ok(remotes)
 }
 
-pub fn list_rclone_remotes(managed_conf: &Path) -> Vec<String> {
+pub fn list_rclone_remotes(managed_conf: &Path) -> Result<Vec<String>> {
     parse_remote_names_from_conf(managed_conf)
 }
 
-fn parse_remote_names_from_conf(conf_path: &Path) -> Vec<String> {
-    let Ok(meta) = std::fs::metadata(conf_path) else {
-        return Vec::new();
+/// Parses on-disk section names EXACTLY as rclone sees them (whitespace
+/// trimmed only — no colon stripping), deduplicated preserving order.
+/// Missing file = empty list; unreadable/oversized/invalid = Err (never
+/// silently "no remotes").
+fn parse_remote_names_from_conf(conf_path: &Path) -> Result<Vec<String>> {
+    use std::io::Read as _;
+    let mut f = match std::fs::File::open(conf_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("failed to open rclone config"),
     };
-    if meta.len() > 1024 * 1024 {
-        return Vec::new();
+    let mut buf = Vec::new();
+    std::io::Read::take(&mut f, 1024 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .context("failed to read rclone config")?;
+    if buf.len() > 1024 * 1024 {
+        return Err(anyhow!(
+            "rclone config exceeds maximum allowed size (1 MiB)."
+        ));
     }
-    let Ok(raw_txt) = std::fs::read_to_string(conf_path) else {
-        return Vec::new();
-    };
-    let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(&raw_txt);
-    txt.lines()
-        .filter_map(|line| {
-            let t = line.trim();
-            if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
-                validate_rclone_remote_name(&t[1..t.len() - 1]).ok()
-            } else {
-                None
+    let raw_txt =
+        std::str::from_utf8(&buf).map_err(|_| anyhow!("rclone config is not valid UTF-8 text."))?;
+    let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(raw_txt);
+    let mut out: Vec<String> = Vec::new();
+    for line in txt.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
+            let name = t[1..t.len() - 1].trim().to_string();
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
             }
-        })
-        .collect()
+        }
+    }
+    Ok(out)
 }
 
 fn validate_oauth_param(label: &str, value: &str) -> Result<String> {
@@ -803,10 +983,10 @@ pub fn connect_cloud_oauth(
             short_err(&out.stderr, &secret_refs)
         ));
     }
-    let remotes = parse_remote_names_from_conf(managed_conf);
-    if !remotes.iter().any(|r| r == &clean_name) {
+    let remotes = parse_remote_names_from_conf(managed_conf)?;
+    if remotes.iter().filter(|r| *r == &clean_name).count() != 1 {
         return Err(anyhow!(
-            "{provider_label} sign-in did not persist remote '{clean_name}'"
+            "{provider_label} sign-in did not persist exactly one remote '{clean_name}'"
         ));
     }
     Ok(remotes)
@@ -838,7 +1018,13 @@ pub fn connect_google_drive_oauth(
 /// that require a subfolder (external dest) check emptiness separately.
 pub fn validate_relative_segments(rel: &str, what: &str) -> Result<()> {
     for seg in rel.replace('\\', "/").split('/') {
-        if seg == ".." {
+        // Trim first (incl. NBSP), then judge: `" .."` / `".. "` must not slip
+        // past validation only to be revealed by later trimming, and Win32
+        // DOS normalization strips trailing dots/spaces turning `".. "`
+        // into a real parent traversal on local writes.
+        let seg_trimmed = seg.trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
+        let seg_dos = seg_trimmed.trim_end_matches(['.', ' ']);
+        if seg_trimmed == ".." || seg == ".." || seg_dos == ".." {
             return Err(anyhow!("{what} must not contain '..' segments: '{rel}'"));
         }
         if seg.len() >= 2 && seg.as_bytes()[1] == b':' && seg.as_bytes()[0].is_ascii_alphabetic() {
@@ -855,11 +1041,15 @@ pub fn validate_relative_segments(rel: &str, what: &str) -> Result<()> {
 
 fn remote_spec(profile: &CloudProfile) -> Result<String> {
     let rname = validate_rclone_remote_name(&profile.remote_name)?;
-    validate_relative_segments(&profile.remote_path, "Remote path")?;
-    let rpath = profile
+    // Trim the WHOLE stored path first (incl. NBSP), then validate what will
+    // actually be used — validation must never see a different string than
+    // the spec that gets built.
+    let trimmed_path = profile
         .remote_path
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
+    validate_relative_segments(trimmed_path, "Remote path")?;
+    let rpath = trimmed_path
         .replace('\\', "/")
-        .trim()
         .trim_matches('/')
         .to_string();
     Ok(format!("{rname}:{rpath}"))
@@ -902,12 +1092,15 @@ pub(crate) fn ensure_no_symlink_ancestors(root: &Path, dst: &Path) -> Result<()>
 }
 
 fn join_remote_path(remote_root: &str, rel_raw: &str) -> String {
-    // Drop empty/`.`/`..` segments so a raw listing path can never resolve
+    // Drop empty/`.`/`..` segments (incl. DOS trailing dot/space forms that
+    // Windows would resolve to `..`) so a raw listing path can never resolve
     // outside the profile's remote prefix.
     let clean_rel = rel_raw
         .replace('\\', "/")
         .split('/')
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .filter(|s| {
+            !s.is_empty() && *s != "." && *s != ".." && s.trim_end_matches(['.', ' ']) != ".."
+        })
         .collect::<Vec<_>>()
         .join("/");
     if remote_root.ends_with(':') {
@@ -970,6 +1163,59 @@ fn raw_rel_for_rclone(root: &Path, full: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Stable file identity for hardlink-aware pruning: (dev, ino) on Unix,
+/// (volume serial, file index) on Windows.
+fn file_identity(p: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = p
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        }
+        .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) }.is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        if !ok {
+            return None;
+        }
+        Some((
+            info.dwVolumeSerialNumber as u64,
+            ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = p;
+        None
+    }
+}
+
 /// Like `scan_local_tree`, but also skips the given absolute paths (canonicalized
 /// once) — used to keep the managed `rclone.conf` and state DB out of the scan
 /// when the data dir happens to live under `local_root`.
@@ -984,6 +1230,18 @@ fn scan_local_tree_excluding(
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
+    // Prune the whole managed data-dir subtree (covers rclone.conf.bak and
+    // import temp copies, not just exact conf/db filenames) when it lives
+    // under the sync root.
+    let prune_dir_canon: Option<PathBuf> =
+        std::fs::canonicalize(truongsync_db::models::StoragePaths::default_data_dir()).ok();
+    // File identities (dev+inode / volume+index) of prune targets: catches
+    // hardlinks to the managed conf/DB whose alias path differs.
+    let prune_identities: std::collections::HashSet<(u64, u64)> = prune_canon
+        .iter()
+        .filter_map(|p| file_identity(p))
+        .collect();
+    let has_prune_guard = !prune_canon.is_empty() || prune_dir_canon.is_some();
     let mut map = HashMap::new();
     let mut exact_collisions = HashSet::new();
     let mut ignored_mac = 0usize;
@@ -1026,13 +1284,48 @@ fn scan_local_tree_excluding(
             continue;
         }
         let p = entry.path();
-        if !prune_canon.is_empty() {
-            if let Ok(canon) = std::fs::canonicalize(p) {
-                if prune_canon.contains(&canon) {
+        if has_prune_guard {
+            // Fail closed: an unresolvable path under a guarded root is
+            // skipped+counted, never scanned/uploaded.
+            match std::fs::canonicalize(p) {
+                Ok(canon) => {
+                    if prune_canon.contains(&canon)
+                        || prune_dir_canon
+                            .as_ref()
+                            .is_some_and(|d| canon.starts_with(d))
+                    {
+                        ignored_mac += 1;
+                        continue;
+                    }
+                }
+                Err(_) => {
                     ignored_mac += 1;
                     continue;
                 }
             }
+            if file_identity(p).is_some_and(|id| prune_identities.contains(&id)) {
+                ignored_mac += 1;
+                continue;
+            }
+        }
+        // Backup/temp siblings of the managed conf (exact-name prune misses
+        // them): rclone.conf.bak and tempfile-pattern leaves.
+        if let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            let is_tempfile_leaf = fname.len() == 10
+                && fname.starts_with(".tmp")
+                && fname[4..].chars().all(|c| c.is_ascii_alphanumeric());
+            if fname == "rclone.conf.bak" || is_tempfile_leaf {
+                ignored_mac += 1;
+                continue;
+            }
+        }
+        // Non-UTF-8 components cannot round-trip through lossy rel keys or
+        // --files-from-raw manifests: skip+count instead of mangling names.
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::Normal(os) if os.to_str().is_none()))
+        {
+            ignored_mac += 1;
+            continue;
         }
         let Some(rel) = relative_normalized(root, p) else {
             continue;
@@ -1103,22 +1396,63 @@ fn list_remote_tree(
 
     let parsed: std::result::Result<Vec<RcloneLsEntry>, serde_json::Error> =
         serde_json::from_slice(&out.stdout);
+    let stderr_text = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stderr_lower = stderr_text.to_ascii_lowercase();
     let entries: Vec<RcloneLsEntry> = match (out.success, &parsed) {
         (true, Ok(entries)) => entries.clone(),
-        (false, Ok(entries)) if !entries.is_empty() => entries.clone(),
+        (false, Ok(entries)) if !entries.is_empty() => {
+            // A failed walk can still stream a SUBSET and close the JSON
+            // array: never treat that as the complete tree. Accept only
+            // when stderr shows per-file hash failures, not listing errors.
+            let listing_failed = stderr_lower.contains("error listing")
+                || stderr_lower.contains("listjson")
+                || stderr_lower.contains("failed to list")
+                || stderr_lower.contains("error in list");
+            if listing_failed {
+                return Err(anyhow!(
+                    "rclone lsjson failed mid-listing (partial results discarded): {}",
+                    stderr_text.trim()
+                ));
+            }
+            entries.clone()
+        }
         _ => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("directory not found") {
-                return Ok((HashMap::new(), Vec::new(), 0, false));
+            // "directory not found" counts as missing root ONLY when stdout
+            // parsed as a genuinely empty listing AND a stat of the exact
+            // remote root confirms it is missing (a subdirectory error or
+            // transient failure must not masquerade as an empty remote).
+            let parsed_empty = matches!(&parsed, Ok(es) if es.is_empty());
+            if parsed_empty && stderr_lower.contains("directory not found") {
+                let root_missing = {
+                    let mut stat_cmd = new_rclone_cmd(bin);
+                    stat_cmd.arg("--config").arg(managed_conf).args([
+                        "lsjson",
+                        "--stat",
+                        "--no-mimetype",
+                        "--drive-skip-gdocs",
+                        "--",
+                        remote,
+                    ]);
+                    match run_rclone_cancellable(stat_cmd, cancel) {
+                        Ok(stat_out) => !stat_out.success,
+                        Err(_) => false,
+                    }
+                };
+                if root_missing {
+                    return Ok((HashMap::new(), Vec::new(), 0, false));
+                }
+                return Err(anyhow!(
+                    "rclone lsjson failed (root not confirmed missing): {}",
+                    stderr_text.trim()
+                ));
             }
             if out.success {
                 return Err(parsed.unwrap_err()).context("failed to parse rclone lsjson output");
             }
-            return Err(anyhow!("rclone lsjson failed: {}", stderr.trim()));
+            return Err(anyhow!("rclone lsjson failed: {}", stderr_text.trim()));
         }
     };
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, RemoteFileMeta> = HashMap::new();
     let mut duplicates = Vec::new();
     let mut ignored_mac = 0usize;
 
@@ -1131,7 +1465,9 @@ fn list_remote_tree(
         // Quarantine traversal/empty keys: they can never match a local file
         // and must not be fed to rclone as transfer paths.
         if rel.is_empty()
-            || rel.split('/').any(|s| s == "..")
+            || rel
+                .split('/')
+                .any(|s| s == ".." || s.trim_end_matches(['.', ' ']) == "..")
             || is_mac_metadata_path(&rel)
             || is_temp_partial_file(&rel)
             || matches_exclude_patterns(&rel, exclude_patterns)
@@ -1143,7 +1479,13 @@ fn list_remote_tree(
             if !duplicates.contains(&rel) {
                 duplicates.push(rel.clone());
             }
-            continue; // first listing entry wins (listing-order independent meta)
+            // Poison the retained meta: with two physical copies, neither
+            // size nor hash of an arbitrary listing winner may be trusted.
+            if let Some(meta) = map.get_mut(&rel) {
+                meta.md5 = None;
+                meta.size = 0;
+            }
+            continue;
         }
         let md5 = e
             .hashes
@@ -1228,29 +1570,41 @@ struct CloudVerifyContext {
 struct RemoteContentIndex {
     sizes: HashSet<u64>,
     by_size_md5: HashMap<(u64, String), Vec<String>>,
+    /// Size-only buckets for MD5-less remotes (Dropbox/OneDrive): a size
+    /// candidate still triggers the duplicate guard's local-hash path.
+    by_size_only: HashMap<u64, Vec<String>>,
 }
 
 impl RemoteContentIndex {
     fn from_remote_map(remote_map: &HashMap<String, RemoteFileMeta>) -> Self {
         let mut sizes = HashSet::new();
         let mut by_size_md5: HashMap<(u64, String), Vec<String>> = HashMap::new();
+        let mut by_size_only: HashMap<u64, Vec<String>> = HashMap::new();
         for (rel, meta) in remote_map {
             if meta.size == 0 {
                 continue;
             }
-            let Some(md5) = meta.md5.as_deref().filter(|m| !m.is_empty()) else {
-                continue;
-            };
             sizes.insert(meta.size);
-            by_size_md5
-                .entry((meta.size, md5.to_ascii_lowercase()))
-                .or_default()
-                .push(rel.clone());
+            if let Some(md5) = meta.md5.as_deref().filter(|m| !m.is_empty()) {
+                by_size_md5
+                    .entry((meta.size, md5.to_ascii_lowercase()))
+                    .or_default()
+                    .push(rel.clone());
+            } else {
+                by_size_only.entry(meta.size).or_default().push(rel.clone());
+            }
         }
         for paths in by_size_md5.values_mut() {
             paths.sort();
         }
-        Self { sizes, by_size_md5 }
+        for paths in by_size_only.values_mut() {
+            paths.sort();
+        }
+        Self {
+            sizes,
+            by_size_md5,
+            by_size_only,
+        }
     }
 
     fn has_candidate_size(&self, size: u64) -> bool {
@@ -1260,6 +1614,9 @@ impl RemoteContentIndex {
     fn find_matches(&self, size: u64, md5: &str) -> Option<&[String]> {
         if size == 0 {
             return None;
+        }
+        if md5.is_empty() {
+            return self.by_size_only.get(&size).map(Vec::as_slice);
         }
         self.by_size_md5
             .get(&(size, md5.to_ascii_lowercase()))
@@ -1314,11 +1671,13 @@ pub fn verify_cloud_profile_cancellable(
         managed_conf,
         deep_md5,
         false,
+        false,
         cancel,
     )?
     .report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_cloud_inner(
     profile: &CloudProfile,
     db: &DbHandle,
@@ -1326,6 +1685,7 @@ fn verify_cloud_inner(
     managed_conf: &Path,
     deep_md5: bool,
     restore_mode: bool,
+    allow_prune: bool,
     cancel: &CancellationToken,
 ) -> Result<CloudVerifyContext> {
     let bin = resolve_rclone_binary(rclone_override).ok_or_else(|| {
@@ -1461,7 +1821,7 @@ fn verify_cloud_inner(
             }
             (Some(l), None) => {
                 if let Some(rem_variant) = remote_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    if deep_md5 {
+                    if deep_md5 && !dup_remote_set.contains(rem_variant) {
                         let r = &remote_map[rem_variant];
                         if l.size == r.size && r.md5.is_some() {
                             md5_targets.insert(l.abs_path.as_path());
@@ -1473,9 +1833,11 @@ fn verify_cloud_inner(
             }
             (None, Some(r)) if deep_md5 => {
                 if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    let l = &local_map[loc_variant];
-                    if l.size == r.size && r.md5.is_some() {
-                        md5_targets.insert(l.abs_path.as_path());
+                    if !local_exact_dups.contains(loc_variant) {
+                        let l = &local_map[loc_variant];
+                        if l.size == r.size && r.md5.is_some() {
+                            md5_targets.insert(l.abs_path.as_path());
+                        }
                     }
                 }
             }
@@ -1537,13 +1899,41 @@ fn verify_cloud_inner(
         }
         compute_file_md5(p).map_err(|e| e.to_string())
     };
+    // Case-variant sameness: manifest-confirm (with MD5 agreement when both
+    // known) or explicit MD5 equality — never size alone in quick mode.
+    let variant_same = |local: &LocalFileMeta,
+                        remote: &RemoteFileMeta,
+                        manifest_key: &str|
+     -> bool {
+        if local.size != remote.size {
+            return false;
+        }
+        if deep_md5 {
+            return matches!((&remote.md5, lookup_local_md5(&local.abs_path)), (Some(rm), Ok(lm)) if rm.eq_ignore_ascii_case(&lm));
+        }
+        let manifest_ok = manifest.get(manifest_key).is_some_and(|e| {
+            e.size_bytes == local.size as i64
+                && e.mtime_unix == local.mtime_unix
+                && e.state == "synced"
+                && (remote.md5.is_none()
+                    || e.md5_hash.is_none()
+                    || e.md5_hash.as_deref().is_some_and(|mh| {
+                        remote
+                            .md5
+                            .as_deref()
+                            .is_some_and(|rm| mh.eq_ignore_ascii_case(rm))
+                    }))
+        });
+        manifest_ok
+            || matches!((&remote.md5, lookup_local_md5(&local.abs_path)), (Some(rm), Ok(lm)) if rm.eq_ignore_ascii_case(&lm))
+    };
 
     // Compute (but do not yet execute) manifest pruning: sync-only (never in
     // read-only verify or restore), lowercase-aware so case-only remote
     // renames keep tombstones, and exclude-matched keys are always retained.
     // Execution happens after the loop alongside the other writes so a cancel
     // mid-loop cannot persist deletions without their compensating writes.
-    let stale_manifest_prune: Vec<String> = if remote_root_exists && !restore_mode {
+    let stale_manifest_prune: Vec<String> = if allow_prune && remote_root_exists && !restore_mode {
         let local_lower: HashSet<String> = local_map.keys().map(|k| k.to_lowercase()).collect();
         let remote_lower: HashSet<String> = remote_map.keys().map(|k| k.to_lowercase()).collect();
         manifest
@@ -1636,16 +2026,8 @@ fn verify_cloud_inner(
                 if let Some(rem_variant) = remote_lower_groups.get(&lower).and_then(|v| v.first()) {
                     if handled_case_buckets.insert(lower) {
                         let r = &remote_map[rem_variant];
-                        let same = if l.size != r.size {
-                            false
-                        } else if deep_md5 {
-                            match (&r.md5, lookup_local_md5(&l.abs_path)) {
-                                (Some(rm), Ok(lm)) => rm.eq_ignore_ascii_case(&lm),
-                                _ => false,
-                            }
-                        } else {
-                            true
-                        };
+                        let quarantined = dup_remote_set.contains(rem_variant);
+                        let same = !quarantined && variant_same(l, r, rem_variant);
                         if same {
                             up_to_date_count += 1;
                         } else {
@@ -1654,9 +2036,15 @@ fn verify_cloud_inner(
                                 direction: "conflict".into(),
                                 local_bytes: Some(l.size),
                                 remote_bytes: Some(r.size),
-                                note: Some(format!(
-                                    "Case-variant collision with Drive '{rem_variant}'; protected by --immutable"
-                                )),
+                                note: Some(if quarantined {
+                                    format!(
+                                        "Case-variant target '{rem_variant}' has duplicates on Drive; quarantined"
+                                    )
+                                } else {
+                                    format!(
+                                        "Case-variant collision with Drive '{rem_variant}'; protected by --immutable"
+                                    )
+                                }),
                             });
                         }
                     }
@@ -1706,16 +2094,8 @@ fn verify_cloud_inner(
                 {
                     if handled_case_buckets.insert(lower) {
                         let l = &local_map[local_variant];
-                        let same = if l.size != r.size {
-                            false
-                        } else if deep_md5 {
-                            match (&r.md5, lookup_local_md5(&l.abs_path)) {
-                                (Some(rm), Ok(lm)) => rm.eq_ignore_ascii_case(&lm),
-                                _ => false,
-                            }
-                        } else {
-                            true
-                        };
+                        let quarantined = local_exact_dups.contains(local_variant);
+                        let same = !quarantined && variant_same(l, r, rel);
                         if same {
                             up_to_date_count += 1;
                         } else {
@@ -1724,9 +2104,15 @@ fn verify_cloud_inner(
                                 direction: "conflict".into(),
                                 local_bytes: Some(l.size),
                                 remote_bytes: Some(r.size),
-                                note: Some(format!(
-                                    "Case-variant collision with local '{local_variant}'; protected by --immutable"
-                                )),
+                                note: Some(if quarantined {
+                                    format!(
+                                        "Case-variant target '{local_variant}' has colliding local duplicates; quarantined"
+                                    )
+                                } else {
+                                    format!(
+                                        "Case-variant collision with local '{local_variant}'; protected by --immutable"
+                                    )
+                                }),
                             });
                         }
                     }
@@ -1842,6 +2228,13 @@ fn verify_cloud_inner(
                         e.size_bytes == l.size as i64
                             && e.mtime_unix == l.mtime_unix
                             && e.state == "synced"
+                            && (r.md5.is_none()
+                                || e.md5_hash.is_none()
+                                || e.md5_hash.as_deref().is_some_and(|mh| {
+                                    r.md5
+                                        .as_deref()
+                                        .is_some_and(|rm| mh.eq_ignore_ascii_case(rm))
+                                }))
                     });
                     if manifest_confirms {
                         true
@@ -1900,6 +2293,11 @@ fn verify_cloud_inner(
         }
     }
 
+    // Final cancel recheck before ANY persistence: prune/freshness writes
+    // must not land for a cancelled verify (callers only see the Err).
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Sync cancelled."));
+    }
     if !stale_manifest_prune.is_empty() {
         db.prune_manifest_entries("cloud", &profile.id, &stale_manifest_prune)
             .context("failed to prune stale manifest entries")?;
@@ -1917,7 +2315,8 @@ fn verify_cloud_inner(
             .context("failed to mark intentional updates applied")?;
     }
 
-    let status = if !conflicts.is_empty()
+    let status = if !remote_root_exists
+        || !conflicts.is_empty()
         || !cross_path_duplicates.is_empty()
         || ((two_way || restore_mode) && !duplicate_remote_paths.is_empty())
     {
@@ -1935,7 +2334,7 @@ fn verify_cloud_inner(
         db.update_cloud_freshness(
             &profile.id,
             false,
-            true,
+            remote_root_exists,
             status,
             None,
             (missing_on_remote.len() + backfill_updates.len()) as i64,
@@ -1987,12 +2386,20 @@ fn ensure_local_root_for_sync(local_root: &Path, restore_mode: bool) -> Result<(
     Ok(())
 }
 
-fn fetch_single_remote_md5(
+/// Tri-state result of stat-ing one remote object: existence must never be
+/// conflated with hash presence (MD5-less backends) or transient failure.
+enum SingleRemoteState {
+    Found { hash: Option<String>, size: u64 },
+    NotFound,
+    Unknown(String),
+}
+
+fn fetch_single_remote_state(
     bin: &Path,
     managed_conf: &Path,
     remote_file: &str,
     cancel: &CancellationToken,
-) -> Result<Option<String>> {
+) -> Result<SingleRemoteState> {
     let mut cmd = new_rclone_cmd(bin);
     cmd.arg("--config").arg(managed_conf).args([
         "lsjson",
@@ -2007,10 +2414,27 @@ fn fetch_single_remote_md5(
     ]);
     let out = run_rclone_cancellable(cmd, cancel)?;
     if !out.success {
-        return Ok(None);
+        let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        let not_found = stderr.contains("doesn't exist")
+            || stderr.contains("does not exist")
+            || stderr.contains("not found")
+            || stderr.contains("no such")
+            || stderr.contains("object not found");
+        return Ok(if not_found {
+            SingleRemoteState::NotFound
+        } else {
+            SingleRemoteState::Unknown(short_stderr(&out.stderr))
+        });
     }
-    let entry: RcloneLsEntry = serde_json::from_slice(&out.stdout)?;
-    Ok(entry
+    let entry: RcloneLsEntry = match serde_json::from_slice(&out.stdout) {
+        Ok(e) => e,
+        Err(e) => {
+            return Ok(SingleRemoteState::Unknown(format!(
+                "unparseable stat output: {e}"
+            )));
+        }
+    };
+    let hash = entry
         .hashes
         .as_ref()
         .and_then(|h| {
@@ -2020,7 +2444,11 @@ fn fetch_single_remote_md5(
                 .cloned()
         })
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok(SingleRemoteState::Found {
+        hash,
+        size: entry.size.max(0) as u64,
+    })
 }
 
 /// Truncates rclone stderr for persisted notes/errors.
@@ -2151,6 +2579,7 @@ where
         managed_conf,
         false,
         restore_mode,
+        true,
         cancel,
     )?;
     let report = ctx.report;
@@ -2253,7 +2682,9 @@ where
             // would upload the new bytes over the remote pre-tag image).
             // Uploading the snapshot makes later source swaps irrelevant; a
             // swap during snapshot copy yields a hash mismatch and a skip.
-            let snapshot = match NamedTempFile::new_in(local_root) {
+            // System temp (NOT local_root): a crash-killed snapshot left in
+            // the sync root would be scanned/uploaded as a junk file next run.
+            let snapshot = match NamedTempFile::new() {
                 Ok(f) => f,
                 Err(e) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
@@ -2301,9 +2732,12 @@ where
 
             let remote_file = join_remote_path(&remote, &rem_meta.raw_path);
             // Re-verify live remote MD5 immediately before replacing (remote TOCTOU guard)
-            match fetch_single_remote_md5(&bin, managed_conf, &remote_file, cancel) {
-                Ok(Some(live_md5)) if pre_set.contains(&live_md5) => {}
-                Ok(Some(_)) => {
+            match fetch_single_remote_state(&bin, managed_conf, &remote_file, cancel) {
+                Ok(SingleRemoteState::Found {
+                    hash: Some(live_md5),
+                    ..
+                }) if pre_set.contains(&live_md5) => {}
+                Ok(SingleRemoteState::Found { hash: Some(_), .. }) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
                         "Skipped GPS backfill for {}: remote Drive copy changed since scan",
@@ -2312,10 +2746,20 @@ where
                     report_bf_done();
                     return;
                 }
-                Ok(None) => {
+                Ok(SingleRemoteState::Found { hash: None, .. })
+                | Ok(SingleRemoteState::NotFound) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
                         "Skipped GPS backfill for {}: could not re-verify remote Drive MD5",
+                        item.rel_path
+                    ));
+                    report_bf_done();
+                    return;
+                }
+                Ok(SingleRemoteState::Unknown(msg)) => {
+                    bf_fail.fetch_add(1, Ordering::Relaxed);
+                    bf_notes.lock().push(format!(
+                        "Skipped GPS backfill for {}: failed checking remote MD5 ({msg})",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -2371,8 +2815,9 @@ where
                 // Closing that needs a Drive API generation-conditional
                 // update; the recheck immediately above bounds the window.
                 let verified = matches!(
-                    fetch_single_remote_md5(&bin, managed_conf, &remote_file, cancel),
-                    Ok(Some(live)) if live.eq_ignore_ascii_case(post_md5)
+                    fetch_single_remote_state(&bin, managed_conf, &remote_file, cancel),
+                    Ok(SingleRemoteState::Found { hash: Some(live), .. })
+                        if live.eq_ignore_ascii_case(post_md5)
                 );
                 if !verified {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
@@ -2483,6 +2928,9 @@ where
         let mut single_dl: Vec<(&SyncDiffItem, &str)> = Vec::new();
         let mut safe_dl_items: Vec<&SyncDiffItem> = Vec::new();
         let mut blocked_dl: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Destinations already present BEFORE this download pass: MD5-less
+        // verification may only size-accept genuinely new landings.
+        let mut existed_dl: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut all_dl_raws: Vec<String> = Vec::new();
         for item in &download_list {
             let raw = ctx
@@ -2496,6 +2944,9 @@ where
                 failed_dl_bytes.fetch_add(item.remote_bytes.unwrap_or(0), Ordering::Relaxed);
                 notes.push(format!("Blocked unsafe download {}: {err}", item.rel_path));
                 continue;
+            }
+            if target_local.is_file() || join_rel_path(local_root, &item.rel_path).is_file() {
+                existed_dl.insert(item.rel_path.clone());
             }
             safe_dl_items.push(item);
             all_dl_raws.push(raw.to_string());
@@ -2668,12 +3119,53 @@ where
                 Some((path, Ok(m)))
                     if m.is_file() && item.remote_bytes.is_none_or(|rb| m.len() == rb) =>
                 {
-                    let (md5_ok, computed_md5) = match r_md5.as_deref() {
-                        Some(expected) => match compute_file_md5(&path) {
-                            Ok(actual) => (actual.eq_ignore_ascii_case(expected), Some(actual)),
-                            Err(_) => (false, None),
-                        },
-                        None => (true, None),
+                    // Re-verify no symlink swap landed during the transfer:
+                    // ancestors re-checked and the leaf itself non-symlink.
+                    let link_ok = ensure_no_symlink_ancestors(local_root, &path).is_ok()
+                        && std::fs::symlink_metadata(&path)
+                            .map(|lm| lm.is_file() && !lm.file_type().is_symlink())
+                            .unwrap_or(false);
+                    let (md5_ok, computed_md5) = if !link_ok {
+                        (false, None)
+                    } else {
+                        match r_md5.as_deref() {
+                            Some(expected) => match compute_file_md5(&path) {
+                                Ok(actual) => (actual.eq_ignore_ascii_case(expected), Some(actual)),
+                                Err(_) => (false, None),
+                            },
+                            None => {
+                                if existed_dl.contains(&item.rel_path) {
+                                    // Pre-existing dest + MD5-less remote: a
+                                    // same-size wrong file must not seal as
+                                    // synced. Retry the stat fetch once; still
+                                    // unknown hash -> fail closed.
+                                    let remote_file = join_remote_path(&remote, raw);
+                                    match fetch_single_remote_state(
+                                        &bin,
+                                        managed_conf,
+                                        &remote_file,
+                                        cancel,
+                                    ) {
+                                        Ok(SingleRemoteState::Found {
+                                            hash: Some(remote_hash),
+                                            ..
+                                        }) => match compute_file_md5(&path) {
+                                            Ok(actual) => (
+                                                actual.eq_ignore_ascii_case(&remote_hash),
+                                                Some(actual),
+                                            ),
+                                            Err(_) => (false, None),
+                                        },
+                                        _ => (false, None),
+                                    }
+                                } else {
+                                    // Genuinely new landing at a path absent
+                                    // at scan: size match against the listing
+                                    // is sufficient (record the local hash).
+                                    (true, compute_file_md5(&path).ok())
+                                }
+                            }
+                        }
                     };
                     if !md5_ok {
                         download_failed += 1;
@@ -2741,6 +3233,7 @@ where
 
     // Step 2: Pass 2 (Local -> Cloud) scoped strictly to `missing_on_remote` using raw local paths
     let mut uploaded_count = 0usize;
+    let mut post_upload_dup_paths: Vec<String> = Vec::new();
     let mut upload_failed = 0usize;
     if !restore_mode && !report.missing_on_remote.is_empty() {
         let ul_total_files = report.missing_on_remote.len();
@@ -2805,6 +3298,9 @@ where
         }
 
         let mut batch_ok = true;
+        // Duplicates appearing on Drive DURING the batch window: affected
+        // items stay unverified and gate the final synced claim
+        // (post_upload_dup_paths declared at function scope above).
         if !batch_ul.is_empty() {
             let mut ul_manifest = NamedTempFile::new()?;
             for (_, loc_meta) in &batch_ul {
@@ -2877,28 +3373,35 @@ where
             {
                 let mut verified_entries: Vec<ManifestEntry> = Vec::new();
                 let mut verified_bytes: u64 = 0;
-                if let Ok((rmap, _, _, exists)) = list_remote_tree(
+                if let Ok((rmap, post_dups, _, exists)) = list_remote_tree(
                     &bin,
                     managed_conf,
                     &remote,
                     &settings.backup_exclude_patterns,
                     cancel,
                 ) {
+                    post_upload_dup_paths = post_dups.clone();
                     if exists {
                         for (item, loc_meta) in &batch_ul {
+                            if post_dups.contains(&item.rel_path) {
+                                continue;
+                            }
                             if let Some(rm) = rmap.get(&item.rel_path) {
-                                // Size alone is not proof: a same-size remote
-                                // appearing between scan and batch copy (batch
-                                // then fails --immutable, but size still
-                                // matches) must not be sealed as synced.
-                                // Require remote MD5 == local MD5 (fail closed
-                                // when either is unavailable), as downloads do.
+                                // Size alone is not proof when a hash exists:
+                                // a same-size remote appearing between scan
+                                // and batch copy must not seal as synced.
+                                // MD5-less backends (Dropbox/OneDrive) have no
+                                // hash to compare: the path was absent at scan
+                                // and size matches the listing, which is the
+                                // same evidence downloads accept for new files.
                                 let md5_match = rm.size == loc_meta.size
-                                    && rm.md5.as_deref().is_some_and(|expected| {
-                                        compute_file_md5(&loc_meta.abs_path).is_ok_and(|actual| {
-                                            actual.eq_ignore_ascii_case(expected)
-                                        })
-                                    });
+                                    && match rm.md5.as_deref() {
+                                        Some(expected) => compute_file_md5(&loc_meta.abs_path)
+                                            .is_ok_and(|actual| {
+                                                actual.eq_ignore_ascii_case(expected)
+                                            }),
+                                        None => true,
+                                    };
                                 if md5_match {
                                     verified_bytes += loc_meta.size;
                                     verified_entries.push(ManifestEntry {
@@ -2958,31 +3461,61 @@ where
                     cmd.args(["--bwlimit", bw]);
                 }
                 cmd.arg("--").arg(&loc_meta.abs_path).arg(&rfile);
-                // If the destination appeared since scan, --immutable would
-                // silently skip and we must not manifest it as synced.
-                if matches!(
-                    fetch_single_remote_md5(&bin, managed_conf, &rfile, cancel),
-                    Ok(Some(_))
-                ) {
-                    upload_failed += 1;
-                    notes.push(format!(
-                        "Upload skipped for {}: a file already exists at that Drive path",
-                        item.rel_path
-                    ));
-                    continue;
+                // Existence pre-check by TRI-STATE stat: Found (with or
+                // without hash) blocks; NotFound proceeds; Unknown fails
+                // safe. If the destination appeared since scan, --immutable
+                // would silently skip and we must not manifest it as synced.
+                match fetch_single_remote_state(&bin, managed_conf, &rfile, cancel) {
+                    Ok(SingleRemoteState::Found { .. }) => {
+                        upload_failed += 1;
+                        notes.push(format!(
+                            "Upload skipped for {}: a file already exists at that Drive path",
+                            item.rel_path
+                        ));
+                        continue;
+                    }
+                    Ok(SingleRemoteState::NotFound) => {}
+                    Ok(SingleRemoteState::Unknown(msg)) => {
+                        upload_failed += 1;
+                        notes.push(format!(
+                            "Upload skipped for {}: could not confirm Drive path is free ({msg})",
+                            item.rel_path
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        if cancel.is_cancelled() {
+                            return Err(e);
+                        }
+                        upload_failed += 1;
+                        notes.push(format!(
+                            "Upload skipped for {}: failed checking Drive path ({e})",
+                            item.rel_path
+                        ));
+                        continue;
+                    }
                 }
                 let out = run_rclone_cancellable(cmd, cancel)?;
                 if out.success {
                     // Exit 0 alone doesn't prove transfer (--immutable skips
-                    // equal-size/mtime destinations). Post-verify the remote
-                    // MD5 against the local hash before manifesting synced.
+                    // equal-size/mtime destinations). Post-verify remotely:
+                    // hash equality when the backend supplies MD5, size match
+                    // against the stat entry when it does not.
                     let local_md5 = compute_file_md5(&loc_meta.abs_path).ok();
-                    let verified = local_md5.as_deref().is_some_and(|expected| {
-                        matches!(
-                            fetch_single_remote_md5(&bin, managed_conf, &rfile, cancel),
-                            Ok(Some(remote_md5)) if remote_md5.eq_ignore_ascii_case(expected)
-                        )
-                    });
+                    let verified =
+                        match fetch_single_remote_state(&bin, managed_conf, &rfile, cancel) {
+                            Ok(SingleRemoteState::Found {
+                                hash: Some(remote_md5),
+                                ..
+                            }) => local_md5
+                                .as_deref()
+                                .is_some_and(|expected| remote_md5.eq_ignore_ascii_case(expected)),
+                            Ok(SingleRemoteState::Found {
+                                hash: None,
+                                size: remote_size,
+                            }) => remote_size == loc_meta.size,
+                            _ => false,
+                        };
                     if !verified {
                         upload_failed += 1;
                         notes.push(format!(
@@ -3051,6 +3584,7 @@ where
         "partial"
     } else if !report.conflicts.is_empty()
         || !report.cross_path_duplicates.is_empty()
+        || !post_upload_dup_paths.is_empty()
         || ((two_way || restore_mode) && !report.duplicate_remote_paths.is_empty())
     {
         "needs_review"
@@ -3074,6 +3608,7 @@ where
         && total_failures == 0
         && report.conflicts.is_empty()
         && report.cross_path_duplicates.is_empty()
+        && post_upload_dup_paths.is_empty()
         && (!two_way || report.duplicate_remote_paths.is_empty());
     db.update_cloud_freshness(
         &profile.id,

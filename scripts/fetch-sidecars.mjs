@@ -59,7 +59,11 @@ function readCliFlag(args, longName, shortName) {
   return null;
 }
 
-const targetTriple = readCliFlag(cliArgs, '--target', '-t');
+// Tauri sets TAURI_ENV_TARGET_TRIPLE for beforeBuildCommand hooks: without
+// this fallback a cross-arch `tauri build --target` would re-stage the HOST
+// arch (silently overwriting a correct prefetch with a dead binary).
+const targetTriple =
+  readCliFlag(cliArgs, '--target', '-t') || process.env.TAURI_ENV_TARGET_TRIPLE || null;
 if (targetTriple && targetTriple.includes('universal-apple-darwin')) {
   throw new Error(
     'Unsupported target "universal-apple-darwin": build aarch64-apple-darwin and x86_64-apple-darwin separately so rclone matches the CPU architecture.',
@@ -68,6 +72,30 @@ if (targetTriple && targetTriple.includes('universal-apple-darwin')) {
 
 const hostPlatform = process.platform;
 const hostArch = process.arch;
+
+// Allowlist: unknown triples (riscv64, i686, ...) must fail loudly instead
+// of defaulting to an x64/linux key whose SHA exists and wrong-arch binary
+// would bundle silently.
+if (targetTriple) {
+  const archOk = /^(x86_64|aarch64)-/.test(targetTriple);
+  const osOk =
+    targetTriple.includes('apple-darwin') ||
+    targetTriple.includes('windows') ||
+    targetTriple.includes('linux');
+  if (!archOk || !osOk) {
+    throw new Error(
+      `Unsupported target triple "${targetTriple}": expected x86_64|aarch64 + apple-darwin|windows|linux.`,
+    );
+  }
+  // NTFS cannot preserve POSIX exec bits: a Windows host staging a
+  // darwin/linux binary yields a non-executable 0644 file that still passes
+  // size-only checks. Fail loudly; cross-build POSIX targets on a POSIX host.
+  if (hostPlatform === 'win32' && !targetTriple.includes('windows')) {
+    throw new Error(
+      `Cannot stage a POSIX target (${targetTriple}) from a Windows host: POSIX exec bits cannot be preserved on NTFS. Run the fetch on the target OS.`,
+    );
+  }
+}
 
 const targetPlatform = targetTriple
   ? targetTriple.includes('apple-darwin')
@@ -116,6 +144,12 @@ function downloadFile(url, dest) {
       '3',
       '--retry-delay',
       '2',
+      // Bound TOTAL retry time (incl. Retry-After waits) and retry transient
+      // DNS/refused errors too; exec timeout covers max-time + retry-max-time
+      // + inter-attempt delays so Node never kills a healthy retry midway.
+      '--retry-max-time',
+      '300',
+      '--retry-all-errors',
       '-A',
       'curl/8.7.1',
       '-o',
@@ -124,7 +158,7 @@ function downloadFile(url, dest) {
     ],
     {
       stdio: 'inherit',
-      timeout: 210_000,
+      timeout: 600_000,
     },
   );
 }
@@ -157,7 +191,12 @@ function extractArchive(archivePath, destDir) {
     const winTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
     execFileSync(winTar, ['-xf', archivePath, '-C', destDir], { stdio: 'inherit' });
   } else if (archivePath.endsWith('.zip')) {
-    execFileSync('unzip', ['-qo', archivePath, '-d', destDir], { stdio: 'inherit' });
+    try {
+      execFileSync('unzip', ['-qo', archivePath, '-d', destDir], { stdio: 'inherit' });
+    } catch {
+      // Minimal images often lack `unzip` but ship bsdtar.
+      execFileSync('bsdtar', ['-xf', archivePath, '-C', destDir], { stdio: 'inherit' });
+    }
   } else {
     execFileSync('tar', ['-xzf', archivePath, '-C', destDir], { stdio: 'inherit' });
   }
@@ -265,9 +304,13 @@ function fetchRclone() {
   const target = path.join(rcloneDir, binName);
   const stampFile = path.join(rcloneDir, '.sidecar-stamp');
   const expectedStamp = `rclone:${RCLONE_VERSION}:${key}:${expectedSha}`;
+  // Stamp also binds the STAGED BINARY's hash: a corrupted/replaced staged
+  // binary with a valid stamp (cross-builds can't execute-verify) must not
+  // fast-path into the bundle.
   if (
     fs.existsSync(stampFile) &&
-    fs.readFileSync(stampFile, 'utf8').trim() === expectedStamp &&
+    fs.existsSync(target) &&
+    fs.readFileSync(stampFile, 'utf8').trim() === `${expectedStamp}:${sha256File(target)}` &&
     verifyRcloneBinary(target, rArch)
   ) {
     console.log(`rclone ${RCLONE_VERSION} (${key}) already staged and verified at ${target}`);
@@ -301,7 +344,10 @@ function fetchRclone() {
     if (!verifyRcloneBinary(stagedBin, rArch)) {
       throw new Error(`Downloaded rclone failed architecture/version verification: ${stagedBin}`);
     }
-    fs.writeFileSync(path.join(stageDir, '.sidecar-stamp'), `${expectedStamp}\n`);
+    fs.writeFileSync(
+      path.join(stageDir, '.sidecar-stamp'),
+      `${expectedStamp}:${sha256File(stagedBin)}\n`,
+    );
     swapDirAtomic(stageDir, rcloneDir);
     console.log(`Verified staged rclone ${RCLONE_VERSION} (${key}) -> ${target}`);
   } finally {
@@ -327,9 +373,10 @@ function fetchExiftool() {
 
   const existingVer =
     fs.existsSync(sentinel) &&
+    fs.existsSync(target) &&
     !hasNativeBundle &&
     fs.existsSync(stampFile) &&
-    fs.readFileSync(stampFile, 'utf8').trim() === expectedStamp
+    fs.readFileSync(stampFile, 'utf8').trim() === `${expectedStamp}:${sha256File(target)}`
       ? verifyExiftoolBinary(target)
       : null;
   if (existingVer === EXIFTOOL_VERSION) {
@@ -398,7 +445,10 @@ function fetchExiftool() {
     if (outVer !== EXIFTOOL_VERSION) {
       throw new Error(`Staged ExifTool version mismatch: expected ${EXIFTOOL_VERSION}, got ${outVer}`);
     }
-    fs.writeFileSync(path.join(stageDir, '.sidecar-stamp'), `${expectedStamp}\n`);
+    fs.writeFileSync(
+      path.join(stageDir, '.sidecar-stamp'),
+      `${expectedStamp}:${sha256File(stagedTarget)}\n`,
+    );
     swapDirAtomic(stageDir, exiftoolDir);
     console.log(`Verified staged ExifTool v${outVer} -> ${target}`);
   } finally {
@@ -406,6 +456,45 @@ function fetchExiftool() {
   }
 }
 
+/**
+ * Startup sweep for crash orphans from previous runs: a kill between the
+ * two renames in swapDirAtomic can leave the target missing with only a
+ * `.bak-<pid>` beside it (offline rebuild then fails despite last-good),
+ * plus stale `.tmp-*` staging dirs. Restore-or-reap before fetching.
+ */
+function sweepSidecarOrphans() {
+  if (!fs.existsSync(resourcesDir)) return;
+  const tenMinutesAgo = Date.now() - 10 * 60 * 1000;
+  for (const name of fs.readdirSync(resourcesDir)) {
+    const full = path.join(resourcesDir, name);
+    const bakMatch = name.match(/^(rclone|exiftool)\.bak-\d+$/);
+    if (bakMatch) {
+      const target = path.join(resourcesDir, bakMatch[1]);
+      try {
+        if (!fs.existsSync(target)) {
+          fs.renameSync(full, target);
+          console.warn(`[fetch-sidecars] Restored interrupted ${bakMatch[1]} staging from ${name}`);
+        } else {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {
+        // Best-effort sweep; the fetch below surfaces real errors.
+      }
+      continue;
+    }
+    if (name.startsWith('.tmp-')) {
+      try {
+        if (fs.statSync(full).mtimeMs < tenMinutesAgo) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore races with other processes.
+      }
+    }
+  }
+}
+
+sweepSidecarOrphans();
 fetchRclone();
 fetchExiftool();
 console.log('All TruongSync sidecars staged and verified.');

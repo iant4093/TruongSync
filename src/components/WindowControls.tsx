@@ -39,8 +39,13 @@ const listeners = new Set<(m: boolean) => void>();
 let initialized = false;
 let syncSeq = 0;
 
+let watcherRetryTimer: number | undefined;
+
 export function ensureWindowStateWatcher(): void {
   if (initialized || !isTauri()) return;
+  // Synchronous claim: App + CaptionButtons effects fire in the same commit
+  // — claiming only in .then() registered duplicate permanent listeners.
+  initialized = true;
   const sync = () => {
     const mySeq = ++syncSeq;
     try {
@@ -64,15 +69,18 @@ export function ensureWindowStateWatcher(): void {
   try {
     void getCurrentWindow()
       .onResized(sync)
-      .then(() => {
-        initialized = true;
-      })
       .catch((err) => {
         initialized = false;
         console.error('Window resize watcher failed to register:', err);
+        // Backoff retry: no other caller re-invokes us after a rejection,
+        // which would leave glyphs/classes stale forever.
+        window.clearTimeout(watcherRetryTimer);
+        watcherRetryTimer = window.setTimeout(() => ensureWindowStateWatcher(), 2000);
       });
   } catch {
     initialized = false;
+    window.clearTimeout(watcherRetryTimer);
+    watcherRetryTimer = window.setTimeout(() => ensureWindowStateWatcher(), 2000);
   }
 }
 

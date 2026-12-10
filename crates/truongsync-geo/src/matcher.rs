@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, Duration, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDateTime, Timelike, Utc};
 use nom_exif::{EntryValue, Exif, ExifTag, MediaParser, MediaSource};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -60,7 +60,7 @@ pub struct GeotagPlan {
 /// Evaluates ALL covering segments (picking the smallest nearest-point delta), handles exact
 /// endpoint matches before gap checks, handles antimeridian (±180°) wrap-around, and strictly
 /// returns `None` outside every segment or when bracketing points exceed `max_gap_secs`.
-pub fn interpolate_strict_in_range(
+pub(crate) fn interpolate_strict_in_range(
     gpx: &ParsedGpx,
     target_utc: DateTime<Utc>,
     max_gap_secs: i64,
@@ -354,29 +354,49 @@ fn read_photo_exif_time_and_gps(
     };
     let exif: Exif = iter.into();
 
-    let mut has_gps =
-        exif.get(ExifTag::GPSLatitude).is_some() && exif.get(ExifTag::GPSLongitude).is_some();
+    // Presence alone is not a fix: nom-exif yields placeholder/default
+    // entries for missing tags. Decode rationals + validate refs/ranges.
+    let decode_coord = |tag: ExifTag| -> Option<f64> {
+        match exif.get(tag) {
+            Some(EntryValue::URationalArray(parts)) if parts.len() >= 3 => {
+                let d = parts[0].to_f64()?;
+                let m = parts[1].to_f64()?;
+                let s = parts[2].to_f64()?;
+                let total = d + m / 60.0 + s / 3600.0;
+                total.is_finite().then_some(total)
+            }
+            _ => None,
+        }
+    };
+    let ref_char = |tag: ExifTag| -> Option<char> {
+        match exif.get(tag) {
+            Some(EntryValue::Text(s)) => s.chars().next().map(|c| c.to_ascii_uppercase()),
+            Some(EntryValue::U8(b)) => Some((*b as char).to_ascii_uppercase()),
+            _ => None,
+        }
+    };
+    let mut has_gps = {
+        let lat = decode_coord(ExifTag::GPSLatitude);
+        let lon = decode_coord(ExifTag::GPSLongitude);
+        let lat_ok = matches!(ref_char(ExifTag::GPSLatitudeRef), Some('N' | 'S'))
+            && lat.is_some_and(|v| (0.0..=90.0).contains(&v));
+        let lon_ok = matches!(ref_char(ExifTag::GPSLongitudeRef), Some('E' | 'W'))
+            && lon.is_some_and(|v| (0.0..=180.0).contains(&v));
+        // Both-zero is the no-fix placeholder, not a Gulf-of-Guinea fix.
+        lat_ok && lon_ok && !(lat == Some(0.0) && lon == Some(0.0))
+    };
     if !has_gps && is_cr3 {
         has_gps = cr3_has_gps_box(path);
     }
 
+    // Per-tag offsets ONLY (never borrow a sibling tag's offset, which would
+    // shift UTC by the inter-tag delta): Original→OffsetTimeOriginal,
+    // Create→OffsetTimeDigitized, with generic OffsetTime as last resort.
     let offset_for = |tag: ExifTag| -> Option<FixedOffset> {
         let candidates: &[ExifTag] = match tag {
-            ExifTag::DateTimeOriginal => &[
-                ExifTag::OffsetTimeOriginal,
-                ExifTag::OffsetTimeDigitized,
-                ExifTag::OffsetTime,
-            ],
-            ExifTag::CreateDate => &[
-                ExifTag::OffsetTimeDigitized,
-                ExifTag::OffsetTimeOriginal,
-                ExifTag::OffsetTime,
-            ],
-            _ => &[
-                ExifTag::OffsetTime,
-                ExifTag::OffsetTimeOriginal,
-                ExifTag::OffsetTimeDigitized,
-            ],
+            ExifTag::DateTimeOriginal => &[ExifTag::OffsetTimeOriginal, ExifTag::OffsetTime],
+            ExifTag::CreateDate => &[ExifTag::OffsetTimeDigitized, ExifTag::OffsetTime],
+            _ => &[ExifTag::OffsetTime],
         };
         candidates.iter().find_map(|&ot| match exif.get(ot) {
             Some(EntryValue::Text(s)) => parse_fixed_offset(s),
@@ -384,54 +404,71 @@ fn read_photo_exif_time_and_gps(
         })
     };
 
+    // NOTE: ModifyDate is deliberately NOT a capture-time candidate — it is
+    // edit/export time and would stamp edit-day locations onto older photos.
+    let plausible = |dt: &DateTime<Utc>| -> bool {
+        let naive = dt.naive_utc();
+        (1980..=2100).contains(&naive.year())
+            && naive != NaiveDateTime::default()
+            && !(naive.year() == 2000
+                && naive.month() == 1
+                && naive.day() == 1
+                && naive.hour() == 0
+                && naive.minute() == 0
+                && naive.second() == 0)
+            && !(naive.year() == 2001
+                && naive.month() == 1
+                && naive.day() == 1
+                && naive.hour() == 0
+                && naive.minute() == 0
+                && naive.second() == 0)
+    };
     let mut dt_utc: Option<DateTime<Utc>> = None;
-    for tag in [
-        ExifTag::DateTimeOriginal,
-        ExifTag::CreateDate,
-        ExifTag::ModifyDate,
-    ] {
+    for tag in [ExifTag::DateTimeOriginal, ExifTag::CreateDate] {
         if let Some(val) = exif.get(tag) {
             let explicit_offset = offset_for(tag);
-            match val {
+            let candidate: Option<DateTime<Utc>> = match val {
                 EntryValue::DateTime(dt) => {
-                    // nom-exif applies ONE global offset to all DateTime tags; when
-                    // a per-tag offset exists, rebuild from the naive wall time.
-                    dt_utc = explicit_offset
+                    // nom-exif applies ONE global offset to all DateTime tags;
+                    // rebuild from naive wall time with THIS tag's offset, or
+                    // host-local when none — never trust dt's borrowed offset.
+                    explicit_offset
                         .and_then(|off| {
                             dt.naive_local()
                                 .and_local_timezone(off)
                                 .single()
                                 .map(|d| d.with_timezone(&Utc))
                         })
-                        .or_else(|| Some(dt.with_timezone(&Utc)));
-                    break;
+                        .or_else(|| Some(resolve_local_naive_to_utc(dt.naive_local())))
                 }
-                EntryValue::NaiveDateTime(naive) => {
-                    dt_utc = explicit_offset
-                        .and_then(|off| naive.and_local_timezone(off).single())
-                        .map(|d| d.with_timezone(&Utc))
-                        .or_else(|| Some(resolve_local_naive_to_utc(*naive)));
-                    break;
-                }
+                EntryValue::NaiveDateTime(naive) => explicit_offset
+                    .and_then(|off| naive.and_local_timezone(off).single())
+                    .map(|d| d.with_timezone(&Utc))
+                    .or_else(|| Some(resolve_local_naive_to_utc(*naive))),
                 _ => {
                     let clean = val.to_string();
                     let s = clean
                         .trim_matches(|c: char| c.is_whitespace() || c == '\0')
                         .trim_matches('"');
                     if let Ok(parsed) = DateTime::parse_from_rfc3339(s) {
-                        dt_utc = Some(parsed.with_timezone(&Utc));
-                        break;
-                    }
-                    if let Ok(naive) = NaiveDateTime::parse_from_str(s, "%Y:%m:%d %H:%M:%S")
+                        Some(parsed.with_timezone(&Utc))
+                    } else if let Ok(naive) = NaiveDateTime::parse_from_str(s, "%Y:%m:%d %H:%M:%S")
                         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
                     {
-                        dt_utc = explicit_offset
+                        explicit_offset
                             .and_then(|off| naive.and_local_timezone(off).single())
                             .map(|d| d.with_timezone(&Utc))
-                            .or_else(|| Some(resolve_local_naive_to_utc(naive)));
-                        break;
+                            .or_else(|| Some(resolve_local_naive_to_utc(naive)))
+                    } else {
+                        None
                     }
                 }
+            };
+            // Sentinel/implausible values (2000-01-01, pre-1980) must not
+            // shadow a valid sibling tag: keep searching.
+            if let Some(dt) = candidate.filter(|dt| plausible(dt)) {
+                dt_utc = Some(dt);
+                break;
             }
         }
     }
@@ -500,7 +537,12 @@ pub fn build_geotag_plan_cancellable(
                 }
             }
         } else if p.is_dir() {
+            let mut walk_count: u64 = 0;
             for entry in WalkDir::new(p).follow_links(false).into_iter() {
+                walk_count += 1;
+                if walk_count.is_multiple_of(256) && cancel.is_cancelled() {
+                    anyhow::bail!("geotag plan cancelled");
+                }
                 let entry = match entry {
                     Ok(e) => e,
                     Err(err) => {
@@ -538,6 +580,29 @@ pub fn build_geotag_plan_cancellable(
     let mut items: Vec<PhotoGpsMatch> = files
         .par_iter()
         .map_init(MediaParser::new, |parser, (path, kind)| {
+            if cancel.is_cancelled() {
+                // Fast placeholder; the post-collect check below errors out.
+                return PhotoGpsMatch {
+                    path: path.to_string_lossy().to_string(),
+                    filename: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    media_kind: match kind {
+                        MediaKind::Raw => "raw",
+                        MediaKind::Jpeg => "jpeg",
+                        MediaKind::Video => "video",
+                    }
+                    .to_string(),
+                    capture_time_utc: None,
+                    has_existing_gps: false,
+                    status: MatchStatus::NoTimestamp,
+                    lat: None,
+                    lon: None,
+                    ele: None,
+                    nearest_point_delta_secs: None,
+                };
+            }
             let filename = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())

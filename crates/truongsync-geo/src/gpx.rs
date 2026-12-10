@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::name::ResolveResult;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::io::Read as _;
 use std::path::Path;
 use truongsync_db::models::is_mac_metadata_path;
 use walkdir::WalkDir;
@@ -46,21 +47,74 @@ pub struct WatchedGpxMatch {
 pub const MAX_GPX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Parses a single `.gpx` file into time-ordered track segments.
-pub fn parse_gpx_file(path: &Path) -> Result<Vec<TrackSegment>> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("failed to stat GPX file {}", path.display()))?;
-    if meta.len() > MAX_GPX_FILE_BYTES {
+pub fn parse_gpx_file_cancellable(
+    path: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<TrackSegment>> {
+    // Open once and read through a hard cap from the same handle: a file
+    // still being synced/copied can grow between stat and read.
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("failed to open GPX file {}", path.display()))?;
+    let mut bytes = Vec::new();
+    f.by_ref()
+        .take(MAX_GPX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read GPX file {}", path.display()))?;
+    if bytes.len() as u64 > MAX_GPX_FILE_BYTES {
         anyhow::bail!(
-            "GPX file {} is {} MiB, exceeding the {} MiB limit",
+            "GPX file {} exceeds the {} MiB limit",
             path.display(),
-            meta.len() / (1024 * 1024),
             MAX_GPX_FILE_BYTES / (1024 * 1024)
         );
     }
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read GPX file {}", path.display()))?;
-    let xml = String::from_utf8_lossy(&bytes);
-    parse_gpx_str(&xml).with_context(|| format!("failed to parse GPX XML {}", path.display()))
+    // UTF-16 with BOM (some exporters): decode before the parser sees it.
+    let xml_owned: String;
+    let xml: &str = if bytes.starts_with(&[0xFF, 0xFE]) {
+        xml_owned = decode_utf16(&bytes[2..], true);
+        &xml_owned
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        xml_owned = decode_utf16(&bytes[2..], false);
+        &xml_owned
+    } else {
+        // SAFETY of lifetime: fallback borrows bytes via lossy cow below.
+        return parse_gpx_str_cancellable(&String::from_utf8_lossy(&bytes), cancel)
+            .with_context(|| format!("failed to parse GPX XML {}", path.display()));
+    };
+    parse_gpx_str_cancellable(xml, cancel)
+        .with_context(|| format!("failed to parse GPX XML {}", path.display()))
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Parses a GPX `<time>` body (RFC3339-ish variants; unqualified = UTC per spec).
+fn parse_gpx_time(trimmed: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed)
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%z"))
+        .or_else(|_| trimmed.parse::<DateTime<chrono::FixedOffset>>())
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%MZ"))
+    {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%MZ"))
+    {
+        return Some(Utc.from_utc_datetime(&naive));
+    }
+    None
 }
 
 fn flush_segment(segments: &mut Vec<TrackSegment>, current_seg: &mut Vec<TrackPoint>) {
@@ -73,7 +127,14 @@ fn flush_segment(segments: &mut Vec<TrackSegment>, current_seg: &mut Vec<TrackPo
 }
 
 pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
-    let mut reader = Reader::from_str(xml);
+    parse_gpx_str_cancellable(xml, &tokio_util::sync::CancellationToken::new())
+}
+
+pub fn parse_gpx_str_cancellable(
+    xml: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<TrackSegment>> {
+    let mut reader = quick_xml::NsReader::from_str(xml);
     reader.config_mut().trim_text(true);
     reader.config_mut().expand_empty_elements = true;
 
@@ -98,6 +159,16 @@ pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
     // Depth inside an `<extensions>` subtree outside a point: vendor content there
     // must never be mistaken for GPX structure.
     let mut ext_depth: usize = 0;
+    // Current container kind for point-kind gating: trkpt only inside trkseg,
+    // rtept only inside rte (broken exporters mixing types must not merge
+    // route points into track segments).
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Container {
+        TrkSeg,
+        Rte,
+    }
+    let mut container: Option<Container> = None;
+    let mut event_count: u64 = 0;
 
     // Finalizes a pending direct-child ele/time value and the in-progress point,
     // used when a truncated file ends (EOF or XML error) mid-`<trkpt>`.
@@ -108,17 +179,8 @@ pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
                     let trimmed = text_acc.trim();
                     if tag == PtTag::Ele {
                         cur_ele = trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
-                    } else if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed)
-                        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f%z"))
-                        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%z"))
-                    {
-                        cur_time = Some(dt.with_timezone(&Utc));
-                    } else if let Ok(naive) =
-                        NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f").or_else(
-                            |_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"),
-                        )
-                    {
-                        cur_time = Some(Utc.from_utc_datetime(&naive));
+                    } else if let Some(dt) = parse_gpx_time(trimmed) {
+                        cur_time = Some(dt);
                     }
                     text_acc.clear();
                 }
@@ -137,13 +199,30 @@ pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
     }
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        event_count += 1;
+        if event_count.is_multiple_of(1024) && cancel.is_cancelled() {
+            anyhow::bail!("GPX load cancelled");
+        }
+        let (ns_uri, event_result) = match reader.read_resolved_event_into(&mut buf) {
+            Ok((ResolveResult::Bound(ns), ev)) => (Some(ns.0.to_string()), Ok(ev)),
+            Ok((_, ev)) => (None, Ok(ev)),
+            Err(e) => (None, Err(e)),
+        };
+        // GPX-namespace (or unbound) elements only: foreign-namespace
+        // ele/time/trkpt must not overwrite/merge GPX values by doc order.
+        let ns_ok = match ns_uri.as_deref() {
+            None => true,
+            Some(u) => {
+                u == "http://www.topografix.com/GPX/1/0" || u == "http://www.topografix.com/GPX/1/1"
+            }
+        };
+        match event_result {
             Ok(Event::Start(ref e)) => {
                 let ln = e.local_name();
                 let name: &str = ln.as_ref();
                 if in_pt {
                     pt_child_depth += 1;
-                    if pt_child_depth == 1 {
+                    if pt_child_depth == 1 && ns_ok {
                         if name == "ele" {
                             cur_tag = Some(PtTag::Ele);
                             cur_ele = None;
@@ -160,10 +239,20 @@ pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
                     ext_depth = 1;
                 } else {
                     match name {
-                        "trkseg" | "rte" => {
+                        "trkseg" if ns_ok => {
                             flush_segment(&mut segments, &mut current_seg);
+                            container = Some(Container::TrkSeg);
                         }
-                        "trkpt" | "rtept" => {
+                        "rte" if ns_ok => {
+                            flush_segment(&mut segments, &mut current_seg);
+                            container = Some(Container::Rte);
+                        }
+                        "trkpt" | "rtept"
+                            if ns_ok
+                                && ((name == "trkpt" && container != Some(Container::Rte))
+                                    || (name == "rtept"
+                                        && container != Some(Container::TrkSeg))) =>
+                        {
                             in_pt = true;
                             pt_child_depth = 0;
                             cur_lat = None;
@@ -171,7 +260,20 @@ pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
                             cur_ele = None;
                             cur_time = None;
                             cur_tag = None;
-                            for attr in e.attributes().flatten() {
+                            for attr in e.attributes() {
+                                let attr = match attr {
+                                    Ok(a) => a,
+                                    Err(e) => {
+                                        return Err(anyhow!(
+                                            "GPX XML attribute error on <{name}>: {e}"
+                                        ))
+                                    }
+                                };
+                                // Foreign-prefixed attributes (x:lat) never
+                                // overwrite GPX lat/lon.
+                                if attr.key.prefix().is_some() {
+                                    continue;
+                                }
                                 let kn = attr.key.local_name();
                                 let k: &str = kn.as_ref();
                                 let v_owned = attr
@@ -233,33 +335,8 @@ pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
                                 if tag == PtTag::Ele {
                                     cur_ele = trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
                                 } else if tag == PtTag::Time {
-                                    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed)
-                                        .or_else(|_| {
-                                            DateTime::parse_from_str(
-                                                trimmed,
-                                                "%Y-%m-%dT%H:%M:%S%.f%z",
-                                            )
-                                        })
-                                        .or_else(|_| {
-                                            DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%z")
-                                        })
-                                        .or_else(|_| {
-                                            trimmed.parse::<DateTime<chrono::FixedOffset>>()
-                                        })
-                                        .or_else(|_| {
-                                            DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%MZ")
-                                        })
-                                    {
-                                        cur_time = Some(dt.with_timezone(&Utc));
-                                    } else if let Ok(naive) = NaiveDateTime::parse_from_str(
-                                        trimmed,
-                                        "%Y-%m-%dT%H:%M:%S%.f",
-                                    )
-                                    .or_else(|_| {
-                                        NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S")
-                                    }) {
-                                        // Per GPX 1.1 spec, unqualified timestamps are UTC.
-                                        cur_time = Some(Utc.from_utc_datetime(&naive));
+                                    if let Some(dt) = parse_gpx_time(trimmed) {
+                                        cur_time = Some(dt);
                                     }
                                 }
                             }
@@ -272,6 +349,7 @@ pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
                     ext_depth = ext_depth.saturating_sub(1);
                 } else if name == "trkseg" || name == "rte" {
                     flush_segment(&mut segments, &mut current_seg);
+                    container = None;
                 }
             }
             Ok(Event::Eof) => {
@@ -279,8 +357,16 @@ pub fn parse_gpx_str(xml: &str) -> Result<Vec<TrackSegment>> {
                 break;
             }
             Err(err) => {
-                // Salvage the complete prefix of a truncated file (GPS battery
-                // loss) instead of discarding every recovered point.
+                // Salvage ONLY EOF-class truncation (GPS battery loss):
+                // unclosed token/tag/reference at end of input. Structural
+                // errors (mismatched/unmatched tags, bad syntax mid-file)
+                // propagate — silently discarding the rest of the track as
+                // if complete would hide data loss.
+                let msg = err.to_string();
+                let is_eof_class = msg.contains("Unclosed");
+                if !is_eof_class {
+                    return Err(anyhow!("GPX XML parse error: {err}"));
+                }
                 finalize_pending_point!();
                 flush_segment(&mut segments, &mut current_seg);
                 if segments.is_empty() {
@@ -320,7 +406,7 @@ pub fn load_gpx_files_cancellable(
                 if cancel.is_cancelled() {
                     Err(anyhow!("GPX load cancelled"))
                 } else {
-                    parse_gpx_file(Path::new(p))
+                    parse_gpx_file_cancellable(Path::new(p), cancel)
                 }
             })
             .collect()
@@ -331,7 +417,7 @@ pub fn load_gpx_files_cancellable(
                 if cancel.is_cancelled() {
                     Err(anyhow!("GPX load cancelled"))
                 } else {
-                    parse_gpx_file(Path::new(p))
+                    parse_gpx_file_cancellable(Path::new(p), cancel)
                 }
             })
             .collect()
@@ -362,6 +448,9 @@ pub fn load_gpx_files_cancellable(
     if !errors.is_empty() {
         anyhow::bail!("failed to load GPX file(s): {}", errors.join("; "));
     }
+    if cancel.is_cancelled() {
+        anyhow::bail!("GPX load cancelled");
+    }
     let mut all_segments: Vec<TrackSegment> = parsed_ok.into_iter().flatten().collect();
     all_segments.sort_by_key(|s| s.points.first().map(|p| p.time_utc));
 
@@ -389,7 +478,13 @@ pub fn load_gpx_files_cancellable(
         );
     }
 
+    if cancel.is_cancelled() {
+        anyhow::bail!("GPX load cancelled");
+    }
     let preview_lines = build_preview_lines(&all_segments, 1800);
+    if cancel.is_cancelled() {
+        anyhow::bail!("GPX load cancelled");
+    }
     Ok(ParsedGpx {
         files: paths.to_vec(),
         segments: all_segments,
@@ -463,8 +558,10 @@ fn build_preview_lines(segments: &[TrackSegment], max_total: usize) -> Vec<Vec<[
                 keep
             });
             emitted -= before - line.len();
-        } else if lines.pop().is_some() {
-            emitted = lines.iter().map(|l| l.len()).sum();
+        } else if let Some(popped) = lines.pop() {
+            // Decrement by the popped length (never re-sum: quadratic on
+            // heavily fragmented tracks).
+            emitted -= popped.len();
         } else {
             break;
         }
@@ -540,7 +637,7 @@ pub fn find_matching_gpx_files_cancellable(
             if cancel.is_cancelled() {
                 return None;
             }
-            let segs = parse_gpx_file(path).ok()?;
+            let segs = parse_gpx_file_cancellable(path, cancel).ok()?;
             let point_count: usize = segs.iter().map(|s| s.points.len()).sum();
             let start = segs
                 .iter()
@@ -568,22 +665,25 @@ pub fn find_matching_gpx_files_cancellable(
                 }
             }
             // Merge intervals so overlapping segments don't double-count.
+            // Accumulate as Duration and convert once at the end (per-
+            // component num_seconds() flooring loses sub-second remainders).
             intervals.sort();
-            let mut overlap_seconds = 0i64;
+            let mut overlap_total = Duration::zero();
             let mut merged: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
             for (s, e) in intervals {
                 match merged {
                     Some((ms, me)) if s <= me => merged = Some((ms, me.max(e))),
                     Some((ms, me)) => {
-                        overlap_seconds += (me - ms).num_seconds().max(0);
+                        overlap_total += me - ms;
                         merged = Some((s, e));
                     }
                     None => merged = Some((s, e)),
                 }
             }
             if let Some((ms, me)) = merged {
-                overlap_seconds += (me - ms).num_seconds().max(0);
+                overlap_total += me - ms;
             }
+            let overlap_seconds = overlap_total.num_seconds().max(0);
             if !in_padded_window {
                 return None;
             }
@@ -604,6 +704,9 @@ pub fn find_matching_gpx_files_cancellable(
         })
         .collect();
 
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then(b.1.overlap_seconds.cmp(&a.1.overlap_seconds))

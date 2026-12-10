@@ -113,15 +113,27 @@ impl Drop for ChildJobGuard {
 }
 
 #[cfg(not(windows))]
-struct ChildJobGuard;
+struct ChildJobGuard(Option<i32>);
 
 #[cfg(not(windows))]
 impl ChildJobGuard {
-    fn attach(_pid: u32) -> Self {
-        Self
+    fn attach(pid: u32) -> Self {
+        Self(Some(pid as i32))
     }
 
-    fn terminate_and_close(&mut self) {}
+    fn terminate_and_close(&mut self) {
+        if let Some(pid) = self.0.take() {
+            // Children are spawned as process-group leaders (see
+            // new_exiftool_cmd): kill the whole group so descendants
+            // holding inherited pipes die with the launcher.
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+    }
 }
 
 fn new_exiftool_cmd(bin: &Path) -> Command {
@@ -132,6 +144,11 @@ fn new_exiftool_cmd(bin: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
     cmd
 }
@@ -169,7 +186,7 @@ fn exiftool_safe_path_string(canon_path: &Path) -> String {
 }
 
 /// Strictly verifies a path is a photo (never a video, even through a symlink).
-pub fn is_safe_photo_target(path: &Path) -> bool {
+pub(crate) fn is_safe_photo_target(path: &Path) -> bool {
     let check_ext = |p: &Path| -> bool {
         let Some(ext) = p
             .extension()
@@ -315,12 +332,12 @@ pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
     };
     // Probe candidates in order until one answers `-ver` (a broken first
     // candidate must not shadow working fallbacks when no override is set).
-    let mut last_bin = bin.clone();
-    let mut last_bundled = bundled;
+    // Failure diagnosis reports the FIRST candidate — the same one the write
+    // path's resolver falls back to — never the last probed.
+    let last_bin = bin.clone();
+    let last_bundled = bundled;
     let mut found: Option<(PathBuf, bool, String)> = None;
     for (cand_bin, cand_bundled) in &candidates {
-        last_bin = cand_bin.clone();
-        last_bundled = *cand_bundled;
         if let Some(version) = probe_exiftool_version(cand_bin) {
             found = Some((cand_bin.clone(), *cand_bundled, version));
             break;
@@ -345,6 +362,16 @@ pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
     }
 }
 
+fn is_exiftool_version_line(line: &str) -> bool {
+    // Real `exiftool -ver` prints only a dotted numeric version.
+    !line.is_empty()
+        && line.contains('.')
+        && line.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && !line.contains("..")
+        && line.starts_with(|c: char| c.is_ascii_digit())
+        && line.ends_with(|c: char| c.is_ascii_digit())
+}
+
 fn probe_exiftool_version(bin: &Path) -> Option<String> {
     let version = (|| -> Option<String> {
         let mut child = new_exiftool_cmd(bin)
@@ -355,38 +382,71 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
             .spawn()
             .ok()?;
         let mut job_guard = ChildJobGuard::attach(child.id());
-        // Drain stdout in a reader thread from the start (capped): after the
-        // child exits, a descendant still holding the pipe would block a
-        // synchronous drain forever, past the deadline.
+        // Incremental line reader: forwards each line as it arrives so a
+        // version line can be accepted without waiting for pipe EOF (a
+        // descendant holding stdout open must not stall or false-negative
+        // the probe). Builder spawn failure is a clean None, never a panic.
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         if let Some(mut stdout) = child.stdout.take() {
-            std::thread::spawn(move || {
-                let mut out = String::new();
-                let _ = std::io::Read::take(&mut stdout, 4096).read_to_string(&mut out);
-                let _ = tx.send(out);
-            });
+            let spawned = std::thread::Builder::new()
+                .name("ts-exiftool-probe".into())
+                .spawn(move || {
+                    use std::io::BufRead as _;
+                    let mut reader = BufReader::new(stdout.by_ref().take(4096));
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if tx.send(line).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                job_guard.terminate_and_close();
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
+            // Accept a valid version line as soon as it arrives.
+            while let Ok(line) = rx.try_recv() {
+                let trimmed = line.trim();
+                if is_exiftool_version_line(trimmed) {
+                    job_guard.terminate_and_close();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(trimmed.to_string());
+                }
+            }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     if !status.success() {
                         return None;
                     }
-                    // Kill any descendants still holding stdout, then collect
-                    // what the reader captured within the same deadline.
+                    // Kill descendants holding stdout, then drain briefly
+                    // within the same deadline for the version line.
                     job_guard.terminate_and_close();
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    let out = rx.recv_timeout(remaining).ok()?;
-                    let first = out.lines().map(str::trim).find(|l| !l.is_empty())?;
-                    // Real `exiftool -ver` prints only a dotted numeric version.
-                    let is_version = !first.is_empty()
-                        && first.contains('.')
-                        && first.chars().all(|c| c.is_ascii_digit() || c == '.')
-                        && !first.contains("..")
-                        && first.starts_with(|c: char| c.is_ascii_digit())
-                        && first.ends_with(|c: char| c.is_ascii_digit());
-                    return is_version.then(|| first.to_string());
+                    let drain_deadline = Instant::now() + Duration::from_millis(250);
+                    let hard_deadline = deadline.min(drain_deadline);
+                    while Instant::now() < hard_deadline {
+                        match rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(line) => {
+                                let trimmed = line.trim();
+                                if is_exiftool_version_line(trimmed) {
+                                    return Some(trimmed.to_string());
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    return None;
                 }
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
@@ -395,7 +455,7 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
                         let _ = child.wait();
                         return None;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => {
                     job_guard.terminate_and_close();
@@ -409,30 +469,7 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
     version
 }
 
-pub fn compute_file_md5_with_buf(path: &Path, buf: &mut [u8]) -> Result<String> {
-    if buf.is_empty() {
-        // A zero-length buffer would silently hash nothing (Ok(0) on first
-        // read) and return the empty-input digest for ANY file.
-        anyhow::bail!("md5 buffer must not be empty");
-    }
-    let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut hasher = Md5::new();
-    loop {
-        let n = match f.read(buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        };
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-pub fn compute_file_md5(path: &Path) -> Result<String> {
-    let mut buf = vec![0u8; 1024 * 1024];
-    compute_file_md5_with_buf(path, &mut buf)
-}
+// (MD5 file helpers live in truongsync-ingest::transfer, shared with sync.)
 
 /// Chunked MD5 that polls cancellation between reads (a multi-GB file on
 /// slow media must not make cancel unresponsive for the whole hash).
@@ -521,6 +558,9 @@ fn run_exiftool_worker<N, F, U>(
     needs_md5: &N,
     on_progress: &F,
     on_updated: &U,
+    tagged_counter: &std::sync::atomic::AtomicUsize,
+    shared_records: &std::sync::Mutex<Vec<GeotagWriteRecord>>,
+    claimed_targets: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 ) -> Result<WorkerOutcome>
 where
     N: Fn(&str) -> bool + Sync,
@@ -729,6 +769,21 @@ where
             emit_progress(&item.filename);
             continue;
         }
+        // Claim the freshly canonicalized target: prefilter dedup is a
+        // snapshot, and a retargeted symlink could converge two items (in
+        // different workers) onto one `<target>_exiftool_tmp`.
+        if !claimed_targets
+            .lock()
+            .map(|mut g| g.insert(canon_path.clone()))
+            .unwrap_or(false)
+        {
+            failures.push((
+                item.path.clone(),
+                "Refused: another item already claimed this target file".into(),
+            ));
+            emit_progress(&item.filename);
+            continue;
+        }
         let safe_path_str = exiftool_safe_path_string(&canon_path);
         if safe_path_str.contains('\n') || safe_path_str.contains('\r') {
             failures.push((
@@ -861,7 +916,9 @@ where
                     "Skipped after ExifTool process exited unexpectedly".into(),
                 ));
             }
-            advance_progress(shard.len() - idx, &item.filename);
+            // Only the failed item advances now; retry-eligible remainder is
+            // advanced by the respawn-retry worker (no double-count).
+            advance_progress(1, &item.filename);
             break;
         }
 
@@ -906,22 +963,29 @@ where
         }
 
         // Wait briefly for the matching `{stderr_ready{seq}}` sentinel so stderr diagnostics are race-free
+        // (sliced polls so cancellation stays responsive during the wait)
         let mut err_lines = Vec::new();
         if reached_ready {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
+                if cancel.is_cancelled() {
+                    was_cancelled = true;
+                    protocol_broken = true;
+                    break;
+                }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break;
                 }
-                match stderr_rx.recv_timeout(rem) {
+                match stderr_rx.recv_timeout(rem.min(Duration::from_millis(50))) {
                     Ok((rx_seq, lines)) => {
                         if rx_seq == seq || rx_seq == 0 {
                             err_lines = lines;
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         } else {
@@ -934,9 +998,44 @@ where
         let errs = err_lines.join(" | ");
 
         if combined.contains("1 image files updated") {
-            in_flight = None;
+            // in_flight retained until post-hash resolves so a cancel during
+            // hashing still reconciles via the post-loop path below.
             if let Some(pre) = pre_md5 {
-                match compute_file_md5_with_buf(&canon_path, &mut md5_buf) {
+                // Post-write hash with backoff retries (AV/indexer locks can
+                // hold the just-replaced file for seconds). ExifTool already
+                // confirmed the write, so a terminal hash failure still
+                // counts as tagged (record lost is surfaced as a failure
+                // entry) instead of losing the backfill record silently.
+                let mut post_result: Result<String, String> = Err("not attempted".into());
+                let mut backoff_ms: u64 = 200;
+                for _attempt in 0..6 {
+                    match md5_file_cancellable(&canon_path, &mut md5_buf, cancel) {
+                        Ok(Some(h)) => {
+                            post_result = Ok(h);
+                            break;
+                        }
+                        Ok(None) => {
+                            was_cancelled = true;
+                            post_result = Err("cancelled while hashing".into());
+                            break;
+                        }
+                        Err(e) => {
+                            post_result = Err(e.to_string());
+                            // Backoff sleep sliced by cancel checks.
+                            let mut slept = 0u64;
+                            while slept < backoff_ms && !cancel.is_cancelled() {
+                                std::thread::sleep(Duration::from_millis(50));
+                                slept += 50;
+                            }
+                            if cancel.is_cancelled() {
+                                was_cancelled = true;
+                                break;
+                            }
+                            backoff_ms = (backoff_ms * 2).min(3000);
+                        }
+                    }
+                }
+                match post_result {
                     Ok(post_md5) if post_md5 != pre => {
                         let rec = GeotagWriteRecord {
                             path: item.path.clone(),
@@ -944,6 +1043,10 @@ where
                             post_md5,
                         };
                         on_updated(&rec);
+                        if let Ok(mut shared) = shared_records.lock() {
+                            shared.push(rec.clone());
+                        }
+                        tagged_counter.fetch_add(1, Ordering::Relaxed);
                         updated_records.push(rec);
                         tagged_count += 1;
                     }
@@ -951,39 +1054,25 @@ where
                         skipped_count += 1;
                     }
                     Err(e) => {
-                        // File was already rewritten on disk; a transient read
-                        // failure (AV/indexer lock) must not lose the backfill
-                        // record — retry the hash a few times before failing.
-                        let mut retried = Err(e);
-                        for _ in 0..3 {
-                            std::thread::sleep(Duration::from_millis(100));
-                            match compute_file_md5_with_buf(&canon_path, &mut md5_buf) {
-                                Ok(h) => {
-                                    retried = Ok(h);
-                                    break;
-                                }
-                                Err(e2) => retried = Err(e2),
-                            }
-                        }
-                        match retried {
-                            Ok(post_md5) if post_md5 != pre => {
-                                let rec = GeotagWriteRecord {
-                                    path: item.path.clone(),
-                                    pre_md5: pre,
-                                    post_md5,
-                                };
-                                on_updated(&rec);
-                                updated_records.push(rec);
-                                tagged_count += 1;
-                            }
-                            Ok(_) => skipped_count += 1,
-                            Err(e) => failures.push((item.path.clone(), e.to_string())),
+                        if was_cancelled {
+                            // in_flight reconcile below preserves the record.
+                        } else {
+                            tagged_counter.fetch_add(1, Ordering::Relaxed);
+                            tagged_count += 1;
+                            failures.push((
+                                item.path.clone(),
+                                format!(
+                                    "photo updated but post-write hash failed ({e}); GPS backfill record may be missing — re-run geotagging to recover"
+                                ),
+                            ));
                         }
                     }
                 }
             } else {
+                tagged_counter.fetch_add(1, Ordering::Relaxed);
                 tagged_count += 1;
             }
+            in_flight = None;
         } else if combined.contains("1 files failed condition") {
             // The `-if` MIME guard refused this Matched item (e.g. renamed video
             // or corrupt container) — surface it as a failure, not a benign skip.
@@ -1028,7 +1117,9 @@ where
                     "Skipped after ExifTool process terminated early".into(),
                 ));
             }
-            advance_progress(shard.len().saturating_sub(idx + 1), &item.filename);
+            // Current item only; the Skipped-after remainder is advanced by
+            // the respawn-retry worker on its outcome.
+            advance_progress(1, &item.filename);
             break;
         }
     }
@@ -1080,7 +1171,7 @@ where
             std::thread::sleep(Duration::from_millis(50));
         }
         if let Some(pre_md5) = maybe_pre_md5 {
-            if let Ok(post_md5) = compute_file_md5_with_buf(&canon_path, &mut md5_buf) {
+            if let Ok(Some(post_md5)) = md5_file_cancellable(&canon_path, &mut md5_buf, cancel) {
                 if post_md5 != pre_md5 {
                     failures.retain(|(p, _)| p != &item_path);
                     let rec = GeotagWriteRecord {
@@ -1089,6 +1180,10 @@ where
                         post_md5,
                     };
                     on_updated(&rec);
+                    if let Ok(mut shared) = shared_records.lock() {
+                        shared.push(rec.clone());
+                    }
+                    tagged_counter.fetch_add(1, Ordering::Relaxed);
                     updated_records.push(rec);
                     tagged_count += 1;
                 }
@@ -1130,7 +1225,9 @@ where
         anyhow!("ExifTool was not found. Reinstall TruongSync or set ExifTool's path in Settings.")
     })?;
 
-    let mut to_write: Vec<&PhotoGpsMatch> = Vec::new();
+    // Owned validated items: alignment with worker semantics may drop an
+    // invalid elevation or timestamp instead of rejecting the whole photo.
+    let mut to_write: Vec<PhotoGpsMatch> = Vec::new();
     let mut seen_canon_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut skipped_count = 0usize;
     let mut failures: Vec<(String, String)> = Vec::new();
@@ -1154,23 +1251,20 @@ where
             failures.push((item.path.clone(), "Missing GPS coordinates".into()));
             continue;
         };
-        if let Some(ele) = item.ele {
-            // Finite-only: GPX/parser/interpolation accept any finite
-            // elevation (aircraft ≈10,668 m, mine surveys <−1,000 m are
-            // legitimate fixes that must still be tagged).
+        // Worker semantics: non-finite elevation is dropped (2D fix), an
+        // unparseable timestamp simply omits GPS stamps — align prefilter
+        // instead of rejecting the whole photo. Finite elevations of any
+        // magnitude (aircraft ≈10,668 m, mine surveys <−1,000 m) are kept.
+        let mut owned = item.clone();
+        if let Some(ele) = owned.ele {
             if !ele.is_finite() {
-                failures.push((item.path.clone(), format!("Invalid GPS altitude ({ele})")));
-                continue;
+                owned.ele = None;
             }
         }
-        match &item.capture_time_utc {
+        match &owned.capture_time_utc {
             Some(ts) if chrono::DateTime::parse_from_rfc3339(ts).is_ok() => {}
             _ => {
-                failures.push((
-                    item.path.clone(),
-                    "Missing or invalid capture timestamp".into(),
-                ));
-                continue;
+                owned.capture_time_utc = None;
             }
         }
         if !lat.is_finite()
@@ -1186,12 +1280,22 @@ where
         }
         // Deduplicate by canonical path BEFORE sharding across concurrent ExifTool workers
         // so two processes can never race on the same `<file>_exiftool_tmp` temp file.
-        let dedup_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // An unresolvable path fails closed (never raw-keyed past dedup).
+        let dedup_key = match std::fs::canonicalize(path) {
+            Ok(k) => k,
+            Err(e) => {
+                failures.push((
+                    item.path.clone(),
+                    format!("Refused: cannot resolve file path ({e})"),
+                ));
+                continue;
+            }
+        };
         if !seen_canon_paths.insert(dedup_key) {
             skipped_count += 1;
             continue;
         }
-        to_write.push(item);
+        to_write.push(owned);
     }
 
     if to_write.is_empty() {
@@ -1224,9 +1328,9 @@ where
 
     // Retain the validated/deduped refs for the respawn-retry below: retry
     // candidates must come from this prefiltered list, never raw `items`.
-    let validated_refs: Vec<&PhotoGpsMatch> = to_write.clone();
+    let validated_refs: Vec<&PhotoGpsMatch> = to_write.iter().collect();
     let mut shards: Vec<Vec<&PhotoGpsMatch>> = (0..worker_count).map(|_| Vec::new()).collect();
-    for (idx, item) in to_write.into_iter().enumerate() {
+    for (idx, item) in to_write.iter().enumerate() {
         shards[idx % worker_count].push(item);
     }
     let active_shards: Vec<&[&PhotoGpsMatch]> = shards
@@ -1235,10 +1339,18 @@ where
         .map(|sh| sh.as_slice())
         .collect();
 
+    let claimed_targets: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+
     // Always spawn+join, even for a single shard: a panic in the worker (or
     // in caller callbacks) must become a per-shard Err, not unwind out of
-    // this function losing the whole batch result.
-    let worker_results: Vec<(&[&PhotoGpsMatch], Result<WorkerOutcome>)> = {
+    // this function losing the whole batch result. Per-shard shared tagged
+    // counters/records preserve partial outcomes across a panic.
+    type ShardState = (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<GeotagWriteRecord>>>,
+    );
+    let worker_results: Vec<(&[&PhotoGpsMatch], ShardState, Result<WorkerOutcome>)> = {
         std::thread::scope(|s| {
             let handles: Vec<_> = active_shards
                 .iter()
@@ -1249,12 +1361,31 @@ where
                     let needs_ref = &needs_md5;
                     let prog_ref = &on_progress;
                     let upd_ref = &on_updated;
+                    let claimed_ref = &claimed_targets;
+                    let tagged_state: ShardState = (
+                        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    );
+                    let tagged_clone = std::sync::Arc::clone(&tagged_state.0);
+                    let records_clone = std::sync::Arc::clone(&tagged_state.1);
                     (
                         sh,
+                        tagged_state,
                         s.spawn(move || {
                             run_exiftool_worker(
-                                bin_ref, sh, total, bump_mtime, cancel, done_ref, gate_ref,
-                                needs_ref, prog_ref, upd_ref,
+                                bin_ref,
+                                sh,
+                                total,
+                                bump_mtime,
+                                cancel,
+                                done_ref,
+                                gate_ref,
+                                needs_ref,
+                                prog_ref,
+                                upd_ref,
+                                &tagged_clone,
+                                &records_clone,
+                                claimed_ref,
                             )
                         }),
                     )
@@ -1262,9 +1393,10 @@ where
                 .collect();
             handles
                 .into_iter()
-                .map(|(sh, h)| {
+                .map(|(sh, state, h)| {
                     (
                         sh,
+                        state,
                         h.join()
                             .unwrap_or_else(|_| Err(anyhow!("ExifTool worker thread panicked"))),
                     )
@@ -1277,9 +1409,17 @@ where
     let mut was_cancelled = false;
     let mut updated_records = Vec::new();
     let mut any_worker_ok = false;
-    let mut failed_shards: Vec<(&[&PhotoGpsMatch], anyhow::Error)> = Vec::new();
+    // (shard, error, is_panic, tagged_counter, shared_records)
+    type FailedShard<'a> = (
+        &'a [&'a PhotoGpsMatch],
+        anyhow::Error,
+        bool,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<GeotagWriteRecord>>>,
+    );
+    let mut failed_shards: Vec<FailedShard> = Vec::new();
 
-    for (sh, res) in worker_results {
+    for (sh, state, res) in worker_results {
         match res {
             Ok(out) => {
                 any_worker_ok = true;
@@ -1290,31 +1430,61 @@ where
                 failures.extend(out.failures);
             }
             Err(err) => {
-                failed_shards.push((sh, err));
+                let is_panic = err.to_string().contains("panicked");
+                failed_shards.push((sh, err, is_panic, state.0, state.1));
             }
         }
     }
 
-    // Respawn retry: items skipped because their worker died mid-shard get one
-    // fresh-worker attempt (the item that killed the worker keeps its failure).
-    {
-        let retry_paths: std::collections::HashSet<String> = failures
-            .iter()
-            .filter(|(_, m)| m.starts_with("Skipped after ExifTool"))
-            .map(|(p, _)| p.clone())
-            .collect();
-        if !retry_paths.is_empty() && !cancel.is_cancelled() {
+    // Respawn retry: items skipped because their worker died mid-shard, AND
+    // whole non-panic failed shards (spawn failures process zero items), get
+    // one fresh-worker attempt.
+    let mut retry_paths: std::collections::HashSet<String> = failures
+        .iter()
+        .filter(|(_, m)| m.starts_with("Skipped after ExifTool"))
+        .map(|(p, _)| p.clone())
+        .collect();
+    for (sh, _err, is_panic, _, _) in &failed_shards {
+        if !*is_panic {
+            for item in *sh {
+                retry_paths.insert(item.path.clone());
+            }
+        }
+    }
+    let mut retried_paths: std::collections::HashSet<String> = Default::default();
+    if !retry_paths.is_empty() {
+        if cancel.is_cancelled() {
+            // No retry will run: advance progress for the unretried items.
+            let n = validated_refs
+                .iter()
+                .filter(|i| retry_paths.contains(&i.path))
+                .count();
+            let done =
+                (done_counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n).min(total);
+            if let Ok(mut gate) = progress_gate.lock() {
+                if done > gate.last_done && done >= total {
+                    gate.last_done = done;
+                    gate.last_emit = Some(Instant::now());
+                    on_progress(done, total, "");
+                }
+            }
+        } else {
             // Rebuild from the validated/deduped refs (prefilter + dedup
-            // already applied), never raw `items`: a duplicate IPC entry
-            // must not get tagged twice or bypass validation.
+            // already applied), never raw `items`.
             let retry_refs: Vec<&PhotoGpsMatch> = validated_refs
                 .iter()
                 .filter(|i| retry_paths.contains(&i.path))
                 .copied()
                 .collect();
+            retried_paths = retry_refs.iter().map(|i| i.path.clone()).collect();
             failures.retain(|(p, m)| {
                 !(retry_paths.contains(p) && m.starts_with("Skipped after ExifTool"))
             });
+            // Fresh claim set for the retry (dead shard's claims are moot;
+            // prefilter dedup still prevents cross-worker convergence).
+            let retry_claimed = std::sync::Mutex::new(std::collections::HashSet::<PathBuf>::new());
+            let retry_tagged = std::sync::atomic::AtomicUsize::new(0);
+            let retry_records = std::sync::Mutex::new(Vec::new());
             // Spawn+join the retry too: a panic must not unwind out.
             let retry_result = std::thread::scope(|s| {
                 s.spawn(|| {
@@ -1329,6 +1499,9 @@ where
                         &needs_md5,
                         &on_progress,
                         &on_updated,
+                        &retry_tagged,
+                        &retry_records,
+                        &retry_claimed,
                     )
                 })
                 .join()
@@ -1347,29 +1520,93 @@ where
                     for it in &retry_refs {
                         failures.push((it.path.clone(), e.to_string()));
                     }
+                    let done = (done_counter
+                        .fetch_add(retry_refs.len(), std::sync::atomic::Ordering::Relaxed)
+                        + retry_refs.len())
+                    .min(total);
+                    if let Ok(mut gate) = progress_gate.lock() {
+                        if done > gate.last_done && done >= total {
+                            gate.last_done = done;
+                            gate.last_emit = Some(Instant::now());
+                            on_progress(
+                                done,
+                                total,
+                                retry_refs.last().map(|i| i.filename.as_str()).unwrap_or(""),
+                            );
+                        }
+                    }
                 }
             }
         }
     }
 
     if !failed_shards.is_empty() {
-        for (sh, err) in failed_shards {
+        for (sh, err, is_panic, tagged_counter, shared_records) in failed_shards {
             let msg = err.to_string();
-            for item in sh {
-                failures.push((item.path.clone(), msg.clone()));
-            }
-            let done = (done_counter.fetch_add(sh.len(), std::sync::atomic::Ordering::Relaxed)
-                + sh.len())
-            .min(total);
-            if let Ok(mut gate) = progress_gate.lock() {
-                if done > gate.last_done && done >= total {
-                    gate.last_done = done;
-                    gate.last_emit = Some(Instant::now());
-                    on_progress(
-                        done,
-                        total,
-                        sh.last().map(|i| i.filename.as_str()).unwrap_or(""),
-                    );
+            if is_panic {
+                // Preserve partial outcomes recorded before the panic:
+                // already-tagged files keep their records/counts; only the
+                // unprocessed remainder fails.
+                let recovered_records: Vec<GeotagWriteRecord> =
+                    shared_records.lock().map(|g| g.clone()).unwrap_or_default();
+                let recovered_paths: std::collections::HashSet<String> =
+                    recovered_records.iter().map(|r| r.path.clone()).collect();
+                let counter_tagged = tagged_counter.load(std::sync::atomic::Ordering::Relaxed);
+                let already_tagged_by_counter = recovered_records.is_empty() && counter_tagged > 0;
+                updated_records.extend(recovered_records);
+                tagged_count += counter_tagged.min(sh.len());
+                for (idx, item) in sh.iter().enumerate() {
+                    if retried_paths.contains(&item.path) {
+                        continue;
+                    }
+                    let assumed_tagged =
+                        already_tagged_by_counter && idx < counter_tagged.min(sh.len());
+                    if recovered_paths.contains(&item.path) || assumed_tagged {
+                        continue;
+                    }
+                    failures.push((item.path.clone(), msg.clone()));
+                }
+                let progress_add = sh.len().saturating_sub(counter_tagged.min(sh.len()));
+                let done = (done_counter
+                    .fetch_add(progress_add, std::sync::atomic::Ordering::Relaxed)
+                    + progress_add)
+                    .min(total);
+                if let Ok(mut gate) = progress_gate.lock() {
+                    if done > gate.last_done && done >= total {
+                        gate.last_done = done;
+                        gate.last_emit = Some(Instant::now());
+                        on_progress(
+                            done,
+                            total,
+                            sh.last().map(|i| i.filename.as_str()).unwrap_or(""),
+                        );
+                    }
+                }
+            } else {
+                // Non-panic failed shards were folded into the retry set;
+                // items that were retried already have retry outcomes.
+                let mut progress_add = 0usize;
+                for item in sh {
+                    if retried_paths.contains(&item.path) {
+                        continue;
+                    }
+                    failures.push((item.path.clone(), msg.clone()));
+                    progress_add += 1;
+                }
+                let done = (done_counter
+                    .fetch_add(progress_add, std::sync::atomic::Ordering::Relaxed)
+                    + progress_add)
+                    .min(total);
+                if let Ok(mut gate) = progress_gate.lock() {
+                    if done > gate.last_done && done >= total {
+                        gate.last_done = done;
+                        gate.last_emit = Some(Instant::now());
+                        on_progress(
+                            done,
+                            total,
+                            sh.last().map(|i| i.filename.as_str()).unwrap_or(""),
+                        );
+                    }
                 }
             }
         }

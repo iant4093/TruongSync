@@ -98,6 +98,7 @@ export const CloudSyncView: React.FC = () => {
   const [showAdvancedOauth, setShowAdvancedOauth] = useState(false);
   const [oauthBusy, setOauthBusy] = useState(false);
   const [busyMap, setBusyMap] = useState<Record<string, 'verify' | 'sync' | 'restore'>>({});
+  const [savingProfile, setSavingProfile] = useState(false);
   const [verifyReports, setVerifyReports] = useState<Record<string, CloudVerifyReport>>({});
   const [reportSyncStamps, setReportSyncStamps] = useState<Record<string, string>>({});
 
@@ -180,7 +181,7 @@ export const CloudSyncView: React.FC = () => {
   };
 
   const handleSaveProfile = async () => {
-    if (!editing) return;
+    if (!editing || savingProfile) return;
     if (!editing.name.trim() || !editing.local_root.trim() || !editing.remote_name.trim()) {
       notifyError('Name, local folder, and remote name are required.');
       return;
@@ -192,8 +193,14 @@ export const CloudSyncView: React.FC = () => {
         return;
       }
     } else if (editing.schedule_mode === 'interval') {
+      // Strict digits only: Number() would accept 6.0/6e0/0x6 which the
+      // backend u32 parse rejects at save time.
+      if (!/^\d+$/.test(editing.schedule_value.trim())) {
+        notifyError('Interval schedule must be a whole number of hours between 1 and 168.');
+        return;
+      }
       const hrs = Number(editing.schedule_value.trim());
-      if (!Number.isInteger(hrs) || hrs < 1 || hrs > 168) {
+      if (hrs < 1 || hrs > 168) {
         notifyError('Interval schedule must be a whole number of hours between 1 and 168.');
         return;
       }
@@ -203,11 +210,15 @@ export const CloudSyncView: React.FC = () => {
       notifyError('Freshness warning days must be a whole number between 1 and 3650.');
       return;
     }
+    setSavingProfile(true);
     try {
       const savedId = editing.id;
       await api.saveCloudProfile({
         ...editing,
-        schedule_value: editing.schedule_value.trim(),
+        schedule_value:
+          editing.schedule_mode === 'interval'
+            ? String(Number(editing.schedule_value.trim()))
+            : editing.schedule_value.trim(),
         stale_after_days: parsedDays,
       });
       if (savedId) {
@@ -222,6 +233,8 @@ export const CloudSyncView: React.FC = () => {
       await refreshProfiles();
     } catch (err) {
       notifyError(err, 'Failed to save profile');
+    } finally {
+      setSavingProfile(false);
     }
   };
 
@@ -527,7 +540,7 @@ export const CloudSyncView: React.FC = () => {
         <div className="card" style={{ marginBottom: 18 }}>
           <div className="card-body stack-md">
             <strong>{editing.id ? 'Edit Backup Folder' : 'Add Google Drive Backup Folder'}</strong>
-            <fieldset disabled={Boolean(editing.id && busyMap[editing.id])} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+            <fieldset disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
             <div className="grid-2">
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span>Name</span>
@@ -581,6 +594,7 @@ export const CloudSyncView: React.FC = () => {
                 <span>Sync Mode</span>
                 <Dropdown
                   label="Sync Mode"
+                  disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])}
                   value={editing.direction || 'two_way_additive'}
                   options={[
                     ['two_way_additive', 'Two-Way Sync (Best for Main PC)'],
@@ -600,6 +614,7 @@ export const CloudSyncView: React.FC = () => {
                 <span>Automatic Schedule</span>
                 <Dropdown
                   label="Schedule"
+                  disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])}
                   value={editing.schedule_mode}
                   options={[
                     ['manual', 'Manual only'],
@@ -625,6 +640,7 @@ export const CloudSyncView: React.FC = () => {
                 <span>When Scheduled</span>
                 <Dropdown
                   label="Action"
+                  disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])}
                   value={editing.schedule_action}
                   options={[
                     [
@@ -672,10 +688,10 @@ export const CloudSyncView: React.FC = () => {
             />
             </fieldset>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="button" onClick={() => setEditing(null)}>
+              <button type="button" className="button" disabled={savingProfile} onClick={() => setEditing(null)}>
                 Cancel
               </button>
-              <button type="button" className="button button-primary" disabled={Boolean(editing.id && busyMap[editing.id])} onClick={() => void handleSaveProfile()}>
+              <button type="button" className="button button-primary" disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])} onClick={() => void handleSaveProfile()}>
                 Save Backup Folder
               </button>
             </div>
@@ -703,6 +719,18 @@ export const CloudSyncView: React.FC = () => {
             const busyKind = busyMap[p.id];
             const isBusy = Boolean(busyKind);
             const isPushOnly = p.direction === 'push_only';
+            // Conflicts/duplicates/tombstones first so the 150-row cap can
+            // never silently hide the rows that need human review.
+            const reportRows = report
+              ? [
+                  ...report.conflicts,
+                  ...(report.cross_path_duplicates ?? []),
+                  ...report.tombstoned_local,
+                  ...report.backfill_updates,
+                  ...report.missing_on_local,
+                  ...report.missing_on_remote,
+                ]
+              : [];
             return (
               <div key={p.id} className="card">
                 <div className="folder-row">
@@ -713,6 +741,7 @@ export const CloudSyncView: React.FC = () => {
                       {!p.enabled && <Badge tone="warn">Paused</Badge>}
                       <FreshnessBadge
                         lastSyncAt={p.last_sync_at}
+                        lastVerifyAt={p.last_verify_at}
                         lastStatus={p.last_status}
                         staleAfterDays={p.stale_after_days}
                       />
@@ -853,11 +882,7 @@ export const CloudSyncView: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                    {(report.missing_on_remote.length > 0 ||
-                      report.missing_on_local.length > 0 ||
-                      report.backfill_updates.length > 0 ||
-                      report.conflicts.length > 0 ||
-                      (report.cross_path_duplicates?.length ?? 0) > 0) && (
+                    {reportRows.length > 0 && (
                       <div className="data-table-wrap">
                         <table className="data-table">
                           <thead>
@@ -869,13 +894,7 @@ export const CloudSyncView: React.FC = () => {
                             </tr>
                           </thead>
                           <tbody>
-                            {[
-                              ...report.backfill_updates,
-                              ...report.missing_on_local,
-                              ...report.missing_on_remote,
-                              ...(report.cross_path_duplicates ?? []),
-                              ...report.conflicts,
-                            ]
+                            {reportRows
                               .slice(0, 150)
                               .map((d) => (
                                 <tr key={`${d.direction}:${d.rel_path}`}>
@@ -903,6 +922,12 @@ export const CloudSyncView: React.FC = () => {
                               ))}
                           </tbody>
                         </table>
+                        {reportRows.length > 150 && (
+                          <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                            Showing 150 of {reportRows.length.toLocaleString()} difference(s) —{' '}
+                            {reportRows.length - 150} more not shown. Run Sync Differences to apply them.
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

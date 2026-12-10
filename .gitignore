@@ -11,6 +11,9 @@ src-tauri/resources/rclone/*
 !src-tauri/resources/rclone/.gitkeep
 src-tauri/resources/exiftool/*
 !src-tauri/resources/exiftool/.gitkeep
+src-tauri/resources/.tmp-*/
+src-tauri/resources/rclone.bak-*/
+src-tauri/resources/exiftool.bak-*/
 
 # OS & editor files
 .DS_Store

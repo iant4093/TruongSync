@@ -36,14 +36,29 @@ pub fn disk_free_bytes(path: &Path) -> Result<u64> {
     #[cfg(target_os = "macos")]
     {
         use std::path::Component;
-        let mut comps = path.components();
-        if matches!(comps.next(), Some(Component::RootDir))
-            && matches!(
-                comps.next(),
-                Some(Component::Normal(seg)) if seg.to_string_lossy().eq_ignore_ascii_case("Volumes")
-            )
+        // Lexically normalize ./.. FIRST: `/Volumes/../Volumes/<X>` or a
+        // home-symlink alias must not skip the mount check below.
+        let mut segs: Vec<String> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => segs.push("/".into()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if segs.last().is_some_and(|l| l != "/") {
+                        segs.pop();
+                    }
+                }
+                Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
+                Component::Prefix(_) => {}
+            }
+        }
+        if segs.first().map(String::as_str) == Some("/")
+            && segs
+                .get(1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Volumes"))
         {
-            if let Some(Component::Normal(first)) = comps.next() {
+            if let Some(first) = segs.get(2) {
+                let first = std::path::OsStr::new(first);
                 let vol_mount = Path::new("/Volumes").join(first);
                 let is_root_symlink = std::fs::symlink_metadata(&vol_mount)
                     .map(|m| m.file_type().is_symlink())
@@ -167,6 +182,17 @@ fn existing_ancestor(path: &Path) -> Result<PathBuf> {
             .any(|c| matches!(c, std::path::Component::Prefix(_)));
     let mut cur = path.to_path_buf();
     while !cur.exists() {
+        // Dangling symlink/junction: ascending past it would silently probe
+        // an unrelated ancestor (boot volume) instead of erroring unmounted.
+        if std::fs::symlink_metadata(&cur)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(anyhow!(
+                "Drive, volume, or share for '{}' is not mounted or available.",
+                path.display()
+            ));
+        }
         match cur.parent() {
             Some(p) if p != cur && !p.as_os_str().is_empty() => cur = p.to_path_buf(),
             _ => {
@@ -416,6 +442,7 @@ fn is_windows_volume_pnp_removable(handle: windows::Win32::Foundation::HANDLE) -
         )
     }
     .is_err()
+        || returned < std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32
     {
         return false;
     }
@@ -527,6 +554,7 @@ fn is_windows_volume_pnp_removable(handle: windows::Win32::Foundation::HANDLE) -
             )
         }
         .is_ok()
+            && ret >= std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32
             && disk_sdn.DeviceType == vol_num.DeviceType
             && disk_sdn.DeviceNumber == vol_num.DeviceNumber
         {
@@ -649,7 +677,7 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
     };
     let mut desc_buf = [0u64; 64];
     let mut desc_bytes = 0u32;
-    let ok = unsafe {
+    let mut ok = unsafe {
         DeviceIoControl(
             handle,
             IOCTL_STORAGE_QUERY_PROPERTY,
@@ -664,6 +692,28 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
     .is_ok()
         && (desc_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
 
+    // Variable-length descriptor strings can exceed the fixed 512-byte buf:
+    // retry once with the required size (capped) before giving up.
+    let mut desc_storage: Vec<u64> = Vec::new();
+    if !ok && desc_bytes > std::mem::size_of_val(&desc_buf) as u32 && desc_bytes <= 64 * 1024 {
+        desc_storage = vec![0u64; (desc_bytes as usize).div_ceil(8)];
+        let mut retry_bytes = 0u32;
+        ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(desc_storage.as_mut_ptr().cast()),
+                desc_bytes,
+                Some(&mut retry_bytes),
+                None,
+            )
+        }
+        .is_ok()
+            && (retry_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
+    }
+
     if !ok {
         return if dtype == DRIVE_REMOVABLE {
             (true, "Removable")
@@ -672,7 +722,11 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
         };
     }
 
-    let desc_ptr = desc_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>();
+    let desc_ptr = if desc_storage.is_empty() {
+        desc_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()
+    } else {
+        desc_storage.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()
+    };
     let removable_media = unsafe {
         std::ptr::addr_of!((*desc_ptr).RemovableMedia)
             .cast::<u8>()
@@ -686,7 +740,13 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
     } else if bus_type == BusTypeSd {
         (true, "SD")
     } else if bus_type == BusTypeMmc {
-        (true, "MMC")
+        // Built-in eMMC also reports BusTypeMmc (fixed media): require
+        // positive removability evidence before calling it removable.
+        if dtype == DRIVE_REMOVABLE || removable_media || is_windows_volume_pnp_removable(handle) {
+            (true, "MMC")
+        } else {
+            (false, "Internal")
+        }
     } else if bus_type == BusType1394 {
         (true, "FireWire")
     } else if bus_type == BusTypeNvme {
@@ -696,12 +756,15 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
             (false, "NVMe")
         }
     } else if bus_type == BusTypeSata {
-        if dtype == DRIVE_REMOVABLE || removable_media {
+        // eSATA behind a SATA/RAID bridge reports fixed media: PnP
+        // removability capability is the discriminator.
+        if dtype == DRIVE_REMOVABLE || removable_media || is_windows_volume_pnp_removable(handle) {
             (true, "eSATA")
         } else {
             (false, "SATA")
         }
-    } else if dtype == DRIVE_REMOVABLE || removable_media {
+    } else if dtype == DRIVE_REMOVABLE || removable_media || is_windows_volume_pnp_removable(handle)
+    {
         (true, "Removable")
     } else {
         (false, "Internal")
@@ -864,13 +927,28 @@ pub fn find_mounted_volume(volume_uuid: &str, volume_label: &str) -> Option<Dete
         // unique candidate, and for synthetic IDs also a label match.
         let synthetic = uuid.to_ascii_lowercase().starts_with("label:")
             || uuid.to_ascii_lowercase().starts_with("serial:");
+        // Synthetic IDs are weak (shared by clones): require a label match.
+        // For `label:<name>` the expected label comes from the UUID itself;
+        // for `serial:<n>` it comes from the stored profile label. An absent
+        // expected label never matches (no empty-label exemption).
+        let expected_label: Option<String> =
+            if uuid.len() > 6 && uuid[..6].eq_ignore_ascii_case("label:") {
+                let expected = uuid[6..].trim().to_string();
+                (!expected.is_empty()).then_some(expected)
+            } else if synthetic {
+                let expected = volume_label.trim().to_string();
+                (!expected.is_empty()).then_some(expected)
+            } else {
+                None
+            };
         let mut matches: Vec<DetectedVolume> = vols
             .into_iter()
             .filter(|v| {
                 v.volume_uuid.eq_ignore_ascii_case(uuid)
                     && (!synthetic
-                        || volume_label.trim().is_empty()
-                        || v.label.eq_ignore_ascii_case(volume_label.trim()))
+                        || expected_label
+                            .as_ref()
+                            .is_some_and(|e| v.label.eq_ignore_ascii_case(e)))
             })
             .collect();
         return if matches.len() == 1 {
@@ -1457,6 +1535,59 @@ fn macos_physical_whole_disks(mount_point: &Path) -> Vec<String> {
             disks.push(whole);
         }
     }
+    // Virtual stores (AppleRAID/CoreStorage members): the identifier may be
+    // a virtual diskN whose members are the real physical disks. Collect
+    // every diskN-shaped string in the plist, then recurse one level into
+    // each collected identifier's own info plist.
+    fn collect_disk_ids(v: &plist::Value, out: &mut Vec<String>) {
+        match v {
+            plist::Value::Dictionary(d) => {
+                for val in d.values() {
+                    collect_disk_ids(val, out);
+                }
+            }
+            plist::Value::Array(a) => {
+                for val in a {
+                    collect_disk_ids(val, out);
+                }
+            }
+            plist::Value::String(s) => {
+                let valid = s.strip_prefix("disk").is_some_and(|rest| {
+                    let (num, slice) = match rest.split_once('s') {
+                        Some((n, sl)) => (n, Some(sl)),
+                        None => (rest, None),
+                    };
+                    !num.is_empty()
+                        && num.bytes().all(|b| b.is_ascii_digit())
+                        && slice.is_none_or(|sl| {
+                            !sl.is_empty() && sl.bytes().all(|b| b.is_ascii_digit())
+                        })
+                });
+                if valid {
+                    let whole = strip_bsd_slice_suffix(s);
+                    if !out.contains(&whole) {
+                        out.push(whole);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    collect_disk_ids(&plist::Value::Dictionary(dict), &mut disks);
+    let first_level = disks.clone();
+    for id in first_level {
+        if let Ok(out2) = std::process::Command::new("/usr/sbin/diskutil")
+            .args(["info", "-plist"])
+            .arg(&id)
+            .output()
+        {
+            if out2.status.success() {
+                if let Ok(v2) = plist::from_bytes::<plist::Value>(&out2.stdout) {
+                    collect_disk_ids(&v2, &mut disks);
+                }
+            }
+        }
+    }
     disks
 }
 
@@ -1485,6 +1616,12 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
                     if ds.iter().any(|d| dd.contains(d)) {
                         return true;
                     }
+                    // Unknown physical identity (diskutil failure) on two
+                    // different devices: fail closed (assume same disk) so
+                    // auto-eject never unmounts the destination's device.
+                    if ds.is_empty() || dd.is_empty() {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -1504,6 +1641,11 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
             IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
         };
         use windows::Win32::System::IO::DeviceIoControl;
+
+        // Resolve subst/junction/symlink aliases to the real drive first:
+        // GetVolumePathNameW fails outright on SUBST drives.
+        let src_canon = std::fs::canonicalize(&src_anc).unwrap_or_else(|_| src_anc.clone());
+        let dst_canon = std::fs::canonicalize(&dst_anc).unwrap_or_else(|_| dst_anc.clone());
 
         let vol_guid = |p: &Path| -> Option<String> {
             let wide: Vec<u16> = p
@@ -1528,18 +1670,39 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
                 );
             }
             let end = mp_buf.iter().position(|&c| c == 0).unwrap_or(mp_buf.len());
-            Some(
-                OsString::from_wide(&mp_buf[..end])
-                    .to_string_lossy()
-                    .to_string(),
-            )
+            let mount = OsString::from_wide(&mp_buf[..end])
+                .to_string_lossy()
+                .to_string();
+            // Only bare drive roots are(device-)openable; folder-mount/UNC
+            // fallbacks must not fabricate `\\.\<garbage>` device paths.
+            validate_windows_drive_root(&mount).map(|root| format!("{root}\\"))
         };
         let disk_number = |guid_or_root: &str| -> Option<(u32, u32)> {
             let trimmed = guid_or_root.trim_end_matches('\\');
+            // Localhost admin-share UNC (\\localhost\E$\...) maps to its letter.
+            let localhost_drive = {
+                let lower = trimmed.to_ascii_lowercase();
+                let prefix = r"\\localhost\";
+                if lower.starts_with(prefix) {
+                    let rest = &trimmed[prefix.len()..];
+                    let b = rest.as_bytes();
+                    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b'$' {
+                        Some(format!("{}:", rest.chars().next().unwrap()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
             let dev_path = if trimmed.starts_with(r"\\?\") {
                 trimmed.to_string()
-            } else {
+            } else if let Some(drive) = localhost_drive {
+                format!(r"\\.\{drive}")
+            } else if validate_windows_drive_root(trimmed).is_some() {
                 format!(r"\\.\{trimmed}")
+            } else {
+                return None;
             };
             let wide: Vec<u16> = std::ffi::OsStr::new(&dev_path)
                 .encode_wide()
@@ -1577,19 +1740,31 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
             }
             .is_ok();
             let _ = unsafe { CloseHandle(h) };
-            ok.then_some((sdn.DeviceType, sdn.DeviceNumber))
+            (ok && ret >= std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32)
+                .then_some((sdn.DeviceType, sdn.DeviceNumber))
         };
 
-        if let (Some(sv), Some(dv)) = (vol_guid(&src_anc), vol_guid(&dst_anc)) {
-            if sv.eq_ignore_ascii_case(&dv) {
-                return true;
-            }
-            if let (Some(ds), Some(dd)) = (disk_number(&sv), disk_number(&dv)) {
-                if ds == dd {
+        match (vol_guid(&src_canon), vol_guid(&dst_canon)) {
+            (Some(sv), Some(dv)) => {
+                if sv.eq_ignore_ascii_case(&dv) {
                     return true;
                 }
+                match (disk_number(&sv), disk_number(&dv)) {
+                    (Some(ds), Some(dd)) => {
+                        if ds == dd {
+                            return true;
+                        }
+                    }
+                    // Unknown physical identity: fail closed (assume same
+                    // disk) rather than ejecting the destination's device.
+                    _ => return true,
+                }
+                return false;
             }
-            return false;
+            // Unidentifiable volumes (subst pre-resolution should prevent
+            // most): if both ancestors exist, assume same disk (fail closed).
+            _ if src_canon.exists() && dst_canon.exists() => return true,
+            _ => {}
         }
     }
     src_anc == dst_anc || dst_anc.starts_with(&src_anc) || src_anc.starts_with(&dst_anc)

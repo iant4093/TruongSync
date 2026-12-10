@@ -78,6 +78,9 @@ pub struct CoolpixRawInfo {
     pub bayer: BayerPattern,
     pub mode: PackMode,
     pub payload_len: u64,
+    /// Both 16-bit and packed-12-bit length equations held (stride == 2*width):
+    /// the true mode is decided by sampling row padding at unpack time.
+    pub ambiguous_layout: bool,
 }
 
 impl CoolpixRawInfo {
@@ -137,6 +140,7 @@ pub fn parse_coolpix_footer(
         // (stride != 2*width), so they never match the 16-bit branch.
         let is_16 = payload_len == expected_16 && (line_jump as u64) == 2 * size_x as u64;
         let is_12 = payload_len == expected_12 && (line_jump as usize) >= min_row_bytes_12;
+        let ambiguous_layout = is_16 && is_12;
         let mode = if is_16 {
             PackMode::Unpacked16BeMsb
         } else if is_12 {
@@ -151,13 +155,15 @@ pub fn parse_coolpix_footer(
             bayer,
             mode,
             payload_len,
+            ambiguous_layout,
         })
     };
 
     match (validate_block(0x30), validate_block(0x6C)) {
-        (Some(a), Some(b)) if a == b => Some(a),
-        (Some(_), Some(_)) => None,
-        (Some(a), None) => Some(a),
+        // Prefer the primary block on disagreement (e.g. only its Bayer byte
+        // corrupted to another legal value): consistent with accepting a
+        // single valid mirror outright.
+        (Some(a), _) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
@@ -185,7 +191,12 @@ pub fn probe_coolpix_raw_file(path: &Path) -> Option<CoolpixRawInfo> {
 
 /// Finds a companion `DSCNxxxx.JPG` (or `.jpg`/`.JPEG`/`.jpeg`) next to `raw_path`.
 pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
-    let parent = raw_path.parent()?;
+    // Bare relative filenames have parent Some("") — read_dir("") always
+    // fails, which would silently skip the fallback for CWD companions.
+    let parent = match raw_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
     let stem = raw_path.file_stem()?.to_string_lossy();
     for ext in ["JPG", "jpg", "JPEG", "jpeg"] {
         let cand = parent.join(format!("{stem}.{ext}"));
@@ -193,8 +204,11 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
             return Some(cand);
         }
     }
-    // Case-insensitive directory fallback for case-sensitive filesystems (e.g. Linux / APFS CS)
-    if let Ok(entries) = std::fs::read_dir(parent) {
+    // Case-insensitive directory fallback for case-sensitive filesystems (e.g. Linux / APFS CS).
+    // Rank ALL matches deterministically — exact-stem first, then extension
+    // priority JPG>jpg>JPEG>jpeg, then path — never first-read_dir-wins.
+    if let Ok(entries) = std::fs::read_dir(&parent) {
+        let mut matches: Vec<PathBuf> = Vec::new();
         for entry in entries.flatten() {
             let p = entry.path();
             if !p.is_file() {
@@ -209,9 +223,27 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
             if p_stem.eq_ignore_ascii_case(&stem)
                 && (p_ext.eq_ignore_ascii_case("jpg") || p_ext.eq_ignore_ascii_case("jpeg"))
             {
-                return Some(p);
+                matches.push(p);
             }
         }
+        let ext_rank = |p: &Path| -> usize {
+            match p.extension().and_then(|e| e.to_str()) {
+                Some("JPG") => 0,
+                Some("jpg") => 1,
+                Some("JPEG") => 2,
+                Some("jpeg") => 3,
+                _ => 4,
+            }
+        };
+        matches.sort_by(|a, b| {
+            let a_exact = a.file_stem().and_then(|s| s.to_str()) == Some(stem.as_ref());
+            let b_exact = b.file_stem().and_then(|s| s.to_str()) == Some(stem.as_ref());
+            b_exact
+                .cmp(&a_exact)
+                .then(ext_rank(a).cmp(&ext_rank(b)))
+                .then_with(|| a.cmp(b))
+        });
+        return matches.into_iter().next();
     }
     None
 }
@@ -236,7 +268,25 @@ pub fn unpack_pixels_u16(payload: &[u8], info: &CoolpixRawInfo) -> Result<(Vec<u
     let mut pixels: Vec<u16> = Vec::new();
     let mut max_px: u16 = 0;
 
-    match info.mode {
+    // Ambiguous layout (stride == 2*width satisfies both length equations):
+    // sample the first row's padding bytes — packed-12 pads with 0xFF while
+    // 16-bit low bytes (12-bit values shifted left 4) are multiples of 16.
+    let effective_mode = if info.ambiguous_layout {
+        let stride = info.line_jump as usize;
+        let row_bytes = (w * 3) / 2;
+        let padding_all_ff = stride > row_bytes
+            && payload.len() >= stride
+            && payload[row_bytes..stride].iter().all(|&b| b == 0xFF);
+        if padding_all_ff {
+            PackMode::Packed12Be
+        } else {
+            PackMode::Unpacked16BeMsb
+        }
+    } else {
+        info.mode
+    };
+
+    match effective_mode {
         PackMode::Unpacked16BeMsb => {
             let expected = total_px
                 .checked_mul(2)
@@ -825,6 +875,8 @@ fn estimate_wb_from_companion_jpeg(
     // decoding so a crafted header cannot force a multi-GB allocation.
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpg_bytes), opts);
+    // zune-jpeg: info() is None until headers are decoded.
+    decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     let jw = usize::from(info.width);
     let jh = usize::from(info.height);
@@ -1215,8 +1267,10 @@ pub fn build_dng_header(
     let mut exif_offset: Option<u32> = None;
     let mut exif_block: Vec<u8> = Vec::new();
     if !exif_entries.is_empty() {
-        exif_offset = Some(cursor as u32);
-        exif_block = pack_ifd(exif_entries, cursor as u32);
+        exif_offset = Some(
+            u32::try_from(cursor).map_err(|_| anyhow!("DNG header layout exceeds u32 offsets"))?,
+        );
+        exif_block = pack_ifd(exif_entries, exif_offset.unwrap());
         cursor += exif_block.len();
         if !cursor.is_multiple_of(4) {
             cursor += 4 - (cursor % 4);
@@ -1226,8 +1280,10 @@ pub fn build_dng_header(
     let mut gps_offset: Option<u32> = None;
     let mut gps_block: Vec<u8> = Vec::new();
     if !gps_entries.is_empty() {
-        gps_offset = Some(cursor as u32);
-        gps_block = pack_ifd(gps_entries, cursor as u32);
+        gps_offset = Some(
+            u32::try_from(cursor).map_err(|_| anyhow!("DNG header layout exceeds u32 offsets"))?,
+        );
+        gps_block = pack_ifd(gps_entries, gps_offset.unwrap());
         cursor += gps_block.len();
     }
 
@@ -1235,7 +1291,8 @@ pub fn build_dng_header(
         cursor += 16 - (cursor % 16);
     }
 
-    let strip_offset = cursor as u32;
+    let strip_offset =
+        u32::try_from(cursor).map_err(|_| anyhow!("DNG header layout exceeds u32 offsets"))?;
     let final_ifd0 = pack_ifd(
         build_ifd0(strip_offset, exif_offset, gps_offset),
         ifd0_offset,
@@ -1255,9 +1312,13 @@ pub fn build_dng_header(
         header.extend_from_slice(&gps_block);
     }
     header.resize(strip_offset as usize, 0);
+    if header.len() != strip_offset as usize {
+        anyhow::bail!("DNG header length mismatch (layout overflow)");
+    }
     Ok(header)
 }
 
+#[allow(dead_code)] // provenance fields retained for diagnostics/future use
 pub struct ConvertedDngStats {
     pub bytes_written: u64,
     pub blake3_hash: blake3::Hash,

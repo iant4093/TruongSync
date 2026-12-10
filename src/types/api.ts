@@ -4,7 +4,7 @@ export interface BootstrapInfo {
   version: string;
   platform: string;
   data_dir: string;
-  on_battery: boolean;
+  on_battery: boolean | null;
   initial_import_volume: string | null;
 }
 

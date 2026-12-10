@@ -159,20 +159,32 @@ function applyPlanToMap(map: maplibregl.Map, plan: GeotagPlan) {
 
   const bounds = new maplibregl.LngLatBounds();
   let hasCoords = false;
+  // Antimeridian unwrap: shift each longitude by ±360 into the window
+  // around the first coordinate so a track crossing ±180 (lon 175 → -178)
+  // spans ~7° instead of ~353° and actually fits.
+  const firstCoord =
+    plan.preview_lines.find((l) => l.length > 0)?.[0] ??
+    (photoFeatures[0]?.geometry.coordinates as [number, number] | undefined);
+  const refLon = firstCoord ? firstCoord[0] : 0;
+  const unwrapLon = (lon: number): number => {
+    let u = lon;
+    while (u - refLon > 180) u -= 360;
+    while (u - refLon < -180) u += 360;
+    return u;
+  };
   for (const line of plan.preview_lines) {
     for (const pt of line) {
-      bounds.extend(pt);
+      bounds.extend([unwrapLon(pt[0]), pt[1]]);
       hasCoords = true;
     }
   }
   for (const f of photoFeatures) {
-    bounds.extend(f.geometry.coordinates);
+    const c = f.geometry.coordinates as [number, number];
+    bounds.extend([unwrapLon(c[0]), c[1]]);
     hasCoords = true;
   }
   if (hasCoords) {
-    // A track crossing the antimeridian would span the whole world; skip the
-    // auto-fit in that case rather than zooming out to a useless view.
-    const span = bounds.getWest() <= bounds.getEast() ? bounds.getEast() - bounds.getWest() : 360;
+    const span = bounds.getEast() - bounds.getWest();
     if (span <= 180) {
       map.fitBounds(bounds, { padding: 48, maxZoom: 14, duration: 0 });
     }
@@ -337,7 +349,17 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
           style={{ display: 'grid', placeItems: 'center', fontSize: 12, padding: 16 }}
         >
           Map preview unavailable (WebGL disabled on this device) — matched coordinates are listed below.{' '}
-          <button type="button" className="button" onClick={() => setMapRetry((n) => n + 1)}>
+          <button
+            type="button"
+            className="button"
+            onClick={() => {
+              // Clear the error FIRST so the container div remounts in the
+              // same commit the retry effect runs (else its !el guard exits
+              // before resetting and every Retry is a no-op).
+              setWebglError(false);
+              setMapRetry((n) => n + 1);
+            }}
+          >
             Retry
           </button>
         </div>

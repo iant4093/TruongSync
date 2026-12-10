@@ -183,6 +183,41 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
     if truongsync_db::models::is_mac_metadata_path(&cleaned) {
         cleaned = format!("_{}", cleaned.trim_start_matches('.'));
     }
+    // Cap the whole component at 255 BYTES (UTF-16 length is not byte
+    // length: ~90 CJK chars + ext can exceed 255 bytes), preserving the
+    // extension and re-applying trailing/reserved cleanup within budget.
+    if cleaned.len() > 255 {
+        let (stem, ext) = match cleaned.rfind('.') {
+            Some(i) if i > 0 && cleaned.len() - i <= 255 => {
+                (cleaned[..i].to_string(), cleaned[i..].to_string())
+            }
+            _ => (cleaned.clone(), String::new()),
+        };
+        let budget = 255usize.saturating_sub(ext.len());
+        let mut cut = stem.len().min(budget);
+        while cut > 0 && !stem.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut stem2 = stem[..cut].to_string();
+        while stem2.ends_with('.') || stem2.ends_with(' ') {
+            stem2.pop();
+        }
+        if stem2.is_empty() {
+            stem2 = "file".to_string();
+        }
+        cleaned = format!("{stem2}{ext}");
+        if is_windows_reserved_name(&cleaned) {
+            // '_' prefix would overflow again: drop one stem char first.
+            stem2.pop();
+            while stem2.ends_with('.') || stem2.ends_with(' ') {
+                stem2.pop();
+            }
+            if stem2.is_empty() {
+                stem2 = "file".to_string();
+            }
+            cleaned = format!("_{stem2}{ext}");
+        }
+    }
     Some(cleaned)
 }
 
@@ -218,7 +253,8 @@ fn expand_placeholders_single_pass(
         out.push_str(&rest[..open]);
         let after = &rest[open + 1..];
         if let Some(close) = after.find('}') {
-            let token = &after[..close];
+            // Trim like the plan-builder validator ({ Year } expands too).
+            let token = after[..close].trim();
             match token.to_ascii_lowercase().as_str() {
                 "year" => out.push_str(year_str),
                 "month" => out.push_str(month_str),
@@ -316,13 +352,40 @@ pub fn list_or_init_year_categories(
     create_if_missing: bool,
 ) -> Result<Vec<String>> {
     let year_dir = base_root.join(format!("{year:04}"));
+    // Containment: a symlinked (incl. dangling) year/category component must
+    // not redirect listing/creation outside base_root.
+    let ensure_contained = |p: &Path| -> Result<()> {
+        if std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let canon_base =
+                std::fs::canonicalize(base_root).unwrap_or_else(|_| base_root.to_path_buf());
+            match std::fs::canonicalize(p) {
+                Ok(c) if c.starts_with(&canon_base) => Ok(()),
+                Ok(_) => anyhow::bail!(
+                    "Path {} resolves outside the library root; refusing to use it.",
+                    p.display()
+                ),
+                Err(_) => anyhow::bail!(
+                    "Path {} is a dangling symlink; refusing to follow it.",
+                    p.display()
+                ),
+            }
+        } else {
+            Ok(())
+        }
+    };
+    ensure_contained(&year_dir)?;
     if !year_dir.exists() {
         if create_if_missing && !base_root.as_os_str().is_empty() {
             std::fs::create_dir_all(&year_dir)?;
             for cat in default_categories {
                 let c = sanitize_segment(cat);
                 if !c.is_empty() {
-                    std::fs::create_dir_all(year_dir.join(c))?;
+                    let cat_dir = year_dir.join(c);
+                    ensure_contained(&cat_dir)?;
+                    std::fs::create_dir_all(cat_dir)?;
                 }
             }
         } else {

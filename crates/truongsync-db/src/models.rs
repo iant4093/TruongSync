@@ -25,11 +25,17 @@ pub fn normalize_rel_path(path: &str) -> String {
 /// imported, uploaded, or mirrored across drives (while preserving `.xmp` sidecars).
 pub fn is_mac_metadata_path(path: &str) -> bool {
     let norm = normalize_rel_path(path);
-    for seg in norm.split('/') {
+    for seg_raw in norm.split('/') {
+        // Windows DOS normalization strips trailing dots/spaces: a segment
+        // `Thumbs.db.` or `.DS_Store ` resolves to the junk name on Windows
+        // even though Linux/macOS/FAT created it verbatim.
+        let seg = seg_raw.trim_end_matches(['.', ' ']);
         if seg.eq_ignore_ascii_case("__MACOSX")
             || seg.eq_ignore_ascii_case(".DS_Store")
             || seg.starts_with("._")
-            || seg.starts_with(".truongsync_probe_")
+            || seg
+                .get(..18)
+                .is_some_and(|p| p.eq_ignore_ascii_case(".truongsync_probe_"))
             || seg.eq_ignore_ascii_case(".Trash")
             || seg.to_ascii_lowercase().starts_with(".trash-")
             || seg.eq_ignore_ascii_case(".Trashes")
@@ -117,6 +123,9 @@ pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
     for raw in patterns {
         let pat_owned = raw.trim().replace('\\', "/");
         let pat_owned: String = pat_owned.trim_matches('/').nfc().collect();
+        // Segment-normalize like paths (drop empty/`.` segments) so
+        // `./2026/Private`, `2026//Private`, `2026/./Private` match.
+        let pat_owned = normalize_rel_path(&pat_owned);
         let pat = pat_owned.as_str();
         if pat.is_empty() {
             continue;
@@ -137,7 +146,9 @@ pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
                 }
                 prefix.push_str(seg);
             }
-        } else if norm.split('/').any(|seg| wildcard_match_ci(pat, seg)) {
+        } else if norm.split('/').any(|seg| {
+            wildcard_match_ci(pat, seg) || wildcard_match_ci(pat, seg.trim_end_matches(['.', ' ']))
+        }) {
             return true;
         }
     }
@@ -156,13 +167,22 @@ pub struct StoragePaths {
 impl StoragePaths {
     pub fn default_data_dir() -> PathBuf {
         if let Ok(env_dir) = std::env::var("TS_DATA_DIR") {
-            if !env_dir.trim().is_empty() {
-                return PathBuf::from(env_dir);
+            let trimmed = env_dir.trim();
+            let candidate = PathBuf::from(trimmed);
+            // Only an absolute override is honored: a relative value would
+            // resolve against the process CWD, which differs between the
+            // GUI and the headless LaunchAgent helper (split-brain DB).
+            if !trimmed.is_empty() && candidate.is_absolute() {
+                return candidate;
             }
         }
-        dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("TruongSync")
+        if let Some(base) = dirs::data_dir() {
+            return base.join("TruongSync");
+        }
+        if let Some(home) = dirs::home_dir() {
+            return home.join(".truongsync-data");
+        }
+        std::env::temp_dir().join("TruongSync")
     }
 
     pub fn from_data_dir(data_dir: PathBuf) -> Self {
@@ -197,6 +217,9 @@ pub struct AppSettings {
     pub raw_extensions: Vec<String>,
     pub jpeg_extensions: Vec<String>,
     pub video_extensions: Vec<String>,
+    // Missing field (partial/legacy blob) defaults to SAFE "copy"; only a
+    // genuinely new install (no settings row) gets Default's "move".
+    #[serde(default = "default_transfer_mode_copy")]
     pub transfer_mode: String,
     pub import_threads: usize,
     pub deep_verify_move: bool,
@@ -219,15 +242,23 @@ pub struct AppSettings {
     pub backup_exclude_patterns: Vec<String>,
 }
 
+fn default_transfer_mode_copy() -> String {
+    "copy".to_string()
+}
+
 impl AppSettings {
     /// Normalizes values that must never fall through to unsafe behavior when
     /// settings JSON is corrupt, hand-edited, or version-skewed:
     /// - `transfer_mode`: only the exact (trimmed, case-insensitive) `"move"` stays
     ///   move; everything else (including garbage/empty) becomes the safe `"copy"`.
     /// - Extension lists: trim, strip a leading `.`, lowercase, drop empties/dupes.
-    /// - Empty/all-blank backup exclusions restore the catalog-protecting defaults
-    ///   so mutable editor catalogs can never be unprotected by accident.
-    /// - Thread count and stale-warning days are clamped to sane ranges.
+    /// - Blank folder template / date format / type-folder names restore
+    ///   defaults (blanks would land imports in the library root or co-mingle
+    ///   RAW/JPEG/VID in the shoot root).
+    /// - Backup exclusions: a PRESENT list is respected verbatim (including
+    ///   an explicit empty list — the user cleared it deliberately); only a
+    ///   MISSING field gets catalog-protecting defaults via serde.
+    /// - Thread count, stale-warning days, and bandwidth are clamped sane.
     pub fn sanitized(mut self) -> Self {
         let mode = self.transfer_mode.trim().to_ascii_lowercase();
         self.transfer_mode = if mode == "move" {
@@ -249,13 +280,41 @@ impl AppSettings {
         norm_exts(&mut self.raw_extensions);
         norm_exts(&mut self.jpeg_extensions);
         norm_exts(&mut self.video_extensions);
-        if self
-            .backup_exclude_patterns
-            .iter()
-            .all(|p| p.trim().is_empty())
+        // Blank required naming fields (hand-corrupt JSON) restore defaults.
         {
-            self.backup_exclude_patterns = default_backup_exclude_patterns();
+            let defaults = AppSettings::default();
+            if self.folder_template.trim().is_empty() {
+                self.folder_template = defaults.folder_template;
+            } else {
+                self.folder_template = self.folder_template.trim().to_string();
+            }
+            if self.date_format.trim().is_empty() {
+                self.date_format = defaults.date_format;
+            } else {
+                self.date_format = self.date_format.trim().to_string();
+            }
+            if self.raw_folder_name.trim().is_empty() {
+                self.raw_folder_name = defaults.raw_folder_name;
+            } else {
+                self.raw_folder_name = self.raw_folder_name.trim().to_string();
+            }
+            if self.jpeg_folder_name.trim().is_empty() {
+                self.jpeg_folder_name = defaults.jpeg_folder_name;
+            } else {
+                self.jpeg_folder_name = self.jpeg_folder_name.trim().to_string();
+            }
+            if self.video_folder_name.trim().is_empty() {
+                self.video_folder_name = defaults.video_folder_name;
+            } else {
+                self.video_folder_name = self.video_folder_name.trim().to_string();
+            }
         }
+        // Bandwidth: finite values clamped to a sane ceiling so absurd
+        // hand-edits cannot saturate downstream byte-rate conversions.
+        self.bandwidth_limit_mbps = match self.bandwidth_limit_mbps {
+            Some(v) if v.is_finite() && v >= 0.0 => Some(v.min(10_000.0)),
+            _ => None,
+        };
         if self.import_threads == 0 {
             self.import_threads = 8;
         }
@@ -485,15 +544,27 @@ fn normalize_abs_for_prefix(p: &Path) -> String {
 /// macOS `/var` -> `/private/var` symlinks, Windows `\\?\` verbatim prefixes & drive-letter casing,
 /// and non-ASCII UTF-8 paths without ever panicking on byte boundaries.
 pub fn relative_normalized(root: &Path, full_path: &Path) -> Option<String> {
+    // Empty root contains nothing (strip_prefix("") would claim every path).
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    // A relative result escaping via `..` is NOT containment.
+    let checked = |rel: String| -> Option<String> {
+        if rel.split('/').any(|seg| seg == "..") {
+            None
+        } else {
+            Some(rel)
+        }
+    };
     if let Ok(rel) = full_path.strip_prefix(root) {
-        return Some(normalize_rel_path(&rel.to_string_lossy()));
+        return checked(normalize_rel_path(&rel.to_string_lossy()));
     }
     if let (Ok(c_root), Ok(c_full)) = (
         std::fs::canonicalize(root),
         std::fs::canonicalize(full_path),
     ) {
         if let Ok(rel) = c_full.strip_prefix(&c_root) {
-            return Some(normalize_rel_path(&rel.to_string_lossy()));
+            return checked(normalize_rel_path(&rel.to_string_lossy()));
         }
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -514,7 +585,7 @@ pub fn relative_normalized(root: &Path, full_path: &Path) -> Option<String> {
             && f.as_bytes().get(r_trim.len()) == Some(&b'/')
             && f.as_bytes()[..r_trim.len()].eq_ignore_ascii_case(r_trim.as_bytes())
         {
-            return Some(normalize_rel_path(&f[r_trim.len() + 1..]));
+            return checked(normalize_rel_path(&f[r_trim.len() + 1..]));
         }
     }
     None

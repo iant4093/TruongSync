@@ -12,7 +12,11 @@ use tauri::{
 /// fullscreen close) avoid re-hiding a window the user just reopened.
 pub static WINDOW_SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Serializes bump+show (here) against check+hide (deferred-hide thread).
+pub static WINDOW_VISIBILITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn show_main_window(app: &AppHandle) {
+    let _lk = WINDOW_VISIBILITY_LOCK.lock();
     WINDOW_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     {
@@ -60,7 +64,7 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             "import" => {
                 if app
                     .try_state::<crate::commands::AppState>()
-                    .is_some_and(|st| st.is_quiescing())
+                    .is_some_and(|st| st.is_quiescing() || st.is_update_running())
                 {
                     return;
                 }
@@ -70,7 +74,7 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             "sync_cloud" => {
                 if app
                     .try_state::<crate::commands::AppState>()
-                    .is_some_and(|st| st.is_quiescing())
+                    .is_some_and(|st| st.is_quiescing() || st.is_update_running())
                 {
                     return;
                 }
@@ -86,12 +90,11 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                     app.exit(0);
                     return;
                 };
-                if state.is_update_running() {
+                // Atomic claim vs update (same lock as quit_app_cmd); set
+                // synchronously so no new jobs start in the drain gap.
+                if !state.claim_shutdown() {
                     return;
                 }
-                // Set the shutdown flag synchronously so no new jobs can start
-                // in the gap before the wait thread runs.
-                state.begin_shutdown();
                 let app_quit = app.clone();
                 std::thread::spawn(move || {
                     if let Some(state) = app_quit.try_state::<crate::commands::AppState>() {
@@ -100,6 +103,12 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                             tracing::warn!(
                                 "tray quit: some jobs did not stop within 2s; exiting anyway"
                             );
+                        }
+                        // An update that started during the drain wins:
+                        // abandon the exit instead of killing the installer.
+                        if state.is_update_running() {
+                            tracing::warn!("tray quit: update started during drain; aborting quit");
+                            return;
                         }
                     }
                     app_quit.exit(0);

@@ -18,9 +18,7 @@
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-dialog": "^2.8.4",
-    "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-shell": "^2.6.0",
-    "@tauri-apps/plugin-updater": "^2.14.1",
     "lucide-react": "^1.76.0",
     "maplibre-gl": "^6.19.0",
     "react": "^19.3.1",
@@ -41,6 +39,6 @@
     "vitest": "^5.1.1"
   },
   "engines": {
-    "node": ">=22.12.0"
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
   }
 }

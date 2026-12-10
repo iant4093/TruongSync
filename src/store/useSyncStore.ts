@@ -33,6 +33,7 @@ interface SyncStore {
   activeJobs: Record<string, JobProgressEvent>;
   activeProgress: JobProgressEvent | null;
   pendingAutoImportPath: string | null;
+  cardScanning: boolean;
   inspectorJobId: string | null;
   checkingUpdates: boolean;
   updateStatus: UpdateFeedStatus | null;
@@ -42,6 +43,7 @@ interface SyncStore {
   setActiveNav: (tab: NavTab) => void;
   setActiveProgress: (p: JobProgressEvent | null) => void;
   setPendingAutoImportPath: (path: string | null) => void;
+  setCardScanning: (v: boolean) => void;
   setInspectorJobId: (id: string | null) => void;
 
   init: () => Promise<void>;
@@ -58,7 +60,6 @@ interface SyncStore {
   installUpdate: () => Promise<void>;
 }
 
-let listenersAttached = false;
 let liveAutoImportSeen = false;
 let initInFlight: Promise<void> | null = null;
 let volumesSeq = 0;
@@ -66,6 +67,22 @@ let toolsSeq = 0;
 let profilesSeq = 0;
 let jobsSeq = 0;
 let settingsSeq = 0;
+// Per-listener attach slots (unlisten fns retained): a partially failed
+// attach retries ONLY the rejected listeners on the next init() instead of
+// discarding fulfilled ones or duplicating everything.
+let listenerSlots: Array<(() => void) | null> = [];
+// Per-slice load completion: init() retries only slices that never loaded
+// instead of latching `bootstrapped` on settings alone.
+let settingsLoaded = false;
+let profilesLoaded = false;
+let jobsLoaded = false;
+let toolsLoaded = false;
+let volumesLoaded = false;
+// Battery events arriving before bootstrap info merges over the snapshot.
+let pendingBattery: boolean | null = null;
+let pendingBatteryUnknown = false;
+// Monotonic token invalidating an in-flight update check once install starts.
+let updateCheckSeq = 0;
 
 function latestProgress(map: Record<string, JobProgressEvent>): JobProgressEvent | null {
   const vals = Object.values(map);
@@ -88,6 +105,7 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
   activeJobs: {},
   activeProgress: null,
   pendingAutoImportPath: null,
+  cardScanning: false,
   inspectorJobId: null,
   checkingUpdates: false,
   updateStatus: null,
@@ -111,6 +129,7 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       return { activeJobs: next, activeProgress: p };
     }),
   setPendingAutoImportPath: (path) => set({ pendingAutoImportPath: path }),
+  setCardScanning: (v) => set({ cardScanning: v }),
   setInspectorJobId: (id) => set({ inspectorJobId: id }),
 
   init: async () => {
@@ -118,14 +137,26 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       set({ bootstrapped: true, toolsChecked: true });
       return;
     }
-    if (get().bootstrapped) return;
     if (initInFlight) return initInFlight;
+    const listenersComplete =
+      listenerSlots.length > 0 && listenerSlots.every(Boolean);
+    if (
+      get().bootstrapped &&
+      listenersComplete &&
+      settingsLoaded &&
+      profilesLoaded &&
+      jobsLoaded
+    ) {
+      return;
+    }
 
     initInFlight = (async () => {
-      // Attach and await event listeners FIRST so bootstrap IPC never races or drops live SD/update events
-      if (!listenersAttached) {
-        const listenResults = await Promise.allSettled([
-          listen<JobProgressEvent>('job-progress', (ev) => {
+      // Attach and await event listeners FIRST so bootstrap IPC never races or drops live SD/update events.
+      // Per-slot tracking: fulfilled listeners are retained, only rejected
+      // ones retry on a later init().
+      {
+        const listenerDefs: Array<() => Promise<() => void>> = [
+          () => listen<JobProgressEvent>('job-progress', (ev) => {
             set((state) => {
               const next = { ...state.activeJobs };
               delete next[ev.payload.job_id];
@@ -133,28 +164,28 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
               return { activeJobs: next, activeProgress: ev.payload };
             });
           }),
-          listen<DetectedVolume[]>('volumes-changed', (ev) => {
+          () => listen<DetectedVolume[]>('volumes-changed', (ev) => {
             volumesSeq += 1;
             set({ volumes: ev.payload });
           }),
-          listen<NavTab>('navigate-tab', (ev) => {
+          () => listen<NavTab>('navigate-tab', (ev) => {
             get().setActiveNav(ev.payload);
           }),
-          listen<DetectedVolume>('auto-import-volume', (ev) => {
+          () => listen<DetectedVolume>('auto-import-volume', (ev) => {
             liveAutoImportSeen = true;
             get().setActiveNav('import');
             set({ pendingAutoImportPath: ev.payload.mount_path });
             notifyInfo(`SD card detected: ${ev.payload.label}`);
           }),
-          listen<string>('auto-import-volume-path', (ev) => {
+          () => listen<string>('auto-import-volume-path', (ev) => {
             liveAutoImportSeen = true;
             get().setActiveNav('import');
             set({ pendingAutoImportPath: ev.payload });
           }),
-          listen<{ profile_name: string; volume_label: string }>('backup-drive-connected', (ev) => {
+          () => listen<{ profile_name: string; volume_label: string }>('backup-drive-connected', (ev) => {
             notifyInfo(`Backup drive connected: ${ev.payload.volume_label} (${ev.payload.profile_name})`);
           }),
-          listen<{
+          () => listen<{
             files_transferred: number;
             files_skipped: number;
             is_move: boolean;
@@ -166,10 +197,10 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
               `SD card import complete (${files_transferred} file${files_transferred === 1 ? '' : 's'} ${verb}). Starting ${next_stage}…`,
             );
           }),
-          listen('profiles-updated', () => {
+          () => listen('profiles-updated', () => {
             void get().refreshProfiles();
           }),
-          listen<string | null>('jobs-updated', (ev) => {
+          () => listen<string | null>('jobs-updated', (ev) => {
             set((state) => {
               const finishedId = ev.payload;
               if (finishedId && state.activeJobs[finishedId]) {
@@ -186,28 +217,45 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
             });
             void get().refreshJobs();
           }),
-          listen<boolean>('battery-changed', (ev) => {
+          () => listen<boolean>('battery-changed', (ev) => {
+            pendingBattery = ev.payload;
+            pendingBatteryUnknown = false;
             set((state) =>
               state.bootstrap
                 ? { bootstrap: { ...state.bootstrap, on_battery: ev.payload } }
                 : state,
             );
           }),
-          listen<UpdateDownloadProgress>('desktop-update-progress', (ev) => {
+          () => listen('battery-state-unknown', () => {
+            pendingBatteryUnknown = true;
+            pendingBattery = null;
+            set((state) =>
+              state.bootstrap
+                ? { bootstrap: { ...state.bootstrap, on_battery: null } }
+                : state,
+            );
+          }),
+          () => listen<UpdateDownloadProgress>('desktop-update-progress', (ev) => {
             set({ updateProgress: ev.payload });
           }),
-        ]);
-        const failedListeners = listenResults.filter(
-          (r) => r.status === 'rejected',
-        ).length;
-        if (failedListeners === 0) {
-          listenersAttached = true;
-        } else {
-          listenersAttached = false;
-          notifyError(
-            new Error(`${failedListeners} background listener(s) failed to start; live updates may be missing`),
-            'Startup listeners failed',
-          );
+        ];
+        if (listenerSlots.length !== listenerDefs.length) {
+          listenerSlots = listenerDefs.map((_, i) => listenerSlots[i] ?? null);
+        }
+        const missingIdx = listenerDefs.map((_, i) => i).filter((i) => !listenerSlots[i]);
+        if (missingIdx.length > 0) {
+          const results = await Promise.allSettled(missingIdx.map((i) => listenerDefs[i]()));
+          let failed = 0;
+          results.forEach((r, k) => {
+            if (r.status === 'fulfilled') listenerSlots[missingIdx[k]] = r.value;
+            else failed += 1;
+          });
+          if (failed > 0) {
+            notifyError(
+              new Error(`${failed} background listener(s) failed to start; live updates may be missing`),
+              'Startup listeners failed',
+            );
+          }
         }
       }
 
@@ -215,10 +263,13 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       // WITHOUT blocking first paint on fast SQLite queries, guarded by monotonic sequence IDs
       // so stale startup responses never overwrite newer live events or manual refreshes.
       const initToolsSeq = ++toolsSeq;
-      const toolsPromise = api
+      const toolsPromise = toolsLoaded
+        ? Promise.resolve()
+        : api
         .checkTools()
         .then((tools) => {
           if (initToolsSeq === toolsSeq) {
+            toolsLoaded = true;
             set({ tools, toolsChecked: true, toolsError: null });
           }
         })
@@ -231,17 +282,19 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
           }
         });
       const initVolumesSeq = ++volumesSeq;
-      const volumesPromise = api
+      const volumesPromise = volumesLoaded
+        ? Promise.resolve()
+        : api
         .listVolumes()
         .then((volumes) => {
           if (initVolumesSeq === volumesSeq) {
+            volumesLoaded = true;
             set({ volumes });
           }
         })
         .catch((err) => {
-          if (initVolumesSeq === volumesSeq) {
-            volumesSeq = initVolumesSeq - 1;
-          }
+          // Never roll the seq back: a predecessor response must not become
+          // "latest" again and overwrite newer state.
           notifyError(err, 'Failed to list drives');
         });
 
@@ -265,17 +318,36 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       const patch: Partial<SyncStore> = {
         bootstrapped: fastResults[1].status === 'fulfilled',
       };
-      if (fastResults[0].status === 'fulfilled') patch.bootstrap = fastResults[0].value;
+      if (fastResults[0].status === 'fulfilled') {
+        patch.bootstrap = fastResults[0].value;
+        // Merge any battery event that arrived before bootstrap landed.
+        if (pendingBatteryUnknown) {
+          patch.bootstrap = { ...patch.bootstrap, on_battery: null };
+        } else if (pendingBattery !== null) {
+          patch.bootstrap = { ...patch.bootstrap, on_battery: pendingBattery };
+        }
+        pendingBattery = null;
+        pendingBatteryUnknown = false;
+      }
       if (fastResults[1].status === 'fulfilled' && initSettingsSeq === settingsSeq) {
         patch.settings = fastResults[1].value;
+        settingsLoaded = true;
       }
       if (initProfilesSeq === profilesSeq) {
         if (fastResults[2].status === 'fulfilled') patch.presets = fastResults[2].value;
         if (fastResults[3].status === 'fulfilled') patch.cloudProfiles = fastResults[3].value;
         if (fastResults[4].status === 'fulfilled') patch.externalProfiles = fastResults[4].value;
+        if (
+          fastResults[2].status === 'fulfilled' &&
+          fastResults[3].status === 'fulfilled' &&
+          fastResults[4].status === 'fulfilled'
+        ) {
+          profilesLoaded = true;
+        }
       }
       if (fastResults[5].status === 'fulfilled' && initJobsSeq === jobsSeq) {
         patch.jobs = fastResults[5].value;
+        jobsLoaded = true;
       }
 
       set((state) => ({
@@ -308,7 +380,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       }
       return false;
     } catch {
-      if (seq === volumesSeq) volumesSeq = seq - 1;
       return false;
     }
   },
@@ -327,7 +398,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       extRes.status === 'rejected' &&
       presetRes.status === 'rejected';
     if (allFailed) {
-      profilesSeq = seq - 1;
       notifyError(new Error('Failed to load profiles'), 'Refresh failed');
       return null;
     }
@@ -347,6 +417,9 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
   refreshJobs: async () => {
     if (!isTauri()) return false;
     const seq = ++jobsSeq;
+    // Snapshot keys BEFORE the await: progress for jobs created after this
+    // snapshot must never be pruned as "orphans" by this stale response.
+    const snapshotKeys = new Set(Object.keys(get().activeJobs));
     try {
       const jobs = await api.listJobs(100);
       if (seq !== jobsSeq) return false;
@@ -361,7 +434,10 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
         const nextActive = { ...state.activeJobs };
         for (const id of Object.keys(nextActive)) {
           const orphaned =
-            jobs.length < 100 && !runningIds.has(id) && !id.startsWith('bg-');
+            snapshotKeys.has(id) &&
+            jobs.length < 100 &&
+            !runningIds.has(id) &&
+            !id.startsWith('bg-');
           if (finishedIds.has(id) || orphaned) {
             delete nextActive[id];
             pruned = true;
@@ -374,7 +450,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       });
       return true;
     } catch (err) {
-      if (seq === jobsSeq) jobsSeq = seq - 1;
       notifyError(err, 'Failed to refresh job history');
       return false;
     }
@@ -386,13 +461,13 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
     try {
       const tools = await api.checkTools();
       if (seq === toolsSeq) {
+        toolsLoaded = true;
         set({ tools, toolsChecked: true, toolsError: null });
         return true;
       }
       return false;
     } catch (err) {
       if (seq === toolsSeq) {
-        toolsSeq = seq - 1;
         set({
           toolsChecked: true,
           toolsError: err instanceof Error ? err.message : String(err),
@@ -417,7 +492,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       }
       return false;
     } catch (err) {
-      if (seq === settingsSeq) settingsSeq = seq - 1;
       notifyError(err, 'Failed to reload settings');
       return false;
     }
@@ -429,9 +503,12 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       return;
     }
     if (get().checkingUpdates || get().installingUpdate) return;
+    const token = ++updateCheckSeq;
     set({ checkingUpdates: true });
     try {
       const status = await api.checkUpdateFeed();
+      // Discard if an install started while the check was in flight.
+      if (token !== updateCheckSeq || get().installingUpdate) return;
       set({ updateStatus: status });
       if (status.available && status.version) {
         notifySuccess(`Signed update v${status.version} is ready to install.`);
@@ -449,7 +526,8 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
 
   installUpdate: async () => {
     const st = get();
-    if (!st.updateStatus?.available || st.installingUpdate) return;
+    if (!st.updateStatus?.available || st.installingUpdate || st.checkingUpdates) return;
+    updateCheckSeq += 1; // invalidate any in-flight check result
     set({
       installingUpdate: true,
       updateProgress: { downloaded: 0, total: null, finished: false },

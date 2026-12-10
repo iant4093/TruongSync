@@ -72,6 +72,10 @@ export const ActivityView: React.FC = () => {
     try {
       const ok = await api.cancelActiveJob(jobId);
       if (!ok) {
+        // No live token for this id (zombie row from a previous session, or
+        // it just finished): refresh so a phantom "running" row clears
+        // instead of persisting misleadingly for the whole session.
+        await refreshJobs();
         notifyError(
           new Error('No matching running job could be cancelled (it may have just finished).'),
           'Cancel failed',
@@ -198,6 +202,9 @@ export const ActivityView: React.FC = () => {
                 }}
                 onClick={() => setInspectorJobId(j.id)}
                 onKeyDown={(e) => {
+                  // Nested buttons (Cancel) handle their own keys: Enter/
+                  // Space on them must not bubble into "open details".
+                  if ((e.target as HTMLElement).closest('button')) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     setInspectorJobId(j.id);

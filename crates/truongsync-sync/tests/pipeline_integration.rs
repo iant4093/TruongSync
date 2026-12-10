@@ -4,17 +4,62 @@ use truongsync_db::models::{AppSettings, ExternalProfile, ManifestEntry};
 use truongsync_db::DbHandle;
 use truongsync_geo::exiftool::{check_exiftool, write_geotags_batch, ToolAvailability};
 
+fn in_ci() -> bool {
+    // Truthy values only: CI=false/0 (act/Docker/local) must not hard-fail.
+    matches!(
+        std::env::var("CI")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "true" | "1" | "yes"
+    )
+}
+
+fn staged_sidecar(kind: &str) -> Option<std::path::PathBuf> {
+    let bin = if kind == "rclone" {
+        if cfg!(windows) {
+            "rclone.exe"
+        } else {
+            "rclone"
+        }
+    } else if cfg!(windows) {
+        "exiftool.exe"
+    } else {
+        "exiftool"
+    };
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../src-tauri/resources")
+        .join(kind)
+        .join(bin);
+    p.is_file().then_some(p)
+}
+
 /// CI stages real ExifTool/rclone sidecars and exports them on PATH before
 /// `cargo test`, so a missing tool there is a hard failure (never a silent
-/// skip). Locally (no sidecars staged) tests keep their graceful skip.
+/// skip). In CI the STAGED binary is authoritative (a host-installed
+/// Homebrew/system tool must not satisfy the gate). Locally (no sidecars
+/// staged) tests keep their graceful, logged skip. One probe retry absorbs
+/// cold-start timeout flakes under parallel test load.
 fn require_exiftool() -> ToolAvailability {
-    let et = check_exiftool(None);
-    if !et.available && std::env::var_os("CI").is_some() {
-        panic!(
-            "ExifTool is required in CI (sidecars staged + PATH exported before cargo test); check_exiftool reported unavailable"
-        );
+    if in_ci() {
+        if let Some(staged) = staged_sidecar("exiftool") {
+            let et = check_exiftool(Some(&staged.to_string_lossy()));
+            assert!(
+                et.available,
+                "Staged ExifTool must be functional in CI: {}",
+                staged.display()
+            );
+            return et;
+        }
+        panic!("CI requires staged ExifTool under src-tauri/resources/exiftool (fetch-sidecars must run before cargo test)");
     }
-    et
+    let et = check_exiftool(None);
+    if et.available {
+        return et;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    check_exiftool(None)
 }
 use truongsync_geo::gpx::{find_matching_gpx_files, load_gpx_files};
 use truongsync_geo::matcher::{build_geotag_plan, MatchStatus};
@@ -66,6 +111,9 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
     // If exiftool is available on this machine, stamp a known DateTimeOriginal onto IMG_1001.JPG
     // (required in CI — see require_exiftool).
     let et = require_exiftool();
+    if !et.available {
+        eprintln!("SKIP exiftool-dependent assertions in end_to_end test: ExifTool not available on this host (local run only; CI requires the staged sidecar)");
+    }
     if et.available {
         let status = std::process::Command::new(et.path.as_ref().unwrap())
             .args([
@@ -242,6 +290,7 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
 fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
     let et = require_exiftool();
     if !et.available {
+        eprintln!("SKIP geotag_refuses_video test: ExifTool not available on this host (local run only; CI requires the staged sidecar)");
         return;
     }
     let dir = tempdir().unwrap();
@@ -427,7 +476,7 @@ fn round2_utf8_paths_corrupt_cr3_gpx_entities_and_remote_validation() {
 
 #[test]
 fn round2_external_sync_immutability_disconnected_guard_and_backfill() {
-    use truongsync_geo::exiftool::compute_file_md5;
+    use truongsync_ingest::transfer::compute_file_md5;
     use truongsync_sync::external::{sync_external_roots, verify_external_roots};
 
     let dir = tempdir().unwrap();
@@ -560,25 +609,38 @@ fn round2_external_sync_immutability_disconnected_guard_and_backfill() {
 fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
     use truongsync_db::models::CloudProfile;
     use truongsync_sync::cloud::{
-        resolve_rclone_binary, sync_cloud_profile, verify_cloud_profile_cancellable,
+        check_rclone, resolve_rclone_binary, sync_cloud_profile, verify_cloud_profile_cancellable,
     };
 
-    // Use system/bundled rclone if available on this host. CI stages the
-    // sidecar and exports PATH before cargo test, so absence there is a
-    // hard failure rather than a silent skip.
-    let rclone_override = resolve_rclone_binary(None).or_else(|| {
-        let app_bin = std::path::PathBuf::from(
-            "/Applications/TruongSync.app/Contents/Resources/rclone/rclone",
+    // Gate on PROBED availability (not mere file existence): in CI the
+    // STAGED binary is authoritative and must actually run.
+    let rclone_bin: std::path::PathBuf = if in_ci() {
+        let staged = staged_sidecar("rclone").expect(
+            "CI requires staged rclone under src-tauri/resources/rclone (fetch-sidecars must run before cargo test)",
         );
-        app_bin.is_file().then_some(app_bin)
-    });
-    let Some(rclone_bin) = rclone_override else {
+        let avail = check_rclone(Some(&staged.to_string_lossy()));
         assert!(
-            std::env::var_os("CI").is_none(),
-            "rclone is required in CI (sidecars staged + PATH exported before cargo test)"
+            avail.available,
+            "Staged rclone must be functional in CI: {}",
+            staged.display()
         );
-        eprintln!("Skipping rclone cross-path duplicate integration test: rclone not installed");
-        return;
+        std::path::PathBuf::from(
+            avail
+                .path
+                .unwrap_or_else(|| staged.to_string_lossy().into_owned()),
+        )
+    } else {
+        let found = resolve_rclone_binary(None).or_else(|| {
+            let app_bin = std::path::PathBuf::from(
+                "/Applications/TruongSync.app/Contents/Resources/rclone/rclone",
+            );
+            app_bin.is_file().then_some(app_bin)
+        });
+        let Some(bin) = found else {
+            eprintln!("SKIP rclone cross-path duplicate integration test: rclone not available probed on this host (local run only; CI requires the staged sidecar)");
+            return;
+        };
+        bin
     };
 
     let dir = tempdir().unwrap();

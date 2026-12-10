@@ -10,10 +10,11 @@ use truongsync_db::DbHandle;
 
 const AUTOSTART_ARG: &str = "--autostart";
 
-/// Volume from a second-instance launch that arrived before `AppState` was
-/// managed (plugin init precedes setup); consumed by `setup_app`.
-static PENDING_SECOND_INSTANCE_VOLUME: std::sync::Mutex<Option<String>> =
-    std::sync::Mutex::new(None);
+/// Volumes from second-instance launches that arrived before `AppState` was
+/// managed (plugin init precedes setup); consumed by `setup_app`. A queue,
+/// not a single slot: two rapid launches (two cards) must not lose the first.
+static PENDING_SECOND_INSTANCE_VOLUME: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
 
 fn arg_strings() -> Vec<String> {
     std::env::args_os()
@@ -58,13 +59,24 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let state = commands::AppState::new(db, paths, initial_vol);
     app.manage(state);
-    if let Some(vol) = PENDING_SECOND_INSTANCE_VOLUME
+    // Drain pre-manage second-instance volumes queue. The first becomes the
+    // initial slot; extras are emitted after the window exists (frontend
+    // queues them behind any running import). Suppressed entirely when the
+    // post-update marker is present (stale-arg replay guard).
+    let queued_vols: Vec<String> = PENDING_SECOND_INSTANCE_VOLUME
         .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
-    {
-        app.state::<commands::AppState>()
-            .set_initial_import_volume_if_unbootstrapped(vol);
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default();
+    let mut extra_vols: Vec<String> = Vec::new();
+    if !post_update_relaunch {
+        for (i, vol) in queued_vols.into_iter().enumerate() {
+            if i == 0 {
+                app.state::<commands::AppState>()
+                    .set_initial_import_volume_if_unbootstrapped(vol);
+            } else {
+                extra_vols.push(vol);
+            }
+        }
     }
 
     let autostart_launch = !post_update_relaunch && cli_args.iter().any(|arg| arg == AUTOSTART_ARG);
@@ -89,6 +101,14 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .traffic_light_position(tauri::LogicalPosition::new(20.0, 18.0));
 
     let window = builder.build()?;
+    // Consume the one-shot post-update marker right after the window exists
+    // (failed-build guard preserved above): leaving it until end-of-setup
+    // let a second instance arriving mid-setup see the marker and drop its
+    // volume (or vice versa) depending on a 100ms race.
+    let _ = std::fs::remove_file(&post_update_marker);
+    for vol in &extra_vols {
+        let _ = app.handle().emit("auto-import-volume-path", vol);
+    }
     let main_win = window.clone();
     // Hide-to-tray on close is only safe when a tray icon actually exists;
     // set after tray setup below (before any user close can happen).
@@ -104,14 +124,20 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             api.prevent_close();
             #[cfg(target_os = "macos")]
             if main_win.is_fullscreen().unwrap_or(false) {
-                let _ = main_win.set_fullscreen(false);
-                // Wait briefly for macOS fullscreen Space exit transition
-                // before hiding — unless the user reopened meanwhile.
+                // Capture BEFORE leaving fullscreen: a show between
+                // set_fullscreen and the load would be included in the
+                // generation and then hidden anyway.
                 let win_later = main_win.clone();
                 let show_gen =
                     tray::WINDOW_SHOW_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = main_win.set_fullscreen(false);
+                // Wait briefly for macOS fullscreen Space exit transition
+                // before hiding — unless the user reopened meanwhile.
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(650));
+                    // Serialize check+hide against show_main_window's
+                    // bump+show under one lock (no check-then-act gap).
+                    let _lk = tray::WINDOW_VISIBILITY_LOCK.lock();
                     if tray::WINDOW_SHOW_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
                         == show_gen
                     {
@@ -140,9 +166,6 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     watcher::start_volume_watcher(app.handle().clone());
     watcher::start_background_scheduler(app.handle().clone());
 
-    // Setup succeeded: consume the one-shot post-update marker now.
-    let _ = std::fs::remove_file(&post_update_marker);
-
     Ok(())
 }
 
@@ -152,11 +175,11 @@ pub fn run() {
     // If a new SD card arrived, launch the main app bundle via `--import-volume` and exit immediately
     // so the LaunchAgent never owns the GUI process (and warm handoff uses `--import-volume`).
     if arg_strings().iter().any(|a| a == "--check-mounts") {
-        let new_mounts = auto_launch::check_new_sd_card_for_launch_agent();
-        let mut launched: Vec<String> = Vec::new();
-        for mount in &new_mounts {
+        let new_pairs = auto_launch::check_new_sd_card_for_launch_agent();
+        let mut launched: Vec<(String, String)> = Vec::new();
+        for (mount, uuid) in &new_pairs {
             if auto_launch::launch_gui_for_volume(mount) {
-                launched.push(mount.clone());
+                launched.push((mount.clone(), uuid.clone()));
             }
         }
         auto_launch::record_launch_agent_seen(&launched);
@@ -170,12 +193,23 @@ pub fn run() {
             // Arrived before AppState is managed (plugin init precedes
             // setup): stash the volume for setup_app to consume.
             let Some(st) = app.try_state::<commands::AppState>() else {
+                // Same post-update marker gate as the managed path: never
+                // stash a volume for replay while the marker is present.
+                if post_update_marker_path().exists() {
+                    return;
+                }
                 if let Some(pos) = args.iter().position(|a| a == "--import-volume") {
                     if let Some(vol_raw) = args.get(pos + 1) {
                         let vol = auto_launch::normalize_import_volume_arg(vol_raw);
                         if !vol.is_empty() {
                             if let Ok(mut slot) = PENDING_SECOND_INSTANCE_VOLUME.lock() {
-                                *slot = Some(vol);
+                                if slot.len() >= 8 {
+                                    tracing::warn!(
+                                        "second-instance volume queue full; dropping oldest pending volume"
+                                    );
+                                    slot.pop_front();
+                                }
+                                slot.push_back(vol);
                             }
                         }
                     }
@@ -201,8 +235,11 @@ pub fn run() {
                     if !vol.is_empty() {
                         st.set_initial_import_volume_if_unbootstrapped(vol.clone());
                         if st.is_import_running() {
-                            // Queue silently: no focus/tab yank mid-import;
-                            // the slot is picked up when the import finishes.
+                            // Frontend queues pendingAutoImportPath and runs it
+                            // when the current import finishes: emit without
+                            // the focus/tab yank (one-shot bootstrap slot would
+                            // no-op here and lose the card entirely).
+                            let _ = app.emit("auto-import-volume-path", vol);
                             return;
                         }
                         tray::show_main_window(app);
@@ -222,7 +259,6 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![AUTOSTART_ARG]),
         ))
-        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
@@ -286,6 +322,16 @@ pub fn run() {
         {
             if !has_visible_windows {
                 tray::show_main_window(app_handle);
+            }
+        }
+        // Native Cmd+Q / OS quit must not bypass the update exclusion:
+        // refuse the exit while an update install owns the bundle swap.
+        if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+            if app_handle
+                .try_state::<commands::AppState>()
+                .is_some_and(|st| st.is_update_running())
+            {
+                api.prevent_exit();
             }
         }
         if let tauri::RunEvent::Exit = &event {

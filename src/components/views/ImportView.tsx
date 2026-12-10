@@ -17,6 +17,7 @@ import { notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type {
   CardScanResult,
+  ExternalProfile,
   ImportPlanItem,
   ImportPreset,
   PipelineSummary,
@@ -125,11 +126,20 @@ export const ImportView: React.FC = () => {
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
   const refreshJobs = useSyncStore((s) => s.refreshJobs);
   const refreshSettings = useSyncStore((s) => s.refreshSettings);
+  const setCardScanning = useSyncStore((s) => s.setCardScanning);
 
   const hydratedPresetIdRef = useRef<string | null>(null);
   const prevPresetRef = useRef<ImportPreset | null>(null);
   const scanSeqRef = useRef(0);
   const sourceRootRef = useRef('');
+  // Last SUCCESSFULLY scanned source: preserved rows (names/exclusions) are
+  // reused only for this path. Cancel/error clears the live sourceRoot but
+  // must not clear this — otherwise the next scan of the same card resets
+  // preserved rows and re-includes excluded dates.
+  const lastGoodSourceRef = useRef('');
+  // Identity (mount+uuid) of the currently scanned volume, for disappearance
+  // invalidation when the card is removed/replaced at the same path.
+  const scannedVolumeKeyRef = useRef<{ mount: string; uuid: string } | null>(null);
   const planPreviewSeqRef = useRef(0);
 
   const defaultPreset = presets[0];
@@ -193,6 +203,18 @@ export const ImportView: React.FC = () => {
   const [running, setRunning] = useState(false);
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
   const [lastSummary, setLastSummary] = useState<PipelineSummary | null>(null);
+  const [lastExpectedTotal, setLastExpectedTotal] = useState(0);
+
+  // An external profile only auto-selects when its drive is actually
+  // connected right now (disconnected profiles just add a stage error).
+  const externalConnected = (e: ExternalProfile): boolean => {
+    const u = e.volume_uuid.trim();
+    if (u) {
+      return volumes.some((v) => v.volume_uuid.toLowerCase() === u.toLowerCase());
+    }
+    const label = e.volume_label.trim().toLowerCase();
+    return label !== '' && volumes.some((v) => v.label.toLowerCase() === label);
+  };
 
   // Hydrate form fields when preset selection changes OR apply per-field diffs when the
   // selected preset's saved defaults change (e.g. edited in SettingsView), without clobbering
@@ -205,6 +227,10 @@ export const ImportView: React.FC = () => {
     const prev = prevPresetRef.current;
 
     if (presetSwitched) {
+      // Don't latch hydration until settings (and with it the profile
+      // slices loaded in the same batch) are present — otherwise selections
+      // seed from empty arrays and never repopulate.
+      if (!settings) return;
       hydratedPresetIdRef.current = p.id;
       prevPresetRef.current = p;
       setDestRoot((cur) => cur || p.root_path || settings?.default_import_root || '');
@@ -221,7 +247,7 @@ export const ImportView: React.FC = () => {
       );
       setSelectedExternalIds(
         p.auto_external_sync
-          ? externalProfiles.filter((e) => e.enabled).map((e) => e.id)
+          ? externalProfiles.filter((e) => e.enabled && externalConnected(e)).map((e) => e.id)
           : [],
       );
     } else if (prev && !running) {
@@ -247,7 +273,7 @@ export const ImportView: React.FC = () => {
       if (prev.auto_external_sync !== p.auto_external_sync) {
         setSelectedExternalIds(
           p.auto_external_sync
-            ? externalProfiles.filter((e) => e.enabled).map((e) => e.id)
+            ? externalProfiles.filter((e) => e.enabled && externalConnected(e)).map((e) => e.id)
             : [],
         );
       }
@@ -255,7 +281,7 @@ export const ImportView: React.FC = () => {
   }, [
     presets,
     selectedPresetId,
-    settings?.default_import_root,
+    settings,
     running,
     cloudProfiles,
     externalProfiles,
@@ -272,13 +298,42 @@ export const ImportView: React.FC = () => {
     setSelectedExternalIds((prev) => prev.filter((id) => validExt.has(id)));
   }, [externalProfiles]);
 
-  // Handle auto-open from SD card arrival (defer while an import pipeline is actively running)
+  // Handle auto-open from SD card arrival (defer while an import pipeline is
+  // actively running OR a manual scan is in flight / an eject is underway —
+  // and only clear the pending path once a scan actually starts).
   useEffect(() => {
-    if (!pendingAutoImportPath || running) return;
+    if (!pendingAutoImportPath || running || scanning || ejectingPath) return;
     const path = pendingAutoImportPath;
     setPendingAutoImportPath(null);
     void handleScanSource(path);
-  }, [pendingAutoImportPath, running]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingAutoImportPath, running, scanning, ejectingPath]);
+
+  // Scanned volume disappeared (removed, or replaced by a different card at
+  // the same mount): invalidate scan/preflight/plan/GPX so a stale runnable
+  // state can never import from the replacement card under old assignments.
+  useEffect(() => {
+    const key = scannedVolumeKeyRef.current;
+    if (!key) return;
+    const stillThere = volumes.some(
+      (v) => v.mount_path === key.mount && v.volume_uuid === key.uuid,
+    );
+    if (stillThere) return;
+    scannedVolumeKeyRef.current = null;
+    scanSeqRef.current += 1;
+    planPreviewSeqRef.current += 1;
+    sourceRootRef.current = '';
+    lastGoodSourceRef.current = '';
+    setSourceRoot('');
+    setScan(null);
+    setScanning(false);
+    setCardScanning(false);
+    setPreflight(null);
+    setPlanPreview(null);
+    setGpxFiles([]);
+    setGpxSuggestions([]);
+    setDateAssignments({});
+  }, [volumes, setCardScanning]);
 
   // Load dynamic year categories whenever destRoot, folderDate, or default_categories changes
   useEffect(() => {
@@ -356,10 +411,14 @@ export const ImportView: React.FC = () => {
     };
   }, [scan, destRoot, transferMode, preflightNonce]);
 
-  // Invalidate stale dry-run plan preview whenever destination/naming inputs change
+  // Invalidate stale dry-run plan preview (and the previous run's summary
+  // banner, which describes the OLD inputs) whenever destination/naming
+  // inputs change. The post-run rescan (preserveSummary) does not touch
+  // these deps, so a legitimately preserved summary survives it.
   useEffect(() => {
     planPreviewSeqRef.current += 1;
     setPlanPreview(null);
+    setLastSummary(null);
   }, [
     destRoot,
     folderTemplate,
@@ -381,7 +440,7 @@ export const ImportView: React.FC = () => {
   ) => {
     if (running && !opts?.force) return;
     if (ejectingPath) return;
-    const sameSource = path === sourceRootRef.current;
+    const sameSource = path === lastGoodSourceRef.current;
     const seq = ++scanSeqRef.current;
     planPreviewSeqRef.current += 1;
     if (path !== sourceRoot) {
@@ -392,6 +451,7 @@ export const ImportView: React.FC = () => {
     setSourceRoot(path);
     setScan(null);
     setScanning(true);
+    setCardScanning(true);
     setPlanPreview(null);
     if (!opts?.preserveSummary) {
       setLastSummary(null);
@@ -400,11 +460,22 @@ export const ImportView: React.FC = () => {
       const res = await api.scanCard(path);
       if (scanSeqRef.current !== seq) return;
       setScan(res);
+      lastGoodSourceRef.current = path;
+      const scannedVol = useSyncStore
+        .getState()
+        .volumes.find((v) => v.mount_path === path);
+      scannedVolumeKeyRef.current = scannedVol
+        ? { mount: scannedVol.mount_path, uuid: scannedVol.volume_uuid }
+        : null;
       if (res.date_groups.length > 0) {
         const firstDate = res.date_groups[0].date;
         if (!sameSource) {
           setFolderDate(firstDate);
           setSplitByDate(res.date_groups.length > 1);
+        } else if (res.date_groups.length === 1) {
+          // Collapsed to a single group on rescan: keep folderDate in sync
+          // so single-mode naming never uses a stale first date.
+          setFolderDate(firstDate);
         }
         // Merge by date: preserve existing per-date rows (names, categories,
         // exclusions) for the same source; seed only newly seen dates.
@@ -428,7 +499,9 @@ export const ImportView: React.FC = () => {
         const matches = await api
           .findMatchingGpx(res.earliest_utc, res.latest_utc)
           .catch((err) => {
-            notifyError(err, 'GPS track lookup failed');
+            if (scanSeqRef.current === seq) {
+              notifyError(err, 'GPS track lookup failed');
+            }
             return [];
           });
         if (scanSeqRef.current === seq) {
@@ -459,6 +532,7 @@ export const ImportView: React.FC = () => {
     } finally {
       if (scanSeqRef.current === seq) {
         setScanning(false);
+        setCardScanning(false);
       }
     }
   };
@@ -467,6 +541,7 @@ export const ImportView: React.FC = () => {
     scanSeqRef.current += 1;
     planPreviewSeqRef.current += 1;
     setScanning(false);
+    setCardScanning(false);
     sourceRootRef.current = '';
     setSourceRoot('');
     setScan(null);
@@ -485,6 +560,7 @@ export const ImportView: React.FC = () => {
       if (scanning && sourceRoot === mountPath) {
         scanSeqRef.current += 1;
         setScanning(false);
+        setCardScanning(false);
         await api.cancelActiveJob('card-scan').catch(() => false);
       }
       await api.ejectVolume(mountPath);
@@ -510,6 +586,15 @@ export const ImportView: React.FC = () => {
   };
 
   const buildAssignments = (): ShootAssignment[] => {
+    // A sole preserved date row explicitly excluded must stay excluded even
+    // after a multi→single collapse (no assignment at all).
+    if (
+      scan &&
+      scan.date_groups.length === 1 &&
+      dateAssignments[scan.date_groups[0].date]?.included === false
+    ) {
+      return [];
+    }
     if (!splitByDate || !scan || scan.date_groups.length <= 1) {
       return [
         {
@@ -713,13 +798,14 @@ export const ImportView: React.FC = () => {
         convert_coolpix_raw_to_dng: convertCoolpixToDng,
       });
       setLastSummary(summary);
+      setLastExpectedTotal(expectedTotal);
       const stageErrs = summary.stage_errors ?? 0;
       const accounted =
         summary.import.files_moved +
         summary.import.files_skipped +
         summary.import.files_failed;
-      const planShort =
-        expectedTotal > 0 && summary.import.files_total < expectedTotal;
+      const planMismatch =
+        expectedTotal > 0 && summary.import.files_total !== expectedTotal;
       if (summary.cancelled) {
         notifyInfo(
           `Import cancelled (${summary.import.files_moved} transferred, ${summary.import.files_skipped} skipped, ${summary.import.files_failed} failed before cancellation).`,
@@ -747,7 +833,7 @@ export const ImportView: React.FC = () => {
           `Imported ${summary.import.files_moved} files, but ${stageErrs} post-import stage error(s) occurred. Review notes below.`,
         );
       }
-      if (planShort || (!summary.cancelled && accounted < summary.import.files_total)) {
+      if (planMismatch || (!summary.cancelled && accounted < summary.import.files_total)) {
         notifyInfo(
           `Note: the import covered ${summary.import.files_total} of ${expectedTotal} selected file(s) (${accounted} accounted for). Rescan to see what remains.`,
         );
@@ -783,7 +869,12 @@ export const ImportView: React.FC = () => {
         });
       }
     } catch (err) {
-      notifyError(err, 'Import failed');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancel/i.test(msg)) {
+        notifyInfo('Import cancelled.');
+      } else {
+        notifyError(err, 'Import failed');
+      }
     } finally {
       setRunning(false);
     }
@@ -793,6 +884,13 @@ export const ImportView: React.FC = () => {
   const selectedTotals = useMemo(() => {
     if (!scan) return { count: 0, bytes: 0 };
     if (!isMultiDaySplit) {
+      // Sole-date row explicitly excluded → totals zero (not importable).
+      if (
+        scan.date_groups.length === 1 &&
+        dateAssignments[scan.date_groups[0].date]?.included === false
+      ) {
+        return { count: 0, bytes: 0 };
+      }
       return {
         count: scan.raw_count + scan.jpeg_count + scan.video_count,
         bytes: scan.total_bytes,
@@ -836,8 +934,14 @@ export const ImportView: React.FC = () => {
         }
       />
 
-      {/* First-Run Quick Setup */}
-      <QuickSetupCard onRootPicked={(dir) => setDestRoot(dir)} />
+      {/* First-Run Quick Setup (frozen while an import runs: picking a new
+          root mid-run would re-target preflight/preview under a live job) */}
+      <QuickSetupCard
+        disabled={running}
+        onRootPicked={(dir) => {
+          if (!running) setDestRoot(dir);
+        }}
+      />
 
       {/* Detected Cards / Drives */}
       <SectionTitle>Memory Cards &amp; Connected Drives</SectionTitle>
@@ -1519,22 +1623,43 @@ export const ImportView: React.FC = () => {
       {lastSummary && (
         <div
           className={
-            lastSummary.import.files_failed > 0 || (lastSummary.stage_errors ?? 0) > 0
-              ? 'error-banner'
-              : lastSummary.cancelled
-                ? 'offline-notice'
-                : 'ok-banner'
+            lastSummary.cancelled
+              ? 'offline-notice'
+              : lastSummary.import.files_failed > 0 ||
+                  (lastSummary.stage_errors ?? 0) > 0 ||
+                  (lastExpectedTotal > 0 &&
+                    lastSummary.import.files_total !== lastExpectedTotal)
+                ? 'error-banner'
+                : lastSummary.import.files_moved === 0
+                  ? 'offline-notice'
+                  : 'ok-banner'
           }
           style={{ marginTop: 14 }}
         >
           <div>
             <strong>
-              {lastSummary.cancelled ? 'Import cancelled' : 'Import finished'}:{' '}
-              {lastSummary.import.files_moved} transferred, {lastSummary.import.files_skipped}{' '}
-              skipped, {lastSummary.import.files_failed} failed (
+              {lastSummary.cancelled
+                ? 'Import cancelled'
+                : lastSummary.import.files_moved === 0
+                  ? 'Nothing new imported'
+                  : 'Import finished'}
+              : {lastSummary.import.files_moved} transferred,{' '}
+              {lastSummary.import.files_skipped} skipped,{' '}
+              {lastSummary.import.files_failed} failed (
               {formatBytes(lastSummary.import.bytes_transferred)} in{' '}
               {formatDurationMs(lastSummary.import.duration_ms)})
             </strong>
+            {lastExpectedTotal > 0 &&
+              lastSummary.import.files_total !== lastExpectedTotal && (
+                <div style={{ marginTop: 4 }}>
+                  • Import covered {lastSummary.import.files_total} of{' '}
+                  {lastExpectedTotal} selected file(s) (
+                  {lastSummary.import.files_moved +
+                    lastSummary.import.files_skipped +
+                    lastSummary.import.files_failed}{' '}
+                  accounted for). Rescan to see what remains.
+                </div>
+              )}
             {lastSummary.notes.map((n, i) => (
               <div key={i} style={{ marginTop: 4 }}>
                 • {n}

@@ -11,7 +11,8 @@ import { Badge } from './ui';
  */
 export const QuickSetupCard: React.FC<{
   onRootPicked?: (root: string) => void;
-}> = ({ onRootPicked }) => {
+  disabled?: boolean;
+}> = ({ onRootPicked, disabled = false }) => {
   const settings = useSyncStore((s) => s.settings);
   const tools = useSyncStore((s) => s.tools);
   const toolsChecked = useSyncStore((s) => s.toolsChecked);
@@ -31,13 +32,13 @@ export const QuickSetupCard: React.FC<{
   if (dismissed || !settings || (!toolsChecked && !tools)) return null;
 
   const hasLibraryRoot = Boolean(settings.default_import_root.trim());
-  const hasCloud = Boolean(
-    tools?.rclone_config_exists &&
-      cloudProfiles.some(
+  const enabledCloudCount = tools?.rclone_config_exists
+    ? cloudProfiles.filter(
         (p) => p.enabled && (tools?.rclone_remotes ?? []).includes(p.remote_name.trim().replace(/:$/, '')),
-      ),
-  );
-  const hasExternal = externalProfiles.length > 0;
+      ).length
+    : 0;
+  const hasCloud = enabledCloudCount > 0;
+  const hasExternal = externalProfiles.some((p) => p.enabled);
   const hasGpxFolder = Boolean(settings.watched_gpx_folder);
   const toolsReady = Boolean(tools?.exiftool.available && tools?.rclone.available);
 
@@ -45,7 +46,7 @@ export const QuickSetupCard: React.FC<{
   if (hasLibraryRoot && hasCloud) return null;
 
   const pickLibraryRoot = async () => {
-    if (picking) return;
+    if (picking || disabled) return;
     setPicking(true);
     try {
       const dir = await pickDirectory('Choose Your Photo Library Root Folder');
@@ -73,7 +74,7 @@ export const QuickSetupCard: React.FC<{
   };
 
   const pickGpxFolder = async () => {
-    if (picking) return;
+    if (picking || disabled) return;
     setPicking(true);
     try {
       const dir = await pickDirectory('Choose Your Watched GPX Folder');
@@ -120,7 +121,7 @@ export const QuickSetupCard: React.FC<{
               </Badge>
             )}
           </div>
-          <button type="button" className="icon-button" title="Dismiss Quick Setup" onClick={hide}>
+          <button type="button" className="icon-button" title="Dismiss Quick Setup" disabled={disabled} onClick={hide}>
             <X size={14} />
           </button>
         </div>
@@ -140,7 +141,7 @@ export const QuickSetupCard: React.FC<{
                 </div>
               </div>
             </div>
-            <button type="button" className={`button ${hasLibraryRoot ? '' : 'button-primary'}`} disabled={picking} onClick={() => void pickLibraryRoot()}>
+            <button type="button" className={`button ${hasLibraryRoot ? '' : 'button-primary'}`} disabled={picking || disabled} onClick={() => void pickLibraryRoot()}>
               {hasLibraryRoot ? 'Change' : 'Choose Folder'}
             </button>
           </div>
@@ -156,7 +157,7 @@ export const QuickSetupCard: React.FC<{
                 <div style={{ fontWeight: 500 }}>2. Connect Cloud Backup</div>
                 <div className="muted">
                   {hasCloud
-                    ? `${cloudProfiles.length} cloud backup folder${cloudProfiles.length === 1 ? '' : 's'} set up`
+                    ? `${enabledCloudCount} cloud backup folder${enabledCloudCount === 1 ? '' : 's'} set up`
                     : 'Sign in with Google Drive, OneDrive, or Dropbox (no API key needed) — or import an rclone.conf'}
                 </div>
               </div>
@@ -185,7 +186,7 @@ export const QuickSetupCard: React.FC<{
               </div>
             </div>
             <div className="row">
-              <button type="button" className="button" disabled={picking} onClick={() => void pickGpxFolder()}>
+              <button type="button" className="button" disabled={picking || disabled} onClick={() => void pickGpxFolder()}>
                 <MapPin size={13} /> {hasGpxFolder ? 'GPS Folder Set' : 'GPS Folder'}
               </button>
               <button type="button" className="button" onClick={() => setActiveNav('backup')}>

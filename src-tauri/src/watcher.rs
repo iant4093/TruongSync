@@ -30,15 +30,66 @@ fn volume_key(v: &DetectedVolume) -> (String, String) {
     (v.mount_path.clone(), v.volume_uuid.clone())
 }
 
+/// Mirrors `volumes::find_mounted_volume` strictness over a polled snapshot:
+/// exactly-one candidate; synthetic `label:`/`serial:` UUIDs additionally
+/// require the expected label match. Any-match UUID alone would let a
+/// cloned serial/label impostor prompt and seed deferred syncs.
+fn external_profile_match<'a>(
+    p: &truongsync_db::models::ExternalProfile,
+    vols: &'a [DetectedVolume],
+) -> Option<&'a DetectedVolume> {
+    let uuid = p.volume_uuid.trim();
+    if !uuid.is_empty() {
+        let synthetic = uuid.to_ascii_lowercase().starts_with("label:")
+            || uuid.to_ascii_lowercase().starts_with("serial:");
+        let expected_label: Option<String> =
+            if uuid.len() > 6 && uuid[..6].eq_ignore_ascii_case("label:") {
+                let expected = uuid[6..].trim().to_string();
+                (!expected.is_empty()).then_some(expected)
+            } else if synthetic {
+                let expected = p.volume_label.trim().to_string();
+                (!expected.is_empty()).then_some(expected)
+            } else {
+                None
+            };
+        let mut matches: Vec<&DetectedVolume> = vols
+            .iter()
+            .filter(|v| {
+                v.volume_uuid.eq_ignore_ascii_case(uuid)
+                    && (!synthetic
+                        || expected_label
+                            .as_ref()
+                            .is_some_and(|e| v.label.eq_ignore_ascii_case(e)))
+            })
+            .collect();
+        return if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        };
+    }
+    let label = p.volume_label.trim();
+    if !label.is_empty() {
+        let mut matches: Vec<&DetectedVolume> = vols
+            .iter()
+            .filter(|v| v.label.eq_ignore_ascii_case(label))
+            .collect();
+        return if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        };
+    }
+    None
+}
+
 fn external_profile_matches_volume(
     p: &truongsync_db::models::ExternalProfile,
     vol: &DetectedVolume,
+    vols: &[DetectedVolume],
 ) -> bool {
-    let p_uuid = p.volume_uuid.trim();
-    if !p_uuid.is_empty() {
-        return vol.volume_uuid.eq_ignore_ascii_case(p_uuid);
-    }
-    !p.volume_label.trim().is_empty() && p.volume_label.eq_ignore_ascii_case(&vol.label)
+    external_profile_match(p, vols)
+        .is_some_and(|m| volume_key(m) == volume_key(vol) && m.label == vol.label)
 }
 
 #[cfg(target_os = "macos")]
@@ -78,10 +129,7 @@ async fn seed_on_connect_deferred(app: &AppHandle, vols: &[DetectedVolume]) -> b
             .iter()
             .filter(|p| p.enabled && p.schedule_mode == "on_connect")
         {
-            if vols_owned
-                .iter()
-                .any(|v| external_profile_matches_volume(p, v))
-            {
+            if external_profile_match(p, &vols_owned).is_some() {
                 def.insert(p.id.clone());
             }
         }
@@ -126,16 +174,21 @@ pub fn start_volume_watcher(app: AppHandle) {
         let mut last_full_poll = Instant::now();
         // Candidate diff awaiting a second consecutive confirming poll.
         let mut pending_map: Option<SeenMap> = None;
+        #[cfg(target_os = "macos")]
+        let mut unconfirmed_since: HashMap<(String, String), Instant> = HashMap::new();
 
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
 
             // During shutdown (and update quiesce) never fire arrival
             // actions; pending diffs are re-derived after quiesce clears.
+            // Clear any stale pending diff: retaining it would let a later
+            // identical poll confirm a non-consecutive diff as two-poll.
             if app
                 .try_state::<AppState>()
                 .is_some_and(|st| st.is_quiescing())
             {
+                pending_map = None;
                 continue;
             }
 
@@ -146,11 +199,23 @@ pub fn start_volume_watcher(app: AppHandle) {
                 let cur_snap = tokio::task::spawn_blocking(fast_volumes_dir_snapshot)
                     .await
                     .unwrap_or_default();
-                let has_unconfirmed_dcim = seen.values().any(|(dcim, _, _)| !*dcim);
+                // Time-boxed unconfirmed-DCIM: a permanently non-DCIM volume
+                // (backup SSD) must not defeat the fast path forever. Only
+                // RECENTLY first-seen non-DCIM volumes force full polls.
+                unconfirmed_since.retain(|k, _| seen.get(k).is_some_and(|(dcim, _, _)| !*dcim));
+                let now_inst = Instant::now();
+                for (k, (dcim, _, _)) in seen.iter() {
+                    if !*dcim {
+                        unconfirmed_since.entry(k.clone()).or_insert(now_inst);
+                    }
+                }
+                let has_recent_unconfirmed = unconfirmed_since
+                    .values()
+                    .any(|t| t.elapsed() < Duration::from_secs(60));
                 if cur_snap == last_dir_snap
                     && last_full_poll.elapsed() < Duration::from_secs(30)
                     && pending_map.is_none()
-                    && !has_unconfirmed_dcim
+                    && !has_recent_unconfirmed
                 {
                     continue;
                 }
@@ -161,12 +226,21 @@ pub fn start_volume_watcher(app: AppHandle) {
 
             let current = match tokio::task::spawn_blocking(list_mounted_volumes).await {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_) => {
+                    // Enumeration failed: the next successful identical poll
+                    // must not pair with a pre-failure pending diff.
+                    pending_map = None;
+                    continue;
+                }
             };
             let current_map: SeenMap = current
                 .iter()
                 .map(|v| (volume_key(v), fingerprint(v)))
                 .collect();
+            if current_map == seen {
+                // Back to baseline: any pending diff is stale.
+                pending_map = None;
+            }
 
             macro_rules! stamp_macos {
                 () => {
@@ -245,17 +319,22 @@ pub fn start_volume_watcher(app: AppHandle) {
                     pending_map = None;
                     continue;
                 };
+                if app
+                    .try_state::<AppState>()
+                    .is_some_and(|st| st.is_quiescing())
+                {
+                    // Quiesce began during the multi-second polls: leave
+                    // `seen` uncommitted so arrivals re-derive after it.
+                    pending_map = None;
+                    continue;
+                }
                 seen = current_map;
                 stamp_macos!();
                 let battery_blocked = !settings.sync_on_battery && on_batt != Some(false);
 
                 let disconnected_profiles: Vec<String> = ext_profiles
                     .iter()
-                    .filter(|p| {
-                        !current
-                            .iter()
-                            .any(|v| external_profile_matches_volume(p, v))
-                    })
+                    .filter(|p| external_profile_match(p, &current).is_none())
                     .map(|p| p.id.clone())
                     .collect();
                 if !disconnected_profiles.is_empty() {
@@ -279,7 +358,7 @@ pub fn start_volume_watcher(app: AppHandle) {
                     //    never skipped even if the backup SSD also happens to contain a DCIM folder)
                     for profile in ext_profiles
                         .iter()
-                        .filter(|p| p.enabled && external_profile_matches_volume(p, &vol))
+                        .filter(|p| p.enabled && external_profile_matches_volume(p, &vol, &current))
                     {
                         if settings.prompt_on_backup_drive {
                             let _ = app.emit(
@@ -313,12 +392,18 @@ pub fn start_volume_watcher(app: AppHandle) {
                                 tauri::async_runtime::spawn(async move {
                                     let (ok, cancelled) =
                                         run_locked_external_sync_background_inner(
-                                            &app_clone, &pid, do_sync, false,
+                                            &app_clone, &pid, do_sync, false, 24,
                                         )
                                         .await;
                                     // Only genuine failures re-defer; a
                                     // user-cancelled run must stay cancelled.
-                                    if !ok && !cancelled {
+                                    // A quiesce/system cancel (update) is NOT
+                                    // a user cancel: re-defer so the run
+                                    // re-fires after the quiesce clears.
+                                    let quiescing_now = app_clone
+                                        .try_state::<AppState>()
+                                        .is_some_and(|st| st.is_quiescing());
+                                    if !ok && (!cancelled || quiescing_now) {
                                         if let Some(st) = app_clone.try_state::<AppState>() {
                                             st.deferred_on_connect.lock().insert(pid);
                                         }
@@ -350,7 +435,7 @@ pub fn start_volume_watcher(app: AppHandle) {
 pub async fn trigger_all_enabled_cloud_syncs(app: AppHandle) {
     if app
         .try_state::<AppState>()
-        .is_some_and(|st| st.is_quiescing())
+        .is_some_and(|st| st.is_quiescing() || st.is_update_running())
     {
         return;
     }
@@ -359,7 +444,7 @@ pub async fn trigger_all_enabled_cloud_syncs(app: AppHandle) {
         let Some(state) = app_snap.try_state::<AppState>() else {
             return Vec::new();
         };
-        if state.is_quiescing() {
+        if state.is_quiescing() || state.is_update_running() {
             return Vec::new();
         }
         state.db.list_cloud_profiles().unwrap_or_default()
@@ -395,6 +480,7 @@ pub fn start_background_scheduler(app: AppHandle) {
         let last_failure: Arc<Mutex<HashMap<String, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let mut last_battery: Option<bool> = None;
+        let mut battery_unknown_surfaced = false;
 
         loop {
             let app_tick = app.clone();
@@ -413,10 +499,17 @@ pub fn start_background_scheduler(app: AppHandle) {
 
             let (on_batt, maybe_data) = tick;
             if let Some(b) = on_batt {
+                battery_unknown_surfaced = false;
                 if last_battery != Some(b) {
                     last_battery = Some(b);
                     let _ = app.emit("battery-changed", b);
                 }
+            } else if !battery_unknown_surfaced {
+                // Persistent unknown (Win 255/pmset fail/unsupported): the
+                // fail-closed scheduler would otherwise silently never run
+                // scheduled syncs. Surface once per unknown stretch.
+                battery_unknown_surfaced = true;
+                let _ = app.emit("battery-state-unknown", ());
             }
 
             if let Some((settings, cloud_profiles, ext_profiles)) = maybe_data {
@@ -542,7 +635,11 @@ pub fn start_background_scheduler(app: AppHandle) {
                                     ),
                                     _ => false,
                                 };
-                            if due || was_deferred {
+                            // Admit only DUE candidates (on_connect due already
+                            // encodes was_deferred && !locked && !cooled):
+                            // admitting locked/cooled deferred entries polled
+                            // volumes every tick for nothing.
+                            if due {
                                 Some((p, key, was_deferred, due))
                             } else {
                                 None
@@ -578,9 +675,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                         }
 
                         for (p, key, was_deferred, due) in ext_candidates {
-                            let connected = mounted_vols
-                                .iter()
-                                .any(|v| external_profile_matches_volume(&p, v));
+                            let connected = external_profile_match(&p, &mounted_vols).is_some();
                             if was_deferred && !connected {
                                 // The volume watcher owns disconnect purging
                                 // (transition-based); a single scheduler miss

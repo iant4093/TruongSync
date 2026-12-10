@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { BatteryCharging } from 'lucide-react';
 import { isTauri } from './lib/tauri';
 import { useSyncStore } from './store/useSyncStore';
@@ -74,10 +74,16 @@ const HeaderProgressBadge: React.FC = () => {
 
 export const App: React.FC = () => {
   const activeNav = useSyncStore((s) => s.activeNav);
-  const onBattery = useSyncStore((s) => Boolean(s.bootstrap?.on_battery));
+  const battery = useSyncStore((s) => s.bootstrap?.on_battery);
   const init = useSyncStore((s) => s.init);
   const viewportRef = useRef<HTMLDivElement>(null);
   const scrollByTabRef = useRef<Partial<Record<NavTab, number>>>({});
+  // Per-tab reset epochs: a crashed view resets only when ITS tab is
+  // re-entered, not on every unrelated tab switch.
+  const [tabEpochs, setTabEpochs] = useState<Partial<Record<NavTab, number>>>({});
+  useEffect(() => {
+    setTabEpochs((prev) => ({ ...prev, [activeNav]: (prev[activeNav] ?? 0) + 1 }));
+  }, [activeNav]);
 
   useLayoutEffect(() => {
     const vp = viewportRef.current;
@@ -114,11 +120,12 @@ export const App: React.FC = () => {
           </span>
           <div className="workspace-controls">
             <HeaderProgressBadge />
-            {onBattery && (
+            {battery === true && (
               <Badge tone="warn">
                 <BatteryCharging size={12} /> Battery
               </Badge>
             )}
+            {battery === null && <Badge tone="muted">Battery unknown</Badge>}
           </div>
           {isTauri() && windowsCaption && <WindowsCaptionButtons />}
         </header>
@@ -132,22 +139,22 @@ export const App: React.FC = () => {
             }}
           >
             <div style={{ display: activeNav === 'import' ? undefined : 'none' }}>
-              <ViewErrorBoundary resetKey={activeNav}><MemoImportView /></ViewErrorBoundary>
+              <ViewErrorBoundary resetKey={`import:${tabEpochs.import ?? 0}`}><MemoImportView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'geotag' ? undefined : 'none' }}>
-              <ViewErrorBoundary resetKey={activeNav}><MemoGeotagView /></ViewErrorBoundary>
+              <ViewErrorBoundary resetKey={`geotag:${tabEpochs.geotag ?? 0}`}><MemoGeotagView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'cloud' ? undefined : 'none' }}>
-              <ViewErrorBoundary resetKey={activeNav}><MemoCloudSyncView /></ViewErrorBoundary>
+              <ViewErrorBoundary resetKey={`cloud:${tabEpochs.cloud ?? 0}`}><MemoCloudSyncView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'backup' ? undefined : 'none' }}>
-              <ViewErrorBoundary resetKey={activeNav}><MemoDriveBackupView /></ViewErrorBoundary>
+              <ViewErrorBoundary resetKey={`backup:${tabEpochs.backup ?? 0}`}><MemoDriveBackupView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'activity' ? undefined : 'none' }}>
-              <ViewErrorBoundary resetKey={activeNav}><MemoActivityView /></ViewErrorBoundary>
+              <ViewErrorBoundary resetKey={`activity:${tabEpochs.activity ?? 0}`}><MemoActivityView /></ViewErrorBoundary>
             </div>
             <div style={{ display: activeNav === 'settings' ? undefined : 'none' }}>
-              <ViewErrorBoundary resetKey={activeNav}><MemoSettingsView /></ViewErrorBoundary>
+              <ViewErrorBoundary resetKey={`settings:${tabEpochs.settings ?? 0}`}><MemoSettingsView /></ViewErrorBoundary>
             </div>
           </div>
         </div>

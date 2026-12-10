@@ -78,10 +78,22 @@ export const SettingsView: React.FC = () => {
   const dirtyRef = useRef(false);
   const dirtyFieldsRef = useRef<Set<keyof AppSettings>>(new Set());
 
+  // Per-field dirty DERIVED against the loaded baseline: restoring the
+  // original value unmarks the field (set-only dirty permanently pinned
+  // external merges out and lost concurrent edits at save).
+  const markFieldDirty = (key: keyof AppSettings, isBaselineValue: boolean) => {
+    if (isBaselineValue) dirtyFieldsRef.current.delete(key);
+    else dirtyFieldsRef.current.add(key);
+    dirtyRef.current = dirtyFieldsRef.current.size > 0;
+  };
+
   const updateDraft = (patch: Partial<AppSettings>) => {
-    dirtyRef.current = true;
     for (const k of Object.keys(patch) as Array<keyof AppSettings>) {
-      dirtyFieldsRef.current.add(k);
+      const baseline = settings ? settings[k] : undefined;
+      const equal =
+        baseline !== undefined &&
+        JSON.stringify(baseline) === JSON.stringify(patch[k]);
+      markFieldDirty(k, equal);
     }
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
   };
@@ -98,13 +110,13 @@ export const SettingsView: React.FC = () => {
       setStaleDaysText(String(settings.stale_warning_days));
       return;
     }
-    // Even if user has unsaved edits in Settings, merge non-dirty external updates
-    // (such as QuickSetupCard updating default_import_root or watched_gpx_folder).
+    // Even if user has unsaved edits in Settings, merge ALL non-dirty
+    // external updates field-by-field (QuickSetup root/GPX, OS toggle…).
     setDraft((prev) => {
       if (!prev) return settings;
       const merged: AppSettings = { ...prev };
       let changed = false;
-      for (const k of ['default_import_root', 'watched_gpx_folder', 'os_native_auto_launch'] as const) {
+      for (const k of Object.keys(settings) as Array<keyof AppSettings>) {
         if (!dirtyFieldsRef.current.has(k) && prev[k] !== settings[k]) {
           (merged as unknown as Record<string, unknown>)[k] = settings[k];
           changed = true;
@@ -112,27 +124,45 @@ export const SettingsView: React.FC = () => {
       }
       return changed ? merged : prev;
     });
+    // Refresh non-dirty text mirrors from the new baseline too.
+    if (!dirtyFieldsRef.current.has('default_categories')) {
+      setCategoriesText(settings.default_categories.join(', '));
+    }
+    if (!dirtyFieldsRef.current.has('backup_exclude_patterns')) {
+      setExcludesText((settings.backup_exclude_patterns ?? DEFAULT_EXCLUDES).join(', '));
+    }
+    if (!dirtyFieldsRef.current.has('bandwidth_limit_mbps')) {
+      setBandwidthText(settings.bandwidth_limit_mbps != null ? String(settings.bandwidth_limit_mbps) : '');
+    }
+    if (!dirtyFieldsRef.current.has('import_threads')) {
+      setThreadsText(String(settings.import_threads));
+    }
+    if (!dirtyFieldsRef.current.has('stale_warning_days')) {
+      setStaleDaysText(String(settings.stale_warning_days));
+    }
   }, [settings]);
 
-  useEffect(() => {
+  const loadAutostart = async () => {
     if (!isTauri()) {
-      setAutostartKnown(true);
+      // No autostart surface outside the desktop app: keep the toggle
+      // disabled-unknown instead of falsely known/off.
+      setAutostartKnown(false);
       return;
     }
-    let cancelled = false;
-    void isAutostartEnabled()
-      .then((v) => {
-        if (!cancelled) {
-          setAutostart(v);
-          setAutostartKnown(true);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) notifyError(err, 'Could not read launch-at-login state');
-      });
-    return () => {
-      cancelled = true;
-    };
+    try {
+      const v = await isAutostartEnabled();
+      setAutostart(v);
+      setAutostartKnown(true);
+    } catch (err) {
+      // Stay unknown: the Retry button re-runs this (one-shot effect would
+      // otherwise strand the toggle disabled forever).
+      notifyError(err, 'Could not read launch-at-login state');
+    }
+  };
+
+  useEffect(() => {
+    void loadAutostart();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   if (!draft) {
@@ -147,6 +177,7 @@ export const SettingsView: React.FC = () => {
   }
 
   const handleSave = async () => {
+    if (saving || osAutoLaunchBusy) return;
     if (!draft.folder_template.trim()) {
       notifyError('Folder template cannot be empty.');
       return;
@@ -246,8 +277,15 @@ export const SettingsView: React.FC = () => {
     try {
       const msg = await api.setOsNativeAutoLaunch(next);
       setDraft((prev) => (prev ? { ...prev, os_native_auto_launch: next } : prev));
-      await refreshSettings();
-      notifySuccess(msg);
+      const refreshed = await refreshSettings();
+      if (refreshed) {
+        notifySuccess(msg);
+      } else {
+        notifyError(
+          new Error('OS setting changed, but the app failed to reload settings (they may show stale state).'),
+          'Saved with refresh failure',
+        );
+      }
     } catch (err) {
       notifyError(err, 'Could not toggle OS-native auto-launch');
     } finally {
@@ -261,7 +299,7 @@ export const SettingsView: React.FC = () => {
         title="Settings"
         subtitle={`TruongSync v${bootstrap?.version ?? '0.1.0'} · ${bootstrap?.platform ?? 'desktop'} · Data stored in ${bootstrap?.data_dir ?? ''}`}
         actions={
-          <button type="button" className="button button-primary" disabled={saving} onClick={() => void handleSave()}>
+          <button type="button" className="button button-primary" disabled={saving || osAutoLaunchBusy} onClick={() => void handleSave()}>
             <Save size={14} /> {saving ? 'Saving…' : 'Save Changes'}
           </button>
         }
@@ -279,6 +317,14 @@ export const SettingsView: React.FC = () => {
             disabled={autostartBusy || !autostartKnown}
             onChange={(v) => void handleAutostartToggle(v)}
           />
+          {!autostartKnown && isTauri() && (
+            <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+              Launch-at-login state could not be read.{' '}
+              <button type="button" className="button" style={{ padding: '2px 8px' }} onClick={() => void loadAutostart()}>
+                Retry
+              </button>
+            </div>
+          )}
           <ToggleRow
             label="Open Import automatically when a camera SD card is inserted"
             description="Detects camera memory cards and ignores regular USB drives."
@@ -318,8 +364,10 @@ export const SettingsView: React.FC = () => {
               placeholder="Unlimited"
               value={bandwidthText}
               onChange={(e) => {
-                dirtyRef.current = true;
                 setBandwidthText(e.target.value);
+                const base = settings?.bandwidth_limit_mbps ?? null;
+                const parsed = e.target.value.trim() === '' ? null : Number(e.target.value.trim());
+                markFieldDirty('bandwidth_limit_mbps', parsed === base);
               }}
             />
           </div>
@@ -444,8 +492,12 @@ export const SettingsView: React.FC = () => {
               className="text-input"
               value={categoriesText}
               onChange={(e) => {
-                dirtyRef.current = true;
                 setCategoriesText(e.target.value);
+                const parsed = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
+                markFieldDirty(
+                  'default_categories',
+                  settings ? JSON.stringify(parsed) === JSON.stringify(settings.default_categories) : false,
+                );
               }}
             />
           </div>
@@ -457,8 +509,15 @@ export const SettingsView: React.FC = () => {
               value={excludesText}
               placeholder="*.lrcat, *.lrdata, *.cosessiondb"
               onChange={(e) => {
-                dirtyRef.current = true;
                 setExcludesText(e.target.value);
+                const parsed = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
+                markFieldDirty(
+                  'backup_exclude_patterns',
+                  settings
+                    ? JSON.stringify(parsed) ===
+                        JSON.stringify(settings.backup_exclude_patterns ?? DEFAULT_EXCLUDES)
+                    : false,
+                );
               }}
             />
             <span className="muted" style={{ fontWeight: 400, fontSize: 11 }}>
@@ -476,8 +535,11 @@ export const SettingsView: React.FC = () => {
                 max={16}
                 value={threadsText}
                 onChange={(e) => {
-                  dirtyRef.current = true;
                   setThreadsText(e.target.value);
+                  markFieldDirty(
+                    'import_threads',
+                    settings ? Number(e.target.value.trim()) === settings.import_threads : false,
+                  );
                 }}
               />
             </div>
@@ -490,8 +552,11 @@ export const SettingsView: React.FC = () => {
                 max={3650}
                 value={staleDaysText}
                 onChange={(e) => {
-                  dirtyRef.current = true;
                   setStaleDaysText(e.target.value);
+                  markFieldDirty(
+                    'stale_warning_days',
+                    settings ? Number(e.target.value.trim()) === settings.stale_warning_days : false,
+                  );
                 }}
               />
             </div>

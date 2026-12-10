@@ -29,6 +29,31 @@ fn normalize_target_path(p: &str) -> String {
         }
         out
     };
+    // Drop `.` segments so `/Photos/./` compares equal to `/Photos`
+    // (`..` preserved: it is a real traversal signal, not noise).
+    let collapsed: String = {
+        let leading_slash = collapsed.starts_with('/');
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in collapsed.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            parts.push(seg);
+        }
+        let joined = parts.join("/");
+        if collapsed.starts_with("//") && !joined.is_empty() {
+            format!("//{joined}")
+        } else if leading_slash && !joined.is_empty() {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    };
+    let collapsed = if collapsed.is_empty() && raw.starts_with('/') {
+        "/".to_string()
+    } else {
+        collapsed
+    };
     let trimmed = collapsed.trim_end_matches('/');
     if trimmed.is_empty() {
         // Input was all separators (e.g. "/"): keep a single root slash.
@@ -50,13 +75,19 @@ fn normalize_target_path(p: &str) -> String {
 /// local root does not spuriously reset sync freshness. Stored case is
 /// preserved; only the comparison folds.
 fn target_paths_equal(a: &str, b: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization as _;
     let (na, nb) = (normalize_target_path(a), normalize_target_path(b));
     if na == nb {
         return true;
     }
+    let na_nfc: String = na.nfc().collect();
+    let nb_nfc: String = nb.nfc().collect();
+    if na_nfc == nb_nfc {
+        return true;
+    }
     #[cfg(any(windows, target_os = "macos"))]
     {
-        na.eq_ignore_ascii_case(&nb)
+        na_nfc.to_lowercase() == nb_nfc.to_lowercase()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -90,37 +121,98 @@ fn normalize_direction(raw: &str) -> Result<&'static str> {
     }
 }
 
-/// Deletes intentional updates applied to every configured profile (enabled or
-/// not, matching prior behavior). No-op when zero profiles exist so standalone
-/// pre-profile backfills stay intact. Runs inside mark-applied and profile
-/// deletes so removing a blocking profile sweeps its updates immediately.
+/// True when `abs_path` is under `root` (normalized comparison).
+fn path_under_root(abs_path: &str, root: &str) -> bool {
+    let a = normalize_target_path(abs_path);
+    let r = normalize_target_path(root);
+    if a == r {
+        return true;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use unicode_normalization::UnicodeNormalization as _;
+        let (a, r): (String, String) = (a.nfc().collect(), r.nfc().collect());
+        let (a, r) = (a.to_lowercase(), r.to_lowercase());
+        a.starts_with(&format!("{r}/"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        a.starts_with(&format!("{r}/"))
+    }
+}
+
+/// Deletes intentional updates that no currently-configured profile still
+/// needs: every profile has either applied the update or the file lies
+/// outside its root (can never be re-applied there). Pruning requires at
+/// least one profile of EACH kind — otherwise a future profile of the
+/// missing kind would lose its provably-safe backfill path and conflict
+/// instead. Runs inside mark-applied, profile deletes, and target changes.
 fn prune_intentional_updates_in_tx(tx: &rusqlite::Transaction) -> Result<()> {
-    let total_profiles: i64 = tx.query_row(
-        "SELECT (SELECT COUNT(*) FROM cloud_profiles) + (SELECT COUNT(*) FROM external_profiles)",
-        [],
-        |r| r.get(0),
-    )?;
-    if total_profiles > 0 {
-        tx.execute(
-            "DELETE FROM intentional_updates
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM cloud_profiles cp
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM intentional_update_applied a
-                     WHERE a.update_id = intentional_updates.id
-                       AND a.profile_kind = 'cloud' AND a.profile_id = cp.id
-                 )
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM external_profiles ep
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM intentional_update_applied a
-                     WHERE a.update_id = intentional_updates.id
-                       AND a.profile_kind = 'external' AND a.profile_id = ep.id
-                 )
-             )",
-            [],
+    let mut profiles: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, local_root FROM cloud_profiles")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                "cloud".to_string(),
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+            ))
+        })?;
+        for row in rows {
+            profiles.push(row?);
+        }
+    }
+    {
+        let mut stmt = tx.prepare("SELECT id, local_root FROM external_profiles")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                "external".to_string(),
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+            ))
+        })?;
+        for row in rows {
+            profiles.push(row?);
+        }
+    }
+    let has_cloud = profiles.iter().any(|(k, _, _)| k == "cloud");
+    let has_external = profiles.iter().any(|(k, _, _)| k == "external");
+    if !has_cloud || !has_external {
+        return Ok(());
+    }
+    let mut applied: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT update_id, profile_kind, profile_id FROM intentional_update_applied",
         )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            applied.insert(row?);
+        }
+    }
+    let updates: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, abs_path FROM intentional_updates")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (uid, abs_path) in &updates {
+        let deletable = profiles.iter().all(|(kind, pid, root)| {
+            applied.contains(&(uid.clone(), kind.clone(), pid.clone()))
+                || !path_under_root(abs_path, root)
+        });
+        if deletable {
+            tx.execute(
+                "DELETE FROM intentional_updates WHERE id = ?1",
+                params![uid],
+            )?;
+        }
     }
     Ok(())
 }
@@ -128,10 +220,15 @@ fn prune_intentional_updates_in_tx(tx: &rusqlite::Transaction) -> Result<()> {
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_backfill_targets.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_cloud_direction.sql");
+const MIGRATION_0004: &str = "ALTER TABLE jobs ADD COLUMN owner_id TEXT;\n\
+     ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT;";
 
 #[derive(Clone)]
 pub struct DbHandle {
     conn: Arc<Mutex<Connection>>,
+    /// Random per-open session epoch stamped on jobs created by this handle;
+    /// stale-job recovery only touches other owners' stale-heartbeat jobs.
+    owner_id: String,
 }
 
 impl DbHandle {
@@ -157,6 +254,7 @@ impl DbHandle {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let handle = Self {
             conn: Arc::new(Mutex::new(conn)),
+            owner_id: Uuid::new_v4().to_string(),
         };
         handle.migrate()?;
         handle.ensure_defaults()?;
@@ -191,15 +289,16 @@ impl DbHandle {
                 .optional()?
                 .flatten();
             if let Some(max_v) = max_v {
-                if max_v > 3 {
+                if max_v > 4 {
                     anyhow::bail!(
-                        "database schema version {max_v} is newer than this app understands (max 3); refusing to open"
+                        "database schema version {max_v} is newer than this app understands (max 4); refusing to open"
                     );
                 }
             }
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            owner_id: String::new(),
         })
     }
 
@@ -207,20 +306,25 @@ impl DbHandle {
         let conn = self.conn.lock();
         let now = Utc::now();
         let now_s = now.to_rfc3339();
-        // Only recover jobs started well before this open: the app is
-        // single-instance, but a second writable open (tests/library use)
-        // must not falsify a job that started moments ago in a live owner.
-        // (A full owner-epoch fix would need a schema column; the age cutoff
-        // covers the realistic overlap window. Residual: a concurrent
-        // long-running job in another process can still be marked.)
-        let cutoff = (now - chrono::Duration::seconds(60)).to_rfc3339();
+        // Owner-epoch recovery: only OTHER owners' jobs whose heartbeat is
+        // stale are recovered. Legacy rows (owner_id NULL, pre-migration)
+        // fall back to the started-at age cutoff. Jobs owned by this handle
+        // are never touched; a just-killed owner's job recovers once its
+        // heartbeat ages out (120s) at a later open.
+        let legacy_cutoff = (now - chrono::Duration::seconds(60)).to_rfc3339();
+        let stale_cutoff = (now - chrono::Duration::seconds(120)).to_rfc3339();
         let recovered = conn.execute(
             "UPDATE jobs
              SET status = 'interrupted',
                  finished_at = COALESCE(finished_at, ?1),
                  error_message = COALESCE(error_message, 'Interrupted (previous session ended)')
-             WHERE status = 'running' AND started_at < ?2",
-            params![now_s, cutoff],
+             WHERE status = 'running'
+               AND (
+                    (owner_id IS NULL AND started_at < ?2)
+                    OR (owner_id IS NOT NULL AND owner_id != ?3
+                        AND COALESCE(heartbeat_at, started_at) < ?4)
+               )",
+            params![now_s, legacy_cutoff, self.owner_id, stale_cutoff],
         )?;
         if recovered > 0 {
             tracing::warn!(
@@ -241,6 +345,7 @@ impl DbHandle {
             (1, MIGRATION_0001),
             (2, MIGRATION_0002),
             (3, MIGRATION_0003),
+            (4, MIGRATION_0004),
         ];
         // Refuse to silently downgrade a database created by a newer build.
         let max_version: Option<i64> = tx
@@ -250,9 +355,9 @@ impl DbHandle {
             .optional()?
             .flatten();
         if let Some(max_v) = max_version {
-            if max_v > 3 {
+            if max_v > 4 {
                 anyhow::bail!(
-                    "database schema version {max_v} is newer than this app understands (max 3); refusing to open"
+                    "database schema version {max_v} is newer than this app understands (max 4); refusing to open"
                 );
             }
         }
@@ -265,19 +370,25 @@ impl DbHandle {
                 )
                 .optional()?;
             if applied.is_none() {
-                // Migration 0003 is a bare ALTER; skip it when the column already
-                // exists (drifted DB) instead of bricking every launch.
-                let skip_alter = *ver == 3 && {
-                    let mut stmt = tx.prepare("PRAGMA table_info(cloud_profiles)")?;
-                    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-                    let mut found = false;
-                    for c in cols {
-                        if c?.eq_ignore_ascii_case("direction") {
-                            found = true;
-                            break;
+                // Bare-ALTER migrations (0003/0004): skip when the columns
+                // already exist (drifted DB) instead of bricking every launch.
+                let skip_alter = {
+                    let (table, wanted): (&str, &[&str]) = match *ver {
+                        3 => ("cloud_profiles", &["direction"]),
+                        4 => ("jobs", &["owner_id", "heartbeat_at"]),
+                        _ => ("", &[]),
+                    };
+                    if table.is_empty() {
+                        false
+                    } else {
+                        let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+                        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                        let mut present: Vec<String> = Vec::new();
+                        for c in cols {
+                            present.push(c?.to_ascii_lowercase());
                         }
+                        wanted.iter().all(|w| present.iter().any(|p| p == w))
                     }
-                    found
                 };
                 if !skip_alter {
                     tx.execute_batch(sql)?;
@@ -318,6 +429,23 @@ impl DbHandle {
                     }
                     drop(stmt);
                     if !has_direction {
+                        // If migration 0003 was already recorded, profiles may
+                        // have opted out of downloads (push_only): inventing
+                        // 'two_way_additive' would silently re-enable them.
+                        // Fail closed; repair only for pre-0003 drift where
+                        // no direction was ever recorded.
+                        let v3_recorded: Option<i64> = tx
+                            .query_row(
+                                "SELECT version FROM schema_migrations WHERE version = 3",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if v3_recorded.is_some() {
+                            anyhow::bail!(
+                                "database is missing cloud_profiles.direction although migration 0003 is recorded (partially restored state.db); refusing to open rather than guessing sync directions"
+                            );
+                        }
                         tracing::warn!(
                             "repairing drifted schema: adding missing cloud_profiles.direction column"
                         );
@@ -334,35 +462,97 @@ impl DbHandle {
     }
 
     fn ensure_defaults(&self) -> Result<()> {
-        let presets = self.list_import_presets()?;
-        if !presets.iter().any(|p| p.id == "default-photo-dump") {
+        // Single Immediate transaction: seed-if-absent + exactly-one-default
+        // repair must be atomic against concurrent opens/upserts.
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let preset_ids: Vec<(String, i64)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, is_default FROM import_presets ORDER BY name ASC")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let now = Utc::now().to_rfc3339();
+        if !preset_ids.iter().any(|(id, _)| id == "default-photo-dump") {
             // Seed from settings when readable; a corrupt settings blob must not
             // block startup here, but it is also never persisted back over itself.
-            let defaults = match self.load_settings() {
-                Ok(s) => s,
-                Err(err) => {
-                    tracing::error!(error = %err, "settings unreadable during default preset seeding; using defaults in memory only");
-                    AppSettings::default()
+            let defaults: AppSettings = {
+                let raw_opt: Option<String> = tx
+                    .query_row(
+                        "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                match raw_opt {
+                    None => AppSettings::default(),
+                    Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
+                        Ok(s) => s.sanitized(),
+                        Err(err) => {
+                            tracing::error!(error = %err, "settings unreadable during default preset seeding; using defaults in memory only");
+                            AppSettings::default()
+                        }
+                    },
                 }
             };
-            self.upsert_import_preset(&ImportPreset {
-                id: "default-photo-dump".into(),
-                name: "Photography Default (Year / Category / Shoot M-dd / RAW·JPEG·VID)".into(),
-                root_path: defaults.default_import_root,
-                folder_template: defaults.folder_template,
-                date_format: defaults.date_format,
-                raw_folder: defaults.raw_folder_name,
-                jpeg_folder: defaults.jpeg_folder_name,
-                video_folder: defaults.video_folder_name,
-                default_categories: defaults.default_categories,
-                transfer_mode: defaults.transfer_mode,
-                auto_geotag: false,
-                auto_cloud_sync: true,
-                auto_external_sync: false,
-                eject_after: defaults.eject_after_move,
-                is_default: true,
-            })?;
+            // Seeded built-in is THE default only when no default exists yet.
+            let any_default = preset_ids.iter().any(|(_, d)| *d != 0);
+            tx.execute(
+                "INSERT OR IGNORE INTO import_presets (
+                    id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder,
+                    video_folder, default_categories_json, transfer_mode, auto_geotag,
+                    auto_cloud_sync, auto_external_sync, eject_after, is_default, updated_at
+                ) VALUES ('default-photo-dump', 'Photography Default (Year / Category / Shoot M-dd / RAW·JPEG·VID)',
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, 0, ?9, ?10, ?11)",
+                params![
+                    defaults.default_import_root,
+                    defaults.folder_template,
+                    defaults.date_format,
+                    defaults.raw_folder_name,
+                    defaults.jpeg_folder_name,
+                    defaults.video_folder_name,
+                    serde_json::to_string(&defaults.default_categories)?,
+                    defaults.transfer_mode,
+                    defaults.eject_after_move as i64,
+                    if any_default { 0 } else { 1 },
+                    now,
+                ],
+            )?;
         }
+        // Enforce exactly-one-default (repairs legacy/hand-edited DBs).
+        let defaults_now: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM import_presets WHERE is_default != 0 ORDER BY name ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if defaults_now.is_empty() {
+            // Promote built-in if present, else first by name.
+            let promoted = tx.execute(
+                "UPDATE import_presets SET is_default = 1 WHERE id = 'default-photo-dump'",
+                [],
+            )?;
+            if promoted == 0 {
+                tx.execute(
+                    "UPDATE import_presets SET is_default = 1 WHERE id = (
+                        SELECT id FROM import_presets ORDER BY name ASC LIMIT 1
+                    )",
+                    [],
+                )?;
+            }
+        } else if defaults_now.len() > 1 {
+            // Keep built-in when it is among them, else first by name.
+            let keep = if defaults_now.iter().any(|id| id == "default-photo-dump") {
+                "default-photo-dump".to_string()
+            } else {
+                defaults_now[0].clone()
+            };
+            tx.execute(
+                "UPDATE import_presets SET is_default = 0 WHERE id != ?1",
+                params![keep],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -435,16 +625,21 @@ impl DbHandle {
         if preset_rows == 0 {
             // Built-in preset missing (custom-only DB): recreate it so settings
             // alignment keeps working instead of silently no-opping forever.
-            // It is inserted as THE default, so clear any existing default in
-            // the same transaction to keep exactly-one-default invariant.
-            tx.execute("UPDATE import_presets SET is_default = 0", [])?;
+            // It becomes THE default only when no default exists yet — never
+            // demote a user's custom default as a side effect of saving
+            // unrelated settings.
+            let any_default: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM import_presets WHERE is_default != 0",
+                [],
+                |r| r.get(0),
+            )?;
             tx.execute(
                 "INSERT OR IGNORE INTO import_presets (
                     id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder,
                     video_folder, default_categories_json, transfer_mode, auto_geotag,
                     auto_cloud_sync, auto_external_sync, eject_after, is_default, updated_at
                 ) VALUES ('default-photo-dump', 'Photography Default (Year / Category / Shoot M-dd / RAW·JPEG·VID)',
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, 0, ?9, 1, ?10)",
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, 0, ?9, ?10, ?11)",
                 params![
                     settings.default_import_root,
                     settings.folder_template,
@@ -455,6 +650,7 @@ impl DbHandle {
                     serde_json::to_string(&settings.default_categories)?,
                     settings.transfer_mode,
                     settings.eject_after_move as i64,
+                    if any_default > 0 { 0 } else { 1 },
                     now,
                 ],
             )?;
@@ -469,7 +665,7 @@ impl DbHandle {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder, video_folder,
-                    default_categories_json, transfer_mode, auto_geotag, auto_cloud_sync, auto_external_sync,
+                    default_categories_json, COALESCE(CAST(transfer_mode AS TEXT), 'copy'), auto_geotag, auto_cloud_sync, auto_external_sync,
                     eject_after, is_default
              FROM import_presets ORDER BY is_default DESC, name ASC",
         )?;
@@ -494,7 +690,10 @@ impl DbHandle {
                 default_categories,
                 // Normalize legacy rows on read: anything but explicit
                 // "move" is the safe "copy" (never a destructive surprise).
-                transfer_mode: normalize_transfer_mode(&r.get::<_, String>(9)?),
+                // COALESCE: a NULL/BLOB row must not abort the whole list.
+                transfer_mode: normalize_transfer_mode(
+                    &r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                ),
                 auto_geotag: r.get::<_, i64>(10)? != 0,
                 auto_cloud_sync: r.get::<_, i64>(11)? != 0,
                 auto_external_sync: r.get::<_, i64>(12)? != 0,
@@ -621,19 +820,40 @@ impl DbHandle {
             )
             .optional()?;
         if was_default.unwrap_or(0) != 0 {
-            // Promote a successor in the same tx so a default always exists.
+            // Promote a successor in the same tx so a default always exists,
+            // clearing every other default so exactly one remains.
             let promoted = tx.execute(
                 "UPDATE import_presets SET is_default = 1
                  WHERE id = 'default-photo-dump'",
                 [],
             )?;
-            if promoted == 0 {
-                let promoted_existing = tx.execute(
-                    "UPDATE import_presets SET is_default = 1 WHERE id = (
-                        SELECT id FROM import_presets WHERE id != ?1 ORDER BY name ASC LIMIT 1
-                    )",
-                    params![id],
+            if promoted > 0 {
+                tx.execute(
+                    "UPDATE import_presets SET is_default = 0 WHERE id != 'default-photo-dump'",
+                    [],
                 )?;
+            }
+            if promoted == 0 {
+                let successor: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM import_presets WHERE id != ?1 ORDER BY name ASC LIMIT 1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let promoted_existing = match &successor {
+                    Some(sid) => tx.execute(
+                        "UPDATE import_presets SET is_default = 1 WHERE id = ?1",
+                        params![sid],
+                    )?,
+                    None => 0,
+                };
+                if let Some(sid) = &successor {
+                    tx.execute(
+                        "UPDATE import_presets SET is_default = 0 WHERE id != ?1",
+                        params![sid],
+                    )?;
+                }
                 if promoted_existing == 0 {
                     // No survivor at all (sole custom default, built-in
                     // absent): seed the built-in preset in this transaction
@@ -647,9 +867,16 @@ impl DbHandle {
                                 |r| r.get::<_, String>(0),
                             )
                             .optional()?;
-                        raw_opt
-                            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
-                            .unwrap_or_default()
+                        match raw_opt {
+                            None => AppSettings::default(),
+                            Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    tracing::error!(error = %err, "settings corrupt during sole-default preset seeding; seeding factory defaults (blob preserved)");
+                                    AppSettings::default()
+                                }
+                            },
+                        }
                     };
                     let seed_settings = seed_settings.sanitized();
                     let seed_now = Utc::now().to_rfc3339();
@@ -824,6 +1051,7 @@ impl DbHandle {
                 "DELETE FROM intentional_update_applied WHERE profile_kind = 'cloud' AND profile_id = ?1",
                 params![&id],
             )?;
+            prune_intentional_updates_in_tx(&tx)?;
             tx.execute(
                 "UPDATE cloud_profiles SET
                     last_sync_at = NULL, last_verify_at = NULL, last_status = 'never',
@@ -1005,13 +1233,18 @@ impl DbHandle {
             )
             .optional()?;
         let target_changed = existing_target.as_ref().is_some_and(|(lr, vu, vl, rd, _)| {
-            // Volume label is identity only when there is no UUID on either side;
-            // a rename with a stable UUID must not wipe the manifest.
-            let label_matters = vu.trim().is_empty() && volume_uuid_n.is_empty();
+            // UUIDs decide only when BOTH sides have one (legacy label-only
+            // profile gaining a UUID for the same drive is not a change);
+            // otherwise the trimmed label decides.
+            let both_uuid = !vu.trim().is_empty() && !volume_uuid_n.is_empty();
+            let identity_changed = if both_uuid {
+                !vu.trim().eq_ignore_ascii_case(&volume_uuid_n)
+            } else {
+                !vl.trim().eq_ignore_ascii_case(&volume_label_n)
+            };
             !target_paths_equal(lr, &local_root_n)
-                || !vu.trim().eq_ignore_ascii_case(&volume_uuid_n)
-                || (label_matters && !vl.trim().eq_ignore_ascii_case(&volume_label_n))
-                || normalize_target_path(rd) != dest_path_n
+                || identity_changed
+                || !target_paths_equal(rd, &dest_path_n)
         });
         let direction_changed = existing_target
             .as_ref()
@@ -1064,6 +1297,7 @@ impl DbHandle {
                 "DELETE FROM intentional_update_applied WHERE profile_kind = 'external' AND profile_id = ?1",
                 params![&id],
             )?;
+            prune_intentional_updates_in_tx(&tx)?;
             tx.execute(
                 "UPDATE external_profiles SET
                     last_sync_at = NULL, last_verify_at = NULL, last_status = 'never',
@@ -1287,6 +1521,22 @@ impl DbHandle {
         let conn = self.conn.lock();
         let pre = pre_md5.trim().to_ascii_lowercase();
         let post = post_md5.trim().to_ascii_lowercase();
+        // Normalize the stored path (trim, unify separators, NFC, case-fold
+        // on case-insensitive platforms) so the same file recorded via a
+        // differently-spelled root dedupes instead of lingering pending.
+        let abs_path_n = {
+            use unicode_normalization::UnicodeNormalization as _;
+            let unified = abs_path.trim().replace('\\', "/");
+            let nfc: String = unified.nfc().collect();
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                nfc.to_lowercase()
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                nfc
+            }
+        };
         // Dedupe exact (path, pre, post) triples: repeated overwrite-mode
         // backfills previously accumulated permanently-unreachable rows.
         conn.execute(
@@ -1298,7 +1548,7 @@ impl DbHandle {
              )",
             params![
                 Uuid::new_v4().to_string(),
-                abs_path,
+                abs_path_n,
                 pre,
                 post,
                 reason,
@@ -1401,16 +1651,18 @@ impl DbHandle {
     ) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let conn = self.conn.lock();
+        let now = Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO jobs (id, kind, title, status, started_at, files_total, bytes_total)
-             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6)",
+            "INSERT INTO jobs (id, kind, title, status, started_at, files_total, bytes_total, owner_id, heartbeat_at)
+             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?4)",
             params![
                 id,
                 kind,
                 title,
-                Utc::now().to_rfc3339(),
-                files_total,
-                bytes_total
+                now,
+                files_total.max(0),
+                bytes_total.max(0),
+                self.owner_id,
             ],
         )?;
         Ok(id)
@@ -1428,6 +1680,12 @@ impl DbHandle {
         summary_json: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<()> {
+        // Allowlist terminal statuses: anything else (incl. 'running') would
+        // leave a zombie row the running-guard then lets a second finish pass.
+        let status = match status {
+            "succeeded" | "partial" | "failed" | "cancelled" | "interrupted" => status,
+            other => anyhow::bail!("finish_job: invalid status '{other}'"),
+        };
         let conn = self.conn.lock();
         let rows = conn.execute(
             "UPDATE jobs SET
@@ -1444,10 +1702,10 @@ impl DbHandle {
                 id,
                 status,
                 Utc::now().to_rfc3339(),
-                files_done,
-                files_skipped,
-                files_failed,
-                bytes_done,
+                files_done.max(0),
+                files_skipped.max(0),
+                files_failed.max(0),
+                bytes_done.max(0),
                 summary_json,
                 error_message
             ],
@@ -1462,8 +1720,8 @@ impl DbHandle {
     pub fn update_job_totals(&self, id: &str, files_total: i64, bytes_total: i64) -> Result<()> {
         let conn = self.conn.lock();
         let rows = conn.execute(
-            "UPDATE jobs SET files_total = ?2, bytes_total = ?3 WHERE id = ?1 AND status = 'running'",
-            params![id, files_total, bytes_total],
+            "UPDATE jobs SET files_total = ?2, bytes_total = ?3, heartbeat_at = ?4 WHERE id = ?1 AND status = 'running'",
+            params![id, files_total.max(0), bytes_total.max(0), Utc::now().to_rfc3339()],
         )?;
         if rows == 0 {
             anyhow::bail!("update_job_totals: job {id} not found or already finished");
@@ -1475,9 +1733,12 @@ impl DbHandle {
     /// removes their items). Running jobs are never pruned.
     pub fn prune_old_jobs(&self, keep: i64) -> Result<()> {
         let conn = self.conn.lock();
+        // Keep-set counts FINISHED jobs only: running jobs never consume
+        // retention slots (and are never deleted here).
         conn.execute(
             "DELETE FROM jobs WHERE status != 'running' AND id NOT IN (
-                 SELECT id FROM jobs ORDER BY started_at DESC, rowid DESC LIMIT ?1
+                 SELECT id FROM jobs WHERE status != 'running'
+                 ORDER BY started_at DESC, rowid DESC LIMIT ?1
              )",
             params![keep.max(50)],
         )?;
@@ -1496,20 +1757,31 @@ impl DbHandle {
         message: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
+        // Items only for still-running jobs: a job falsely recovered as
+        // interrupted by a concurrent open must not keep mutating history.
+        let rows = conn.execute(
             "INSERT INTO job_items (job_id, stage, source_path, dest_path, status, bytes, message, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND status = 'running')",
             params![
                 job_id,
                 stage,
                 source_path,
                 dest_path,
                 status,
-                bytes,
+                bytes.max(0),
                 message,
                 Utc::now().to_rfc3339()
             ],
         )?;
+        if rows == 0 {
+            anyhow::bail!("add_job_item: job {job_id} not found or already finished");
+        }
+        // Touch heartbeat so long-running owners stay fresh for recovery.
+        let _ = conn.execute(
+            "UPDATE jobs SET heartbeat_at = ?2 WHERE id = ?1 AND status = 'running'",
+            params![job_id, Utc::now().to_rfc3339()],
+        );
         Ok(())
     }
 
@@ -1543,13 +1815,23 @@ impl DbHandle {
     }
 
     pub fn list_job_items(&self, job_id: &str, limit: i64) -> Result<Vec<JobItemRecord>> {
+        self.list_job_items_offset(job_id, limit, 0)
+    }
+
+    pub fn list_job_items_offset(
+        &self,
+        job_id: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<JobItemRecord>> {
         let limit = if limit <= 0 { 500 } else { limit.min(5000) };
+        let offset = offset.max(0);
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, job_id, stage, source_path, dest_path, status, bytes, message, created_at
-             FROM job_items WHERE job_id = ?1 ORDER BY id ASC LIMIT ?2",
+             FROM job_items WHERE job_id = ?1 ORDER BY id ASC LIMIT ?2 OFFSET ?3",
         )?;
-        let rows = stmt.query_map(params![job_id, limit], |r| {
+        let rows = stmt.query_map(params![job_id, limit, offset], |r| {
             Ok(JobItemRecord {
                 id: r.get(0)?,
                 job_id: r.get(1)?,
@@ -1648,5 +1930,108 @@ mod tests {
         assert_eq!(reloaded.pending_download_count, 0);
         // Existing last_sync_at is preserved on direction-only switch (only verify/pending reset)
         assert!(reloaded.last_sync_at.is_some());
+    }
+
+    #[test]
+    fn job_lifecycle_guards_roundtrip() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(&dir.path().join("state.db")).unwrap();
+
+        // Happy path + items while running.
+        let job = db.create_job("pipeline", "Import", 3, 300).unwrap();
+        db.add_job_item(&job, "import", "a.jpg", None, "done", 100, None)
+            .unwrap();
+        db.update_job_totals(&job, 5, 500).unwrap();
+        db.finish_job(&job, "succeeded", 5, 0, 0, 500, Some("{}"), None)
+            .unwrap();
+
+        // Double-finish bails; totals/items after finish bail; invalid
+        // status bails; missing job bails.
+        assert!(db
+            .finish_job(&job, "succeeded", 9, 9, 9, 9, None, None)
+            .is_err());
+        assert!(db.update_job_totals(&job, 9, 9).is_err());
+        assert!(db
+            .add_job_item(&job, "import", "b.jpg", None, "done", 1, None)
+            .is_err());
+        let job2 = db.create_job("cloud", "Sync", 0, 0).unwrap();
+        assert!(db
+            .finish_job(&job2, "running", 0, 0, 0, 0, None, None)
+            .is_err());
+        assert!(db
+            .finish_job(&job2, "bogus-status", 0, 0, 0, 0, None, None)
+            .is_err());
+        assert!(db
+            .finish_job("no-such-job", "failed", 0, 0, 1, 0, None, Some("x"))
+            .is_err());
+        assert!(db
+            .add_job_item("no-such-job", "import", "x", None, "done", 1, None)
+            .is_err());
+
+        // Negative counts clamp to 0, never stored.
+        db.finish_job(&job2, "failed", -5, -1, 3, -99, None, Some("err"))
+            .unwrap();
+        let jobs = db.list_jobs(10).unwrap();
+        let j2 = jobs.iter().find(|j| j.id == job2).unwrap();
+        assert_eq!(j2.files_done, 0);
+        assert_eq!(j2.bytes_done, 0);
+        assert_eq!(j2.files_failed, 3);
+
+        // Prune keeps running jobs (and their items) but cascades old finished.
+        let running = db.create_job("geotag", "Tag", 1, 1).unwrap();
+        db.add_job_item(&running, "geotag", "p.jpg", None, "done", 1, None)
+            .unwrap();
+        db.prune_old_jobs(50).unwrap();
+        let after = db.list_jobs(10).unwrap();
+        assert!(after.iter().any(|j| j.id == running));
+        let items = db.list_job_items_offset(&running, 10, 0).unwrap();
+        assert_eq!(items.len(), 1);
+        db.finish_job(&running, "succeeded", 1, 0, 0, 1, None, None)
+            .unwrap();
+
+        // Offset pagination returns the tail.
+        let job3 = db.create_job("pipeline", "Many", 0, 0).unwrap();
+        for i in 0..5 {
+            db.add_job_item(&job3, "import", &format!("f{i}.jpg"), None, "done", 1, None)
+                .unwrap();
+        }
+        let page1 = db.list_job_items_offset(&job3, 2, 0).unwrap();
+        let page2 = db.list_job_items_offset(&job3, 2, 2).unwrap();
+        let page3 = db.list_job_items_offset(&job3, 2, 4).unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page3.len(), 1);
+        assert_ne!(page1[0].id, page3[0].id);
+        db.finish_job(&job3, "succeeded", 5, 0, 0, 5, None, None)
+            .unwrap();
+
+        // Fresh other-owner job is NOT recovered at open; backdated is.
+        let other = DbHandle {
+            conn: std::sync::Arc::clone(&db.conn),
+            owner_id: "other-owner".into(),
+        };
+        let foreign = other.create_job("cloud", "Foreign", 0, 0).unwrap();
+        let reopened = DbHandle::open(&dir.path().join("state.db")).unwrap();
+        let jobs = reopened.list_jobs(10).unwrap();
+        assert_eq!(
+            jobs.iter().find(|j| j.id == foreign).unwrap().status,
+            "running",
+            "fresh foreign job must survive open"
+        );
+        {
+            let conn = other.conn.lock();
+            let stale = (Utc::now() - chrono::Duration::seconds(3600)).to_rfc3339();
+            conn.execute(
+                "UPDATE jobs SET heartbeat_at = ?1, started_at = ?1 WHERE id = ?2",
+                params![stale, foreign],
+            )
+            .unwrap();
+        }
+        let reopened2 = DbHandle::open(&dir.path().join("state.db")).unwrap();
+        let jobs = reopened2.list_jobs(10).unwrap();
+        assert_eq!(
+            jobs.iter().find(|j| j.id == foreign).unwrap().status,
+            "interrupted"
+        );
     }
 }

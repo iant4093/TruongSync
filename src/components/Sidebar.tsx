@@ -36,22 +36,34 @@ export const Sidebar: React.FC = () => {
   const refreshTools = useSyncStore((s) => s.refreshTools);
   const toolsReady = toolsChecked || tools !== null;
 
-  // Revalidate tools when the tray app window regains focus/visibility.
+  // Revalidate tools when the tray app window regains visibility. ONE
+  // listener (visibilitychange; focus fires alongside and duplicated
+  // probes on every alt-tab) plus a 10s throttle.
+  const lastToolsRefreshRef = React.useRef(0);
   useEffect(() => {
     const onShow = () => {
-      if (document.visibilityState === 'visible') void refreshTools();
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastToolsRefreshRef.current < 10_000) return;
+      lastToolsRefreshRef.current = now;
+      void refreshTools();
     };
     document.addEventListener('visibilitychange', onShow);
-    window.addEventListener('focus', onShow);
     return () => {
       document.removeEventListener('visibilitychange', onShow);
-      window.removeEventListener('focus', onShow);
     };
   }, [refreshTools]);
 
   const sdReady = volumes.filter((v) => v.has_dcim && v.writable).length;
   const sdCount = volumes.filter((v) => v.has_dcim).length;
-  const driveConnected = Boolean(tools?.rclone.available && tools?.rclone_config_exists);
+  const enabledCloud = cloudProfiles.filter((p) => p.enabled);
+  const driveConnected = Boolean(
+    tools?.rclone.available &&
+      tools?.rclone_config_exists &&
+      enabledCloud.some((p) =>
+        (tools?.rclone_remotes ?? []).includes(p.remote_name.trim().replace(/:$/, '')),
+      ),
+  );
   const isStale = (p: (typeof cloudProfiles)[number]) => {
     if (
       p.last_status === 'failed' ||
@@ -65,7 +77,7 @@ export const Sidebar: React.FC = () => {
     const ageMs = Date.now() - Date.parse(p.last_sync_at);
     return Number.isFinite(ageMs) && ageMs >= p.stale_after_days * 86_400_000;
   };
-  const staleCloud = cloudProfiles.some(isStale);
+  const staleCloud = enabledCloud.some(isStale);
 
   return (
     <aside className="app-sidebar">
@@ -100,7 +112,7 @@ export const Sidebar: React.FC = () => {
             <span>SD Cards</span>
             <span>
               {sdReady > 0
-                ? `${sdReady} ready`
+                ? `${sdReady} ready${sdCount > sdReady ? ` · ${sdCount - sdReady} read-only` : ''}`
                 : sdCount > 0
                   ? `${sdCount} (read-only)`
                   : 'None'}
@@ -116,7 +128,7 @@ export const Sidebar: React.FC = () => {
               <span>
                 {!toolsReady
                   ? 'Checking…'
-                  : toolsError && !tools
+                  : toolsError
                     ? 'Check failed'
                     : driveConnected
                       ? staleCloud

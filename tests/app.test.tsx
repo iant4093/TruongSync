@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { api, formatBytes, formatDurationMs, formatRelativeAge } from '../src/lib/tauri';
 import { FreshnessBadge } from '../src/components/ui';
 import { QuickSetupCard } from '../src/components/QuickSetupCard';
@@ -8,6 +8,8 @@ import { ImportView } from '../src/components/views/ImportView';
 import { SettingsView } from '../src/components/views/SettingsView';
 import { App } from '../src/App';
 import { useSyncStore } from '../src/store/useSyncStore';
+import { useFeedback } from '../src/store/feedback';
+import { ContextMenuHost } from '../src/components/ContextMenuHost';
 import type { AppSettings, ImportPreset, ToolsStatus } from '../src/types/api';
 
 const BASE_SETTINGS: AppSettings = {
@@ -62,6 +64,8 @@ const BASE_PRESET: ImportPreset = {
 describe('TruongSync formatting & UI components', () => {
   beforeEach(() => {
     localStorage.clear();
+    useFeedback.getState().clearAll();
+    useFeedback.setState({ toasts: [], confirm: null });
     useSyncStore.setState({
       activeNav: 'import',
       settings: null,
@@ -404,5 +408,165 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.getByText('✓ SD Import Complete')).toBeTruthy();
     expect(screen.getByText(/42 \/ 120 files · 64\.0 MB \/ 128 MB/)).toBeTruthy();
     expect(screen.getByText('24.0 MB/s')).toBeTruthy();
+  });
+
+  it('context menu Copy/Cut act on the LIVE selection made while the menu is open', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText, readText: vi.fn().mockResolvedValue('') },
+      configurable: true,
+    });
+    render(
+      <>
+        <input data-testid="ctx-input" defaultValue="hello world" />
+        <ContextMenuHost />
+      </>,
+    );
+    const input = screen.getByTestId('ctx-input') as HTMLInputElement;
+    input.setSelectionRange(6, 11); // "world" selected at open time
+    fireEvent.contextMenu(input);
+    expect(screen.getByRole('menuitem', { name: 'Copy' })).toBeTruthy();
+    // Selection changes while the menu is open: actions must use the live one.
+    input.setSelectionRange(0, 5);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('hello'));
+
+    input.setSelectionRange(0, 5);
+    fireEvent.contextMenu(input);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Cut' }));
+    await waitFor(() => expect(input.value).toBe(' world'));
+    expect(writeText).toHaveBeenLastCalledWith('hello');
+  });
+
+  const scanResult = (groups: Array<{ date: string; raw: number }>) => ({
+    source_root: '/card',
+    files: [],
+    date_groups: groups.map((g) => ({
+      date: g.date,
+      raw_count: g.raw,
+      jpeg_count: 0,
+      video_count: 0,
+      total_bytes: g.raw * 100,
+    })),
+    raw_count: groups.reduce((a, g) => a + g.raw, 0),
+    jpeg_count: 0,
+    video_count: 0,
+    total_bytes: groups.reduce((a, g) => a + g.raw * 100, 0),
+    earliest_utc: null,
+    latest_utc: null,
+    ignored_mac_metadata_count: 0,
+    zero_byte_files: [],
+    unreadable_files: [],
+    coolpix_raw_count: 0,
+  });
+  const preflightOk = {
+    source_readable: true,
+    source_writable: true,
+    dest_free_bytes: 1_000_000_000,
+    required_bytes: 100,
+    safety_buffer_bytes: 0,
+    space_ok: true,
+    zero_byte_files: [],
+    unreadable_files: [],
+    warnings: [],
+    blockers: [],
+  };
+
+  it('copy-mode import reruns preflight via nonce and banner clears on input edit', async () => {
+    const scanSpy = vi.spyOn(api, 'scanCard').mockResolvedValue(scanResult([{ date: '2026-11-01', raw: 1 }]) as never);
+    const preflightSpy = vi.spyOn(api, 'preflightImport').mockResolvedValue(preflightOk as never);
+    const pipelineSpy = vi.spyOn(api, 'runImportPipeline').mockResolvedValue({
+      job_id: 'j1',
+      import: {
+        files_total: 1,
+        files_moved: 1,
+        files_skipped: 0,
+        files_failed: 0,
+        bytes_transferred: 100,
+        duration_ms: 5,
+        shoot_roots: [],
+        dest_photo_paths: [],
+        failures: [],
+        warnings: [],
+      },
+      geotag: null,
+      cloud_synced_profiles: 0,
+      external_synced_profiles: 0,
+      ejected: false,
+      cancelled: false,
+      stage_errors: 0,
+      notes: [],
+    } as never);
+    useSyncStore.setState({
+      settings: BASE_SETTINGS,
+      presets: [{ ...BASE_PRESET, transfer_mode: 'copy' }],
+      cloudProfiles: [],
+      externalProfiles: [],
+      volumes: [],
+    });
+
+    render(<ImportView />);
+    act(() => {
+      useSyncStore.getState().setPendingAutoImportPath('/card');
+    });
+    const shootInput = await screen.findByPlaceholderText('e.g., Weekend Shoot');
+    await waitFor(() => expect(preflightSpy.mock.calls.length).toBeGreaterThanOrEqual(1));
+    fireEvent.change(shootInput, { target: { value: 'My Shoot' } });
+
+    const importBtn = await screen.findByRole('button', { name: /Copy 1 Files/ });
+    await waitFor(() => expect((importBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(importBtn);
+    await waitFor(() => expect(preflightSpy.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(pipelineSpy).toHaveBeenCalled();
+    expect(await screen.findByText(/Import finished/)).toBeTruthy();
+
+    // Editing naming inputs invalidates the stale summary banner.
+    fireEvent.change(shootInput, { target: { value: 'Changed Shoot' } });
+    await waitFor(() => expect(screen.queryByText(/Import finished/)).toBeNull());
+    scanSpy.mockRestore();
+    preflightSpy.mockRestore();
+    pipelineSpy.mockRestore();
+  });
+
+  it('same-source rescan preserves an excluded date row', async () => {
+    const scanSpy = vi
+      .spyOn(api, 'scanCard')
+      .mockResolvedValue(
+        scanResult([
+          { date: '2026-11-01', raw: 1 },
+          { date: '2026-11-02', raw: 1 },
+        ]) as never,
+      );
+    vi.spyOn(api, 'preflightImport').mockResolvedValue(preflightOk as never);
+    useSyncStore.setState({
+      settings: BASE_SETTINGS,
+      presets: [BASE_PRESET],
+      cloudProfiles: [],
+      externalProfiles: [],
+      volumes: [],
+    });
+
+    render(<ImportView />);
+    act(() => {
+      useSyncStore.getState().setPendingAutoImportPath('/card');
+    });
+    await screen.findAllByPlaceholderText('Shoot name for this date');
+    // Exclude the first date.
+    const label = screen.getByText('2026-11-01').closest('label') as HTMLLabelElement;
+    const checkbox = label.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    fireEvent.click(checkbox);
+    expect(screen.getAllByPlaceholderText('Shoot name for this date')).toHaveLength(1);
+
+    // Rescan the SAME source: exclusion must survive (lastGoodSource).
+    act(() => {
+      useSyncStore.getState().setPendingAutoImportPath('/card');
+    });
+    await waitFor(() => expect(scanSpy.mock.calls.length).toBeGreaterThanOrEqual(2));
+    // Wait for the rescan render to settle, then assert still excluded.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(screen.getAllByPlaceholderText('Shoot name for this date')).toHaveLength(1);
+    scanSpy.mockRestore();
   });
 });

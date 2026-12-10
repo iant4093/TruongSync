@@ -37,8 +37,11 @@ function isEditableElement(el: Element | null): el is HTMLInputElement | HTMLTex
   if (!el) return false;
   if (el instanceof HTMLTextAreaElement) return true;
   if (el instanceof HTMLInputElement) {
+    // email/number excluded: selectionStart is null there (Copy/Cut would
+    // permanently disable) and programmatic value sets sanitize invalid
+    // floats to '' (paste would wipe the field). Native Ctrl+V/A work.
     const t = el.type.toLowerCase();
-    return ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].includes(t);
+    return ['text', 'search', 'url', 'tel', 'password'].includes(t);
   }
   return false;
 }
@@ -47,6 +50,7 @@ async function writeClipboard(text: string): Promise<void> {
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
+    return;
   } catch {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -54,12 +58,16 @@ async function writeClipboard(text: string): Promise<void> {
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
+    const ok = document.execCommand('copy');
     document.body.removeChild(ta);
+    if (!ok) throw new Error('Clipboard copy failed');
   }
 }
 
 function insertIntoEditable(el: HTMLInputElement | HTMLTextAreaElement, text: string) {
+  // Re-check live editability: the field may have become disabled/readOnly
+  // (or disconnected) while the menu was open; never mutate then.
+  if (!el.isConnected || el.disabled || el.readOnly) return;
   el.focus();
   const start = el.selectionStart ?? el.value.length;
   const end = el.selectionEnd ?? el.value.length;
@@ -85,15 +93,29 @@ function insertIntoEditable(el: HTMLInputElement | HTMLTextAreaElement, text: st
 
 export const ContextMenuHost: React.FC = () => {
   const [menu, setMenu] = useState<MenuState | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  // Offscreen sentinel while measuring: a stale pos from the previous menu
+  // would clamp the new menu's intrinsic width against a viewport edge.
+  const [pos, setPos] = useState<{ left: number; top: number }>({
+    left: -9999,
+    top: -9999,
+  });
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const close = useCallback(() => setMenu(null), []);
+  const close = useCallback(() => {
+    setMenu(null);
+    setPos({ left: -9999, top: -9999 });
+  }, []);
 
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
-      event.preventDefault();
       const target = event.target instanceof Element ? event.target : null;
+      // Right-clicking the open menu itself must not replace it with the
+      // general-nav menu.
+      if (target && menuRef.current?.contains(target)) {
+        event.preventDefault();
+        return;
+      }
+      event.preventDefault();
       const store = useSyncStore.getState();
       const items: ContextMenuItem[] = [];
 
@@ -181,7 +203,11 @@ export const ContextMenuHost: React.FC = () => {
       const volPath = volEl?.dataset.contextVolumePath;
       const volLabel = volEl?.dataset.contextVolumeLabel || volPath || 'Drive';
       if (volPath) {
-        const anyJobRunning = Object.keys(store.activeJobs).length > 0;
+        const scanActiveNow = () => {
+          const st = useSyncStore.getState();
+          return st.cardScanning || Object.keys(st.activeJobs).length > 0;
+        };
+        const anyJobRunning = scanActiveNow();
         items.push({
           id: 'scan-volume',
           label: `Scan "${volLabel}"`,
@@ -189,7 +215,13 @@ export const ContextMenuHost: React.FC = () => {
           dividerBefore: items.length > 0,
           disabled: anyJobRunning,
           onSelect: () => {
-            if (Object.keys(useSyncStore.getState().activeJobs).length > 0) return;
+            if (scanActiveNow()) {
+              notifyError(
+                new Error('A scan or job is already running; wait for it to finish.'),
+                'Cannot scan now',
+              );
+              return;
+            }
             store.setActiveNav('import');
             store.setPendingAutoImportPath(volPath);
           },
@@ -200,15 +232,14 @@ export const ContextMenuHost: React.FC = () => {
           icon: <EjectIcon size={13} />,
           disabled: anyJobRunning,
           onSelect: async () => {
-            if (Object.keys(useSyncStore.getState().activeJobs).length > 0) {
+            if (scanActiveNow()) {
               notifyError(
-                new Error('A job is running; wait for it to finish before ejecting.'),
+                new Error('A scan or job is running; wait for it to finish before ejecting.'),
                 'Cannot eject now',
               );
               return;
             }
             try {
-              await api.cancelActiveJob('card-scan').catch(() => false);
               await api.ejectVolume(volPath);
               notifySuccess(`Safely ejected "${volLabel}".`);
               await store.refreshVolumes();
@@ -392,7 +423,10 @@ export const ContextMenuHost: React.FC = () => {
       role="menu"
       aria-label="Context menu"
       style={{ left: pos.left, top: pos.top, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
-      onContextMenu={(e) => e.preventDefault()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
     >
       {menu.items.map((item) => (
         <React.Fragment key={item.id}>
@@ -404,7 +438,9 @@ export const ContextMenuHost: React.FC = () => {
             disabled={item.disabled}
             onClick={() => {
               close();
-              void item.onSelect();
+              void Promise.resolve(item.onSelect()).catch((err) =>
+                notifyError(err, 'Clipboard operation failed'),
+              );
             }}
           >
             <span className="context-menu-icon">{item.icon}</span>

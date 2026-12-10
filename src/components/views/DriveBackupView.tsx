@@ -89,6 +89,35 @@ export const DriveBackupView: React.FC = () => {
   const [reports, setReports] = useState<Record<string, ExternalVerifyReport>>({});
   const [reportSyncStamps, setReportSyncStamps] = useState<Record<string, string>>({});
 
+  // Strict volume match mirroring the backend (find_mounted_volume):
+  // exactly-one candidate; synthetic label:/serial: UUIDs additionally
+  // require the expected label. Hoisted function so effects can use it.
+  function matchVolumeStrict(p: ExternalProfile, vols: typeof volumes) {
+    const uuid = p.volume_uuid.trim();
+    const label = p.volume_label.trim();
+    const lower = uuid.toLowerCase();
+    const synthetic = lower.startsWith('label:') || lower.startsWith('serial:');
+    let expectedLabel: string | null = null;
+    if (uuid.length > 6 && lower.startsWith('label:')) {
+      const e = uuid.slice(6).trim();
+      expectedLabel = e !== '' ? e : null;
+    } else if (synthetic) {
+      expectedLabel = label !== '' ? label : null;
+    }
+    const matches = vols.filter((v) => {
+      if (uuid) {
+        return (
+          v.volume_uuid.trim().toLowerCase() === lower &&
+          (!synthetic ||
+            (expectedLabel !== null &&
+              v.label.trim().toLowerCase() === expectedLabel.toLowerCase()))
+        );
+      }
+      return Boolean(label) && v.label.trim().toLowerCase() === label.toLowerCase();
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   // Auto-invalidate stale verify reports when a background/pipeline/partial sync finishes
   // or when the external drive disconnects (skip while re-verify is in-flight to prevent flicker).
   useEffect(() => {
@@ -98,13 +127,7 @@ export const DriveBackupView: React.FC = () => {
       for (const id of Object.keys(prev)) {
         if (busyMap[id] === 'verify') continue;
         const p = externalProfiles.find((e) => e.id === id);
-        const connected = p
-          ? volumes.some((v) =>
-              p.volume_uuid
-                ? v.volume_uuid.toLowerCase() === p.volume_uuid.toLowerCase()
-                : Boolean(p.volume_label) && v.label.toLowerCase() === p.volume_label.toLowerCase(),
-            )
-          : false;
+        const connected = p ? matchVolumeStrict(p, volumes) !== undefined : false;
         if (!p || !connected || externalVerifyStamp(p) !== reportSyncStamps[id]) {
           delete next[id];
           changed = true;
@@ -136,19 +159,14 @@ export const DriveBackupView: React.FC = () => {
     });
   };
 
-  const matchVolume = (p: ExternalProfile) => {
-    const uuid = p.volume_uuid.trim();
-    const label = p.volume_label.trim();
-    const matches = volumes.filter((v) =>
-      uuid
-        ? v.volume_uuid.trim().toLowerCase() === uuid.toLowerCase()
-        : Boolean(label) && v.label.trim().toLowerCase() === label.toLowerCase(),
-    );
-    return matches.length === 1 ? matches[0] : undefined;
-  };
+  const matchVolume = (p: ExternalProfile) => matchVolumeStrict(p, volumes);
+
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const handleSave = async () => {
-    if (!editing) return;
+    if (!editing || savingProfile) return;
+    if (deletingId && deletingId === editing.id) return;
     if (!editing.name.trim() || !editing.local_root.trim() || !editing.volume_label.trim()) {
       notifyError('Name, local root, and target external drive are required.');
       return;
@@ -169,6 +187,11 @@ export const DriveBackupView: React.FC = () => {
       notifyError('Backup folder path must be relative to the drive root and contain no ".." segments.');
       return;
     }
+    // '.' (or './') would flatten onto the whole drive root.
+    if (!editing.relative_dest_path.split(/[\\/]/).some((s) => s !== '' && s !== '.')) {
+      notifyError('Backup folder path must name a folder inside the drive, not the drive root itself.');
+      return;
+    }
     if (editing.schedule_mode === 'daily') {
       const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(editing.schedule_value.trim());
       if (!m) {
@@ -176,8 +199,12 @@ export const DriveBackupView: React.FC = () => {
         return;
       }
     } else if (editing.schedule_mode === 'interval') {
+      if (!/^\d+$/.test(editing.schedule_value.trim())) {
+        notifyError('Interval schedule must be a whole number of hours between 1 and 168.');
+        return;
+      }
       const hrs = Number(editing.schedule_value.trim());
-      if (!Number.isInteger(hrs) || hrs < 1 || hrs > 168) {
+      if (hrs < 1 || hrs > 168) {
         notifyError('Interval schedule must be a whole number of hours between 1 and 168.');
         return;
       }
@@ -187,6 +214,7 @@ export const DriveBackupView: React.FC = () => {
       notifyError('Freshness warning days must be a whole number between 1 and 3650.');
       return;
     }
+    setSavingProfile(true);
     try {
       const savedId = editing.id;
       await api.saveExternalProfile({
@@ -195,7 +223,10 @@ export const DriveBackupView: React.FC = () => {
         volume_uuid: editing.volume_uuid.trim(),
         volume_label: editing.volume_label.trim(),
         relative_dest_path: editing.relative_dest_path.trim(),
-        schedule_value: editing.schedule_value.trim(),
+        schedule_value:
+          editing.schedule_mode === 'interval'
+            ? String(Number(editing.schedule_value.trim()))
+            : editing.schedule_value.trim(),
         stale_after_days: parsedDays,
       });
       if (savedId) {
@@ -210,6 +241,8 @@ export const DriveBackupView: React.FC = () => {
       await refreshProfiles();
     } catch (err) {
       notifyError(err, 'Failed to save external profile');
+    } finally {
+      setSavingProfile(false);
     }
   };
 
@@ -276,7 +309,7 @@ export const DriveBackupView: React.FC = () => {
     try {
       const res = await api.syncExternal(profile.id, restoreMode);
       const conflicts = res.conflicts_count ?? 0;
-      const summary = `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.pushed_count} pushed, ↓${res.pulled_count} pulled (${formatBytes(res.bytes_transferred)})`;
+      const summary = `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.pushed_count} pushed, ↓${res.pulled_count} pulled${res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} GPS backfills replaced` : ''} (${formatBytes(res.bytes_transferred)})`;
       if (res.failed_count > 0) {
         notifyError(`${summary} — ${res.failed_count} file(s) failed (see Activity for details).`);
       } else if (conflicts > 0) {
@@ -292,6 +325,19 @@ export const DriveBackupView: React.FC = () => {
         });
       }
       await refreshProfiles();
+      if (conflicts > 0) {
+        // Preserve the conflicts report across the profile refresh: restamp
+        // from the refreshed profile so the invalidation effect keeps it.
+        const fresh = useSyncStore
+          .getState()
+          .externalProfiles.find((e) => e.id === profile.id);
+        if (fresh) {
+          setReportSyncStamps((prev) => ({
+            ...prev,
+            [profile.id]: externalVerifyStamp(fresh),
+          }));
+        }
+      }
       await refreshJobs();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -325,12 +371,14 @@ export const DriveBackupView: React.FC = () => {
   };
 
   const handleDelete = async (profile: ExternalProfile) => {
+    if (deletingId || savingProfile) return;
     const ok = await confirmAction(
       `Remove external profile "${profile.name}"?`,
       'Remove Profile',
       'Only removes the backup profile from TruongSync. No files on your PC or external drive are touched.',
     );
     if (!ok) return;
+    setDeletingId(profile.id);
     try {
       await api.deleteExternalProfile(profile.id);
       setEditing((cur) => (cur?.id === profile.id ? null : cur));
@@ -343,6 +391,8 @@ export const DriveBackupView: React.FC = () => {
       await refreshProfiles();
     } catch (err) {
       notifyError(err, 'Failed to remove external profile');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -367,7 +417,7 @@ export const DriveBackupView: React.FC = () => {
         <div className="card" style={{ marginBottom: 18 }}>
           <div className="card-body stack-md">
             <strong>{editing.id ? 'Edit Backup Drive' : 'Add External Backup Drive'}</strong>
-            <fieldset disabled={Boolean(editing.id && busyMap[editing.id])} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+            <fieldset disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
             <div className="grid-2">
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span>Name</span>
@@ -554,10 +604,10 @@ export const DriveBackupView: React.FC = () => {
 
             </fieldset>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="button" onClick={() => setEditing(null)}>
+              <button type="button" className="button" disabled={savingProfile} onClick={() => setEditing(null)}>
                 Cancel
               </button>
-              <button type="button" className="button button-primary" disabled={Boolean(editing.id && busyMap[editing.id])} onClick={() => void handleSave()}>
+              <button type="button" className="button button-primary" disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])} onClick={() => void handleSave()}>
                 Save Backup Drive
               </button>
             </div>
@@ -582,6 +632,9 @@ export const DriveBackupView: React.FC = () => {
           {externalProfiles.map((p) => {
             const vol = matchVolume(p);
             const rep = reports[p.id];
+            const repRows = rep
+              ? [...rep.conflicts, ...rep.backfill_updates, ...rep.to_pull, ...rep.to_push]
+              : [];
             const busyKind = busyMap[p.id];
             const isBusy = Boolean(busyKind);
             return (
@@ -601,6 +654,7 @@ export const DriveBackupView: React.FC = () => {
                       </Badge>
                       <FreshnessBadge
                         lastSyncAt={p.last_sync_at}
+                        lastVerifyAt={p.last_verify_at}
                         lastStatus={p.last_status}
                         staleAfterDays={p.stale_after_days}
                       />
@@ -609,7 +663,7 @@ export const DriveBackupView: React.FC = () => {
                       </Badge>
                     </div>
                     <div className="mono muted">
-                      {p.local_root} {p.direction === 'push_only' ? '→' : '↔'} [{p.volume_label}]/{p.relative_dest_path}
+                      {p.local_root} {p.direction === 'push_only' ? '→' : '↔'} [{vol?.label ?? p.volume_label}]/{p.relative_dest_path}
                     </div>
                     {(p.pending_push_count > 0 || p.pending_pull_count > 0) && (
                       <div className="row-wrap">
@@ -680,7 +734,7 @@ export const DriveBackupView: React.FC = () => {
                       type="button"
                       className="icon-button button-danger-quiet"
                       title="Remove profile"
-                      disabled={isBusy}
+                      disabled={isBusy || deletingId === p.id || savingProfile}
                       onClick={() => void handleDelete(p)}
                     >
                       <Trash2 size={14} />
@@ -751,12 +805,7 @@ export const DriveBackupView: React.FC = () => {
                             </tr>
                           </thead>
                           <tbody>
-                            {[
-                              ...rep.backfill_updates,
-                              ...rep.to_pull,
-                              ...rep.to_push,
-                              ...rep.conflicts,
-                            ]
+                            {repRows
                               .slice(0, 150)
                               .map((d) => (
                                 <tr key={`${d.direction}:${d.rel_path}`}>
@@ -782,6 +831,12 @@ export const DriveBackupView: React.FC = () => {
                               ))}
                           </tbody>
                         </table>
+                        {repRows.length > 150 && (
+                          <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                            Showing 150 of {repRows.length.toLocaleString()} difference(s) —{' '}
+                            {repRows.length - 150} more not shown. Run Check Differences to see them.
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

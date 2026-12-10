@@ -28,18 +28,23 @@ export function Dropdown<T extends string | number>({
   const triggerId = `${id}-trigger`;
   const activeNav = useSyncStore((s) => s.activeNav);
   const trigger = useRef<HTMLButtonElement>(null);
+  const lastPosSig = useRef('');
   const menu = useRef<HTMLUListElement>(null);
   const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
   const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(0);
+  // Highlight tracked by option KEY, not index: same-length reorders (async
+  // option lists) must not retarget highlight/Enter to the new occupant of
+  // a stale index.
+  const [activeKey, setActiveKey] = useState<T | null>(null);
   const [position, setPosition] = useState<CSSProperties>({});
   const selected = options.findIndex(([key]) => key === value);
-  // Clamp the highlight into range whenever options shrink (or reorder):
-  // aria-activedescendant and Enter must never target a stale index.
-  const activeSafe = Math.min(active, Math.max(0, options.length - 1));
-  useEffect(() => {
-    setActive((cur) => Math.min(cur, Math.max(0, options.length - 1)));
-  }, [options.length]);
+  const activeIdxRaw =
+    activeKey === null ? -1 : options.findIndex(([key]) => key === activeKey);
+  const activeSafe =
+    activeIdxRaw >= 0
+      ? activeIdxRaw
+      : Math.max(0, Math.min(selected >= 0 ? selected : 0, Math.max(0, options.length - 1)));
+  const effectiveOpen = open && !disabled && options.length > 0;
 
   // Close any open portaled menu when switching tabs so hidden views never keep portals visible
   // or swallow Escape key events.
@@ -52,9 +57,12 @@ export function Dropdown<T extends string | number>({
   }, [disabled, options.length]);
 
   useEffect(() => {
-    if (!open) return;
-    optionRefs.current[activeSafe]?.scrollIntoView({ block: 'nearest' });
-  }, [open, activeSafe]);
+    if (!effectiveOpen) return;
+    const el = optionRefs.current[activeSafe];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [effectiveOpen, activeSafe]);
 
   const choose = (index: number) => {
     if (disabled) return;
@@ -65,7 +73,7 @@ export function Dropdown<T extends string | number>({
   };
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!effectiveOpen) return;
     const place = () => {
       const rect = trigger.current?.getBoundingClientRect();
       if (!rect) return;
@@ -75,14 +83,19 @@ export function Dropdown<T extends string | number>({
       const above = rect.top - inset - gap;
       const upwards = below < Math.min(options.length * 34 + 12, 240) && above > below;
       const width = Math.min(window.innerWidth - 2 * inset, Math.max(150, rect.width));
-      setPosition({
+      const next: CSSProperties = {
         left: Math.max(inset, Math.min(rect.left, window.innerWidth - width - inset)),
         width,
         maxHeight: Math.max(0, Math.min(256, upwards ? above : below)),
         ...(upwards
           ? { bottom: window.innerHeight - rect.top + gap }
           : { top: rect.bottom + gap }),
-      });
+      };
+      const sig = JSON.stringify(next);
+      if (sig !== lastPosSig.current) {
+        lastPosSig.current = sig;
+        setPosition(next);
+      }
     };
     place();
     window.addEventListener('resize', place);
@@ -94,15 +107,25 @@ export function Dropdown<T extends string | number>({
         ? new ResizeObserver(() => place())
         : null;
     if (ro && trigger.current) ro.observe(trigger.current);
+    // Pure translation (layout shift/transform, no scroll/resize/size
+    // change) is invisible to both: poll rects per frame while open and
+    // re-place only on change (sig-guarded above).
+    let raf = 0;
+    const tick = () => {
+      place();
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
     return () => {
+      cancelAnimationFrame(raf);
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
       ro?.disconnect();
     };
-  }, [open, options.length]);
+  }, [effectiveOpen, options.length]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!effectiveOpen) return;
     const layer = pushEscapeLayer();
     const dismiss = (event: Event) => {
       if (
@@ -128,25 +151,30 @@ export function Dropdown<T extends string | number>({
       document.removeEventListener('keydown', onDocKeyDown);
       popEscapeLayer(layer);
     };
-  }, [open]);
+  }, [effectiveOpen]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const last = options.length - 1;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const step = event.key === 'ArrowDown' ? 1 : -1;
-      setActive(open ? Math.min(last, Math.max(0, active + step)) : Math.max(0, selected));
+      const base = effectiveOpen ? activeSafe : Math.max(0, selected);
+      const next = Math.min(last, Math.max(0, base + step));
+      const opt = options[next];
+      if (opt) setActiveKey(opt[0]);
       setOpen(true);
-    } else if (open && event.key === 'Home') {
+    } else if (effectiveOpen && event.key === 'Home') {
       event.preventDefault();
-      setActive(0);
-    } else if (open && event.key === 'End') {
+      const opt = options[0];
+      if (opt) setActiveKey(opt[0]);
+    } else if (effectiveOpen && event.key === 'End') {
       event.preventDefault();
-      setActive(last);
-    } else if (open && (event.key === 'Enter' || event.key === ' ')) {
+      const opt = options[last];
+      if (opt) setActiveKey(opt[0]);
+    } else if (effectiveOpen && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       choose(activeSafe);
-    } else if (open && event.key === 'Tab') {
+    } else if (effectiveOpen && event.key === 'Tab') {
       setOpen(false);
     }
   };
@@ -161,12 +189,13 @@ export function Dropdown<T extends string | number>({
         role="combobox"
         aria-label={label}
         aria-haspopup="listbox"
-        aria-activedescendant={open ? `${id}-opt-${activeSafe}` : undefined}
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
+        aria-activedescendant={effectiveOpen ? `${id}-opt-${activeSafe}` : undefined}
+        aria-expanded={effectiveOpen}
+        aria-controls={effectiveOpen ? id : undefined}
         disabled={disabled || options.length === 0}
         onClick={() => {
-          setActive(Math.max(0, selected));
+          const opt = options[Math.max(0, selected)];
+          setActiveKey(opt ? opt[0] : null);
           setOpen(!open);
         }}
         onKeyDown={onKeyDown}
@@ -174,7 +203,7 @@ export function Dropdown<T extends string | number>({
         <span>{options[selected]?.[1] ?? placeholder}</span>
         <ChevronDown size={14} aria-hidden="true" />
       </button>
-      {open &&
+      {effectiveOpen &&
         createPortal(
           <ul ref={menu} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={position}>
             {options.map(([key, text], index) => (
@@ -187,7 +216,7 @@ export function Dropdown<T extends string | number>({
                 role="option"
                 aria-selected={key === value}
                 className={index === activeSafe ? 'is-highlighted' : undefined}
-                onMouseEnter={() => setActive(index)}
+                onMouseEnter={() => setActiveKey(key)}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => choose(index)}
               >

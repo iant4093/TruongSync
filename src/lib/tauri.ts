@@ -167,7 +167,13 @@ export function formatBytes(bytes: number | null | undefined): string {
     val /= 1024;
     u++;
   }
-  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[u]}`;
+  const fmt = (v: number) => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2));
+  // Rounding can reach 1024 (1048575 B → "1024 KB"): promote once.
+  if (Number(fmt(val)) >= 1024 && u < units.length - 1) {
+    val /= 1024;
+    u += 1;
+  }
+  return `${fmt(val)} ${units[u]}`;
 }
 
 export function formatDurationMs(ms: number): string {

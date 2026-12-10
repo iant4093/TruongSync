@@ -40,29 +40,36 @@ export const Badge: React.FC<{ children: React.ReactNode; tone?: BadgeTone }> = 
 
 export const FreshnessBadge: React.FC<{
   lastSyncAt: string | null | undefined;
+  lastVerifyAt?: string | null;
   lastStatus: string;
   staleAfterDays: number;
-}> = ({ lastSyncAt, lastStatus, staleAfterDays }) => {
-  const age = formatRelativeAge(lastSyncAt);
+}> = ({ lastSyncAt, lastVerifyAt, lastStatus, staleAfterDays }) => {
+  // Age/staleness base = the NEWER of sync/verify: a just-run Check on a
+  // never-synced profile must not read "Never synced"/"Stale" forever.
+  const verifyNewer =
+    !!lastVerifyAt &&
+    (!lastSyncAt || Date.parse(lastVerifyAt) > Date.parse(lastSyncAt));
+  const age = formatRelativeAge(verifyNewer ? lastVerifyAt : lastSyncAt);
+  const ageLabel = verifyNewer ? `Checked ${age.label}` : age.label;
   if (lastStatus === 'failed') {
-    return <Badge tone="danger">Failed · {age.label}</Badge>;
+    return <Badge tone="danger">Failed · {ageLabel}</Badge>;
   }
   if (lastStatus === 'needs_review') {
-    return <Badge tone="warn">Review needed · {age.label}</Badge>;
+    return <Badge tone="warn">Review needed · {ageLabel}</Badge>;
   }
   if (lastStatus === 'partial') {
-    return <Badge tone="warn">Partial · {age.label}</Badge>;
+    return <Badge tone="warn">Partial · {ageLabel}</Badge>;
   }
   if (age.days === null) {
     return <Badge tone="warn">Never synced</Badge>;
   }
   if (age.days >= staleAfterDays) {
-    return <Badge tone="warn">Stale · {age.label}</Badge>;
+    return <Badge tone="warn">Stale · {ageLabel}</Badge>;
   }
   if (lastStatus === 'behind') {
-    return <Badge tone="info">Changes pending · {age.label}</Badge>;
+    return <Badge tone="info">Changes pending · {ageLabel}</Badge>;
   }
-  return <Badge tone="ok">Up to date · {age.label}</Badge>;
+  return <Badge tone="ok">Up to date · {ageLabel}</Badge>;
 };
 
 export const ToggleRow: React.FC<{
@@ -72,7 +79,7 @@ export const ToggleRow: React.FC<{
   disabled?: boolean;
   onChange: (next: boolean) => void;
 }> = ({ label, description, checked, disabled = false, onChange }) => (
-  <label className="toggle-row">
+  <label className={`toggle-row${disabled ? ' is-disabled' : ''}`} aria-disabled={disabled || undefined}>
     <span>
       {label}
       {description && <div className="toggle-description">{description}</div>}

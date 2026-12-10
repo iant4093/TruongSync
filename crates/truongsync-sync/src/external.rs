@@ -16,7 +16,7 @@ use truongsync_db::models::{
     ExternalProfile, ManifestEntry,
 };
 use truongsync_db::DbHandle;
-use truongsync_geo::exiftool::{compute_file_md5, compute_file_md5_with_buf};
+use truongsync_ingest::transfer::{compute_file_md5, compute_file_md5_with_buf};
 use truongsync_ingest::volumes::{disk_free_bytes, find_mounted_volume, DetectedVolume};
 use walkdir::WalkDir;
 
@@ -64,24 +64,52 @@ struct FileEntry {
 }
 
 /// Strictly matches TruongSync / Backup-Photos timestamped marker files (never arbitrary user `.txt` notes).
+/// Case-insensitive prefix/extension; tail must be exactly `YYYY-MM-DD.txt`
+/// or `YYYY-MM-DD HH-MM-SS.txt` with a valid month/day.
 fn is_timestamped_marker_filename(name: &str) -> bool {
-    if !name.ends_with(".txt") || name.contains('/') || name.contains('\\') {
+    if name.contains('/') || name.contains('\\') {
         return false;
     }
-    let rest = name
-        .strip_prefix("Last Sync - ")
-        .or_else(|| name.strip_prefix("Last Backup - "))
-        .or_else(|| name.strip_prefix("Last Backup "));
+    let lower = name.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("last sync - ")
+        .or_else(|| lower.strip_prefix("last backup - "))
+        .or_else(|| lower.strip_prefix("last backup "));
     let Some(r) = rest else {
         return false;
     };
-    let b = r.as_bytes();
-    b.len() >= 10
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[7] == b'-'
-        && b[8..10].iter().all(u8::is_ascii_digit)
+    let valid_tail = |tail: &str| -> bool {
+        let b = tail.as_bytes();
+        b.len() == 4
+            && b.iter().all(u8::is_ascii_digit)
+            && (1..=12).contains(&tail.parse::<u32>().unwrap_or(0))
+    };
+    let _ = valid_tail;
+    let bytes_ok = |s: &str| -> bool {
+        let b = s.as_bytes();
+        b.len() >= 10
+            && b[0..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[7] == b'-'
+            && b[8..10].iter().all(u8::is_ascii_digit)
+            && (1..=12).contains(&s[5..7].parse::<u32>().unwrap_or(0))
+            && (1..=31).contains(&s[8..10].parse::<u32>().unwrap_or(0))
+    };
+    if !bytes_ok(r) {
+        return false;
+    }
+    let tail = &r[10..];
+    tail == ".txt"
+        || (tail.len() == 13
+            && tail.starts_with(" ")
+            && tail.ends_with(".txt")
+            && tail[1..3].bytes().all(|b| b.is_ascii_digit())
+            && tail.as_bytes()[3] == b'-'
+            && tail[4..6].bytes().all(|b| b.is_ascii_digit())
+            && tail.as_bytes()[6] == b'-'
+            && tail[7..9].bytes().all(|b| b.is_ascii_digit())
+            && tail.as_bytes()[9] == b'.')
 }
 
 fn scan_dir(
@@ -94,6 +122,7 @@ fn scan_dir(
     let mut map = HashMap::new();
     let mut exact_collisions = HashSet::new();
     let mut ignored_mac = 0usize;
+    let mut aria2_controls: HashSet<PathBuf> = HashSet::new();
     if !root.exists() {
         if must_exist {
             return Err(anyhow!(
@@ -111,6 +140,11 @@ fn scan_dir(
                 return true;
             }
             let name = e.file_name().to_string_lossy();
+            // Safari download bundles (*.download dirs) are incomplete
+            // downloads, never library content.
+            if name.to_ascii_lowercase().ends_with(".download") {
+                return false;
+            }
             !is_mac_metadata_path(&name) && !matches_exclude_patterns(&name, exclude_patterns)
         })
     {
@@ -127,16 +161,26 @@ fn scan_dir(
             continue;
         };
         let lower_rel = rel.to_ascii_lowercase();
+        let leaf = rel.rsplit('/').next().unwrap_or(&rel);
+        let is_tempfile_leaf = leaf.len() == 10
+            && leaf.starts_with(".tmp")
+            && leaf[4..].chars().all(|c| c.is_ascii_alphanumeric());
         if is_mac_metadata_path(&rel)
             || matches_exclude_patterns(&rel, exclude_patterns)
             || lower_rel.ends_with(".truongsync.part")
             || lower_rel.ends_with(".partial")
+            || lower_rel.ends_with(".part")
+            || lower_rel.ends_with(".opdownload")
             || lower_rel.ends_with(".crdownload")
             || lower_rel.ends_with(".download")
             || lower_rel.ends_with(".aria2")
             || lower_rel.ends_with("_exiftool_tmp")
+            || is_tempfile_leaf
             || (ignore_root_markers && is_timestamped_marker_filename(&rel))
         {
+            if lower_rel.ends_with(".aria2") {
+                aria2_controls.insert(p.to_path_buf());
+            }
             ignored_mac += 1;
             continue;
         }
@@ -161,6 +205,19 @@ fn scan_dir(
             },
         );
     }
+    // aria2: a data file with a live `.aria2` control sibling is an
+    // incomplete download, not library content.
+    if !aria2_controls.is_empty() {
+        let data_paths: HashSet<PathBuf> = aria2_controls
+            .iter()
+            .filter_map(|ctrl| {
+                let name = ctrl.file_name()?.to_string_lossy().into_owned();
+                let data_name = name.strip_suffix(".aria2")?;
+                Some(ctrl.with_file_name(data_name))
+            })
+            .collect();
+        map.retain(|_, entry| !data_paths.contains(&entry.abs_path));
+    }
     Ok((map, exact_collisions, ignored_mac))
 }
 
@@ -178,7 +235,15 @@ pub fn resolve_external_target(profile: &ExternalProfile) -> Option<(DetectedVol
     if rel.starts_with(['/', '\\']) {
         return None;
     }
+    // A dest of only `.`/empty segments flattens onto the volume root.
+    let has_real_segment = rel.split(['/', '\\']).any(|s| !s.is_empty() && s != ".");
+    if !has_real_segment {
+        return None;
+    }
     let dest = join_rel_path(Path::new(&vol.mount_path), rel);
+    if dest.as_path() == Path::new(&vol.mount_path) {
+        return None;
+    }
     Some((vol, dest))
 }
 
@@ -186,6 +251,19 @@ pub fn resolve_external_target(profile: &ExternalProfile) -> Option<(DetectedVol
 /// canonical-or-lexically-normalized absolute components).
 fn roots_overlap(a: &Path, b: &Path) -> bool {
     fn norm_components(p: &Path) -> Vec<String> {
+        use std::path::Component;
+        use unicode_normalization::UnicodeNormalization as _;
+        let fold = |s: String| -> String {
+            let nfc: String = s.nfc().collect();
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                nfc.to_lowercase()
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                nfc
+            }
+        };
         let abs = if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -193,8 +271,26 @@ fn roots_overlap(a: &Path, b: &Path) -> bool {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(p)
         };
-        // Canonicalize the longest existing ancestor, then append the rest.
-        let mut ancestor = abs.as_path();
+        // Resolve `.`/`..` left-to-right against canonical form when the
+        // accumulated prefix exists (junction targets change the parent);
+        // `..` only pops Normal components (clamped at root/prefix).
+        let mut lex = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if lex.exists() {
+                        if let Ok(canon) = std::fs::canonicalize(&lex) {
+                            lex = canon;
+                        }
+                    }
+                    lex.pop();
+                }
+                other => lex.push(other.as_os_str()),
+            }
+        }
+        // Canonicalize the longest existing ancestor, then append the tail.
+        let mut ancestor = lex.as_path();
         let mut rest: Vec<String> = Vec::new();
         loop {
             if ancestor.exists() {
@@ -211,24 +307,23 @@ fn roots_overlap(a: &Path, b: &Path) -> bool {
         let base = std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
         let mut out: Vec<String> = Vec::new();
         for comp in base.components() {
-            use std::path::Component;
             match comp {
-                Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
+                Component::Normal(s) => out.push(fold(s.to_string_lossy().into_owned())),
                 Component::RootDir => out.push("/".into()),
-                Component::Prefix(pfx) => out.push(pfx.as_os_str().to_string_lossy().into_owned()),
+                Component::Prefix(pfx) => {
+                    out.push(fold(pfx.as_os_str().to_string_lossy().into_owned()))
+                }
                 _ => {}
             }
         }
         for seg in rest.iter().rev() {
             if seg == ".." {
-                out.pop();
+                if out.last().is_some_and(|l| l != "/" && !l.ends_with(':')) {
+                    out.pop();
+                }
             } else if seg != "." {
-                out.push(seg.clone());
+                out.push(fold(seg.clone()));
             }
-        }
-        #[cfg(windows)]
-        {
-            out = out.into_iter().map(|s| s.to_lowercase()).collect();
         }
         out
     }
@@ -303,7 +398,8 @@ pub fn verify_external_profile_cancellable(
         ));
     }
     crate::cloud::ensure_no_symlink_ancestors(mount_path, &ext_root)?;
-    let expected_identity = capture_mount_identity(mount_path, &profile.volume_label)?;
+    let expected_identity =
+        capture_mount_identity(mount_path, &profile.volume_label, Some(&vol.volume_uuid))?;
     Ok(verify_external_roots_inner(
         profile,
         Path::new(&profile.local_root),
@@ -447,17 +543,39 @@ fn verify_external_roots_inner(
     } else {
         Vec::new()
     };
-    let manifest_lower: HashMap<String, String> = manifest
-        .keys()
-        .map(|k| (k.to_lowercase(), k.clone()))
-        .collect();
-    // Lowercase-keyed intentional lookup for case-variant branches: a pending
-    // GPS update recorded under tag-time casing must still be recognized
-    // after a case-only local rename.
+    // Lowercase -> ALL stored manifest keys (sorted for determinism): a
+    // case-renamed file can leave two casing entries; tombstoning must mark
+    // every variant, not an arbitrary HashMap-order survivor.
+    let manifest_lower: HashMap<String, Vec<String>> = {
+        let mut keys: Vec<&String> = manifest.keys().collect();
+        keys.sort();
+        let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        for k in keys {
+            grouped.entry(k.to_lowercase()).or_default().push(k.clone());
+        }
+        grouped
+    };
+    // Lowercase-keyed intentional lookup: a pending GPS update recorded
+    // under tag-time casing must still be recognized after a case-only
+    // rename — in variant branches AND the exact-match branch.
     let intentional_lower: HashSet<String> = intentional_by_rel
         .keys()
         .map(|k| k.to_lowercase())
         .collect();
+    let intentional_by_lower: HashMap<String, (Vec<String>, HashSet<String>, String)> = {
+        let mut grouped: HashMap<String, (Vec<String>, HashSet<String>, String)> = HashMap::new();
+        let mut rels: Vec<&String> = intentional_by_rel.keys().collect();
+        rels.sort();
+        for rel_key in rels {
+            let (ids, pre_set, post) = &intentional_by_rel[rel_key];
+            let entry = grouped
+                .entry(rel_key.to_lowercase())
+                .or_insert_with(|| (Vec::new(), HashSet::new(), post.clone()));
+            entry.0.extend(ids.iter().cloned());
+            entry.1.extend(pre_set.iter().cloned());
+        }
+        grouped
+    };
 
     let mut keys: Vec<&String> = local_map
         .keys()
@@ -487,7 +605,7 @@ fn verify_external_roots_inner(
                         && m.mtime_unix == l.mtime_unix
                         && m.state == "synced"
                 });
-                if intentional_by_rel.contains_key(rel)
+                if intentional_lower.contains(&rel.to_lowercase())
                     || (deep_md5 && l.size == e.size)
                     || (l.size == e.size && !manifest_confirms)
                 {
@@ -777,10 +895,12 @@ fn verify_external_roots_inner(
                     continue;
                 }
 
-                let was_synced_key = manifest_lower.get(&lower).cloned();
-                let was_synced = was_synced_key.is_some();
-                if let (Some(stored_key), false) = (&was_synced_key, restore_mode) {
-                    new_tombstones.push(stored_key.clone());
+                let was_synced_keys: Vec<String> =
+                    manifest_lower.get(&lower).cloned().unwrap_or_default();
+                let was_synced = !was_synced_keys.is_empty();
+                if !was_synced_keys.is_empty() && !restore_mode {
+                    // Tombstone EVERY casing variant in the manifest.
+                    new_tombstones.extend(was_synced_keys.iter().cloned());
                     tombstoned_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "tombstone_restore".into(),
@@ -807,16 +927,36 @@ fn verify_external_roots_inner(
                 }
             }
             (Some(l), Some(e)) => {
-                if let Some((ids, pre_set, post_md5)) = intentional_by_rel.get(rel) {
+                // Exact-key hit preferred; lowercase hit covers case-only
+                // renames after tagging (hash checks below make it safe).
+                let intentional_hit = intentional_by_rel
+                    .get(rel)
+                    .cloned()
+                    .or_else(|| intentional_by_lower.get(&lower).cloned());
+                if let Some((ids, pre_set, post_md5)) = intentional_hit {
                     let loc_ok = lookup_md5(&l.abs_path);
+                    // Local MD5 unreadable with a pending update: never let
+                    // the manifest shortcut seal this as synced — conflict.
+                    if let Err(err) = &loc_ok {
+                        conflicts.push(SyncDiffItem {
+                            rel_path: rel.clone(),
+                            direction: "conflict".into(),
+                            local_bytes: Some(l.size),
+                            remote_bytes: Some(e.size),
+                            note: Some(format!(
+                                "Failed reading local file for MD5 verification: {err}"
+                            )),
+                        });
+                        continue;
+                    }
                     let ext_ok = lookup_md5(&e.abs_path);
                     let local_is_post = loc_ok
                         .as_ref()
-                        .map(|m| m.eq_ignore_ascii_case(post_md5))
+                        .map(|m| m.eq_ignore_ascii_case(post_md5.as_str()))
                         .unwrap_or(false);
                     if local_is_post {
                         match ext_ok.as_deref() {
-                            Ok(ext_md5) if ext_md5.eq_ignore_ascii_case(post_md5) => {
+                            Ok(ext_md5) if ext_md5.eq_ignore_ascii_case(post_md5.as_str()) => {
                                 auto_applied_update_ids.extend(ids.iter().cloned());
                             }
                             Ok(ext_md5) if pre_set.contains(&ext_md5.to_ascii_lowercase()) => {
@@ -940,21 +1080,40 @@ fn verify_external_roots_inner(
         }
     }
 
-    if !stale_manifest_prune.is_empty() {
-        db.prune_manifest_entries("external", &profile.id, &stale_manifest_prune)
-            .context("failed to prune stale manifest entries")?;
-    }
-    if !confirmed_both.is_empty() {
-        db.upsert_manifest_entries(&confirmed_both)
-            .context("failed to persist manifest entries")?;
-    }
-    if !new_tombstones.is_empty() {
-        db.mark_local_tombstones("external", &profile.id, &new_tombstones)
-            .context("failed to persist tombstones")?;
-    }
-    if !auto_applied_update_ids.is_empty() {
-        db.mark_intentional_updates_applied(&auto_applied_update_ids, "external", &profile.id)
-            .context("failed to mark intentional updates applied")?;
+    // Write sequence: a late failure must not leave stale freshness
+    // contradicting the (partially mutated) manifest — persist a failed
+    // freshness (preserving counts) before propagating.
+    let write_result = (|| -> Result<()> {
+        if !stale_manifest_prune.is_empty() {
+            db.prune_manifest_entries("external", &profile.id, &stale_manifest_prune)
+                .context("failed to prune stale manifest entries")?;
+        }
+        if !confirmed_both.is_empty() {
+            db.upsert_manifest_entries(&confirmed_both)
+                .context("failed to persist manifest entries")?;
+        }
+        if !new_tombstones.is_empty() {
+            db.mark_local_tombstones("external", &profile.id, &new_tombstones)
+                .context("failed to persist tombstones")?;
+        }
+        if !auto_applied_update_ids.is_empty() {
+            db.mark_intentional_updates_applied(&auto_applied_update_ids, "external", &profile.id)
+                .context("failed to mark intentional updates applied")?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = db.update_external_freshness(
+            &profile.id,
+            false,
+            true,
+            "failed",
+            Some(&e.to_string()),
+            profile.pending_push_count,
+            profile.pending_pull_count,
+            profile.pending_bytes,
+        );
+        return Err(e);
     }
 
     let status = if !conflicts.is_empty() {
@@ -1011,12 +1170,7 @@ fn sweep_stale_ext_parts(root: &Path, cancel: &CancellationToken) {
         return;
     }
     let my_pid = std::process::id().to_string();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .max_depth(8)
-        .into_iter()
-        .flatten()
-    {
+    for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
         if cancel.is_cancelled() {
             return;
         }
@@ -1027,11 +1181,36 @@ fn sweep_stale_ext_parts(root: &Path, cancel: &CancellationToken) {
         let Some(rest) = name.strip_prefix(".ts-ext.") else {
             continue;
         };
-        if !rest.ends_with(".truongsync.part") {
+        // Strict writer grammar: <pid>.<seq>.truongsync.part, both numeric.
+        // Loose matches (e.g. `.ts-ext.999.extra.truongsync.part`) were never
+        // written by us and must not be deleted.
+        let Some(stem) = rest.strip_suffix(".truongsync.part") else {
+            continue;
+        };
+        let mut parts = stem.splitn(2, '.');
+        let (pid_part, seq_part) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if pid_part.is_empty()
+            || seq_part.is_empty()
+            || !pid_part.bytes().all(|b| b.is_ascii_digit())
+            || !seq_part.bytes().all(|b| b.is_ascii_digit())
+            || pid_part == my_pid
+        {
             continue;
         }
-        let pid_part = rest.split('.').next().unwrap_or("");
-        if pid_part == my_pid {
+        // Age gate: a concurrent TruongSync process's live parts have fresh
+        // mtimes; only reap orphans untouched for over an hour.
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(|mtime| {
+                mtime
+                    .elapsed()
+                    .map(|age| age.as_secs() > 3600)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !stale {
             continue;
         }
         let _ = std::fs::remove_file(entry.path());
@@ -1105,14 +1284,55 @@ fn commit_part_file(part: &Path, dst: &Path, allow_overwrite: bool) -> Result<()
                         || raw == libc::EINVAL
                         || raw == libc::EPERM
                     {
-                        if dst.symlink_metadata().is_ok() {
+                        // No hardlinks on this FS: claim the name with an
+                        // owned placeholder (create_new), inode-check it,
+                        // then rename over OUR placeholder only — a file
+                        // created by a racing actor in the gap is never
+                        // silently replaced.
+                        match OpenOptions::new().write(true).create_new(true).open(dst) {
+                            Ok(ph) => drop(ph),
+                            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                                return Err(anyhow!(
+                                    "Refusing to overwrite existing destination file: {}",
+                                    dst.display()
+                                ));
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                        #[cfg(unix)]
+                        let placeholder_id = std::fs::symlink_metadata(dst).ok().map(|m| {
+                            use std::os::unix::fs::MetadataExt;
+                            (m.dev(), m.ino())
+                        });
+                        #[cfg(unix)]
+                        let still_ours = |id: &Option<(u64, u64)>| -> bool {
+                            match (id, std::fs::symlink_metadata(dst)) {
+                                (Some(expected), Ok(m)) => {
+                                    use std::os::unix::fs::MetadataExt;
+                                    (m.dev(), m.ino()) == *expected
+                                }
+                                _ => false,
+                            }
+                        };
+                        #[cfg(unix)]
+                        if !still_ours(&placeholder_id) {
                             return Err(anyhow!(
-                                "Refusing to overwrite existing destination file: {}",
+                                "Refusing to overwrite destination claimed by another process: {}",
                                 dst.display()
                             ));
                         }
-                        std::fs::rename(part, dst)?;
-                        return Ok(());
+                        match std::fs::rename(part, dst) {
+                            Ok(()) => return Ok(()),
+                            Err(e) => {
+                                #[cfg(unix)]
+                                if still_ours(&placeholder_id) {
+                                    let _ = std::fs::remove_file(dst);
+                                }
+                                #[cfg(not(unix))]
+                                let _ = std::fs::remove_file(dst);
+                                return Err(e.into());
+                            }
+                        }
                     }
                     return Err(e.into());
                 }
@@ -1309,7 +1529,11 @@ fn check_mount_device_identity(mount_check: Option<(&Path, Option<&MountIdentity
     Ok(())
 }
 
-fn capture_mount_identity(mount_path: &Path, volume_label: &str) -> Result<Option<MountIdentity>> {
+fn capture_mount_identity(
+    mount_path: &Path,
+    volume_label: &str,
+    expected_uuid: Option<&str>,
+) -> Result<Option<MountIdentity>> {
     let mount_meta = std::fs::metadata(mount_path).map_err(|_| {
         anyhow!(
             "External drive '{}' disconnected before operation could start.",
@@ -1327,7 +1551,29 @@ fn capture_mount_identity(mount_path: &Path, volume_label: &str) -> Result<Optio
         // Fail closed: without a GUID there is no identity to recheck against,
         // and a same-letter volume swap would be undetectable.
         match query_windows_volume_guid(mount_path) {
-            Some(g) => Ok(Some(MountIdentity::WindowsVolumeGuid(g))),
+            Some(g) => {
+                // Bind to the RESOLVED volume: a swap between resolution and
+                // capture must not silently re-target the impostor device.
+                if let Some(expected) = expected_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+                    let norm = |s: &str| -> String {
+                        s.trim()
+                            .trim_end_matches('\\')
+                            .strip_prefix(r"\\?\")
+                            .unwrap_or(s.trim_end_matches('\\'))
+                            .to_ascii_lowercase()
+                    };
+                    let expected_is_guid = expected
+                        .to_ascii_lowercase()
+                        .contains("volume{");
+                    if expected_is_guid && norm(&g) != norm(expected) {
+                        return Err(anyhow!(
+                            "External drive '{}' volume identity changed between resolution and capture; refusing to sync the wrong volume.",
+                            volume_label
+                        ));
+                    }
+                }
+                Ok(Some(MountIdentity::WindowsVolumeGuid(g)))
+            }
             None => Err(anyhow!(
                 "External drive '{}' volume identity could not be read; refusing to sync without mount verification.",
                 volume_label
@@ -1353,6 +1599,7 @@ fn atomic_copy_preserve_mtime(
     skip_parent_setup: bool,
     buf: &mut [u8],
     cancel: &CancellationToken,
+    mount_check: Option<(&Path, Option<&MountIdentity>)>,
 ) -> Result<(u64, i64)> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     // Ancestor validation is per-file, never cached-skipped: a parent swapped
@@ -1371,6 +1618,10 @@ fn atomic_copy_preserve_mtime(
     }
     if !skip_parent_setup {
         std::fs::create_dir_all(parent)?;
+        // Parent creation just traversed the path: revalidate ancestors on
+        // both sides now that the directories exist.
+        crate::cloud::ensure_no_symlink_ancestors(dst_root, dst)?;
+        crate::cloud::ensure_no_symlink_ancestors(src_root, src)?;
     } else if let Ok(meta) = dst.symlink_metadata() {
         if meta.file_type().is_symlink() {
             return Err(anyhow!(
@@ -1393,8 +1644,29 @@ fn atomic_copy_preserve_mtime(
     }
 
     // Open first, then stat the handle: size/mtime describe the bytes we read,
-    // not whatever the path pointed at before opening.
-    let mut r = File::open(src)?;
+    // not whatever the path pointed at before opening. No-follow on Unix so a
+    // leaf swapped to a symlink after the checks cannot redirect the read.
+    let mut r = {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(src)?
+    };
+    #[cfg(windows)]
+    if src
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(anyhow!(
+            "Refusing to read symlink source: {}",
+            src.display()
+        ));
+    }
     let meta = r.metadata()?;
     let expected = meta.len();
     let mtime = meta.modified().ok();
@@ -1418,7 +1690,11 @@ fn atomic_copy_preserve_mtime(
     let mut guard = ExtPartGuard::new(part.clone());
     use md5::Digest;
     let mut copied = 0u64;
-    let mut hasher = expected_src_md5.map(|_| md5::Md5::new());
+    // Always stream-hash: a same-size rewrite preserving mtime (or within
+    // FAT timestamp granularity) must be detected even without an expected
+    // MD5. The second pass below re-hashes through the same handle.
+    let mut hasher = md5::Md5::new();
+    let mut last_mount_check = 0u64;
     loop {
         if cancel.is_cancelled() {
             drop(w);
@@ -1431,12 +1707,14 @@ fn atomic_copy_preserve_mtime(
             Err(e) => return Err(e.into()),
         };
         w.write_all(&buf[..n])?;
-        if let Some(ref mut h) = hasher {
-            use md5::Digest;
-            h.update(&buf[..n]);
-        }
+        hasher.update(&buf[..n]);
         copied += n as u64;
+        if copied - last_mount_check >= 4 * 1024 * 1024 {
+            check_mount_device_identity(mount_check)?;
+            last_mount_check = copied;
+        }
     }
+    let streamed_md5 = hex::encode(hasher.finalize());
     // Flush data BEFORE set_modified so exFAT/FAT32/Windows flush never clobbers preserved mtime,
     // then issue a single full sync_all() durability barrier.
     if let Some(mt) = mtime {
@@ -1448,18 +1726,40 @@ fn atomic_copy_preserve_mtime(
     if copied != expected {
         return Err(anyhow!("size mismatch copying {}", src.display()));
     }
-    if let (Some(exp_md5), Some(h)) = (expected_src_md5, hasher) {
-        use md5::Digest;
-        let streamed = hex::encode(h.finalize());
-        if !streamed.eq_ignore_ascii_case(exp_md5) {
+    if let Some(exp_md5) = expected_src_md5 {
+        if !streamed_md5.eq_ignore_ascii_case(exp_md5) {
             return Err(anyhow!(
                 "Aborted GPS backfill: source bytes changed mid-copy for {}",
                 src.display()
             ));
         }
     }
-    // Detect same-size in-place mutation during the copy via the open handle.
+    // Second pass through the SAME open handle: both passes must agree, so a
+    // torn same-size rewrite (mtime preserved or within FAT granularity)
+    // cannot be manifested as synced.
     {
+        use std::io::{Read as _, Seek, SeekFrom};
+        r.seek(SeekFrom::Start(0))?;
+        let mut hasher2 = md5::Md5::new();
+        loop {
+            if cancel.is_cancelled() {
+                return Err(anyhow!("Sync cancelled."));
+            }
+            let n = match r.read(buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            hasher2.update(&buf[..n]);
+        }
+        let second_pass = hex::encode(hasher2.finalize());
+        if second_pass != streamed_md5 {
+            return Err(anyhow!(
+                "source changed during copy (hash instability): {}",
+                src.display()
+            ));
+        }
         let after = r.metadata()?;
         if after.len() != expected || after.modified().ok() != mtime {
             return Err(anyhow!(
@@ -1472,13 +1772,41 @@ fn atomic_copy_preserve_mtime(
         return Err(anyhow!("Sync cancelled."));
     }
     if let Some(pre_set) = expected_dst_pre_md5s {
-        let live_dst_md5 = compute_file_md5_with_buf(dst, buf)?;
+        // Chunked cancellable destination hash (never one long uninterruptible read).
+        let live_dst_md5: String = {
+            use md5::Digest;
+            let mut df = File::open(dst)?;
+            let mut h = md5::Md5::new();
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("Sync cancelled."));
+                }
+                let n = match df.read(buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                h.update(&buf[..n]);
+            }
+            hex::encode(h.finalize())
+        };
+        if cancel.is_cancelled() {
+            return Err(anyhow!("Sync cancelled."));
+        }
         if !pre_set.contains(&live_dst_md5.to_ascii_lowercase()) {
             return Err(anyhow!(
                 "Aborted GPS backfill: destination changed before atomic replace for {}",
                 dst.display()
             ));
         }
+    }
+    // Final pre-commit checks: mount identity + symlink ancestors both sides.
+    check_mount_device_identity(mount_check)?;
+    crate::cloud::ensure_no_symlink_ancestors(dst_root, dst)?;
+    crate::cloud::ensure_no_symlink_ancestors(src_root, src)?;
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Sync cancelled."));
     }
     commit_part_file(&part, dst, allow_overwrite)?;
     guard.disarm();
@@ -1518,7 +1846,8 @@ where
         ));
     }
     crate::cloud::ensure_no_symlink_ancestors(&mount_path, &ext_root)?;
-    let expected_identity = capture_mount_identity(&mount_path, &profile.volume_label)?;
+    let expected_identity =
+        capture_mount_identity(&mount_path, &profile.volume_label, Some(&vol.volume_uuid))?;
 
     sync_external_roots_with_mount_guard(
         profile,
@@ -1593,6 +1922,11 @@ where
     // runs (scans ignore them, disk fills silently otherwise).
     sweep_stale_ext_parts(local_root, cancel);
     sweep_stale_ext_parts(ext_root, cancel);
+    // Long sweeps may have consumed a cancellation: re-check before the
+    // is_dir/create block misreports a cancelled run as disconnected.
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Sync cancelled."));
+    }
     if !local_root.is_dir() {
         if !restore_mode {
             return Err(anyhow!(
@@ -1655,26 +1989,64 @@ where
             }
         }
     }
-    // Backfills replace in place via a full-size `.part` beside the existing
-    // destination, so their peak space need is the full local size too.
+    // Peak space need: new pushes land whole; backfills replace in place —
+    // the old copy is freed at rename, so their NET extra is only the
+    // positive size delta, plus the transient `.part` temps coexisting on
+    // ≤workers threads (largest new sizes). Summing every backfill's full
+    // size would refuse near-full drives that would actually fit.
+    let workers_early = settings.import_threads.clamp(1, 8);
     let push_bytes: u64 = if restore_mode {
         0
     } else {
-        report
+        let new_push_sum: u64 = report
             .to_push
             .iter()
-            .chain(report.backfill_updates.iter())
             .filter_map(|i| i.local_bytes)
-            .sum::<u64>()
+            .sum::<u64>();
+        let positive_delta: u64 = report
+            .backfill_updates
+            .iter()
+            .filter_map(|i| match (i.local_bytes, i.remote_bytes) {
+                (Some(new), Some(old)) => Some(new.saturating_sub(old)),
+                (Some(new), None) => Some(new),
+                _ => None,
+            })
+            .sum::<u64>();
+        let mut backfill_news: Vec<u64> = report
+            .backfill_updates
+            .iter()
+            .filter_map(|i| i.local_bytes)
+            .collect();
+        backfill_news.sort_unstable_by(|a, b| b.cmp(a));
+        let temps_peak: u64 = backfill_news.iter().take(workers_early).sum::<u64>();
+        new_push_sum
+            .saturating_add(positive_delta)
+            .saturating_add(temps_peak)
     };
+    // Fresh reading: the resolve-time snapshot may be stale after the long
+    // verify scan.
+    let ext_free_now = disk_free_bytes(ext_root).ok();
     if push_bytes > 0 {
-        // Fresh reading: the resolve-time snapshot may be stale after the
-        // long verify scan.
-        if let Ok(ext_free) = disk_free_bytes(ext_root) {
+        if let Some(ext_free) = ext_free_now {
             if push_bytes > ext_free {
                 return Err(anyhow!(
                     "Insufficient free space on external drive '{}' ({ext_free} bytes free, {push_bytes} bytes needed).",
                     profile.volume_label
+                ));
+            }
+        }
+    }
+    // Same physical volume on both sides: pulls and pushes draw from ONE
+    // free pool (non-overlapping folder trees were checked separately).
+    if pull_bytes > 0
+        && push_bytes > 0
+        && truongsync_ingest::volumes::same_physical_disk_or_volume(local_root, ext_root)
+    {
+        if let Some(ext_free) = ext_free_now {
+            let combined = pull_bytes.saturating_add(push_bytes);
+            if combined > ext_free {
+                return Err(anyhow!(
+                    "Insufficient free space on this volume ({ext_free} bytes free, {combined} bytes needed for pull + push)."
                 ));
             }
         }
@@ -1810,6 +2182,7 @@ where
                     skip_parent,
                     io_buf,
                     &worker_cancel,
+                    mount_guard,
                 ) {
                     Ok((n, mtime_unix)) => {
                         pulled.fetch_add(1, Ordering::Relaxed);
@@ -1875,6 +2248,7 @@ where
                     skip_parent,
                     io_buf,
                     &worker_cancel,
+                    mount_guard,
                 ) {
                     Ok((n, mtime_unix)) => {
                         pushed.fetch_add(1, Ordering::Relaxed);
@@ -1951,6 +2325,7 @@ where
                     skip_parent,
                     io_buf,
                     &worker_cancel,
+                    mount_guard,
                 ) {
                     Ok((n, mtime_unix)) => {
                         backfilled.fetch_add(1, Ordering::Relaxed);
@@ -2056,8 +2431,10 @@ where
     // failures, no conflicts, and opted in. Marker errors count as failures,
     // as does a failed final identity check (device swapped after the last
     // explicit check): freshness must not claim synced on a detected swap.
+    let mut identity_ok = true;
     match check_mount_device_identity(mount_guard) {
         Err(e) => {
+            identity_ok = false;
             failed_list.push(("External drive identity".into(), e.to_string()));
         }
         Ok(())
@@ -2077,6 +2454,15 @@ where
         }
         Ok(()) => {}
     }
+    // Re-verify identity AFTER marker writes: a swap between the first
+    // check and marker completion must not seal synced/marker on the
+    // impostor volume (manifest writes above happened under the guard's
+    // earlier checks; this final gate at least withholds the synced seal).
+    if identity_ok {
+        if let Err(e) = check_mount_device_identity(mount_guard) {
+            failed_list.push(("External drive identity".into(), e.to_string()));
+        }
+    }
     let failed_count = failed_list.len();
 
     let rem_push = if restore_mode {
@@ -2087,26 +2473,26 @@ where
             - backfilled.load(Ordering::Relaxed)) as i64
     };
     let rem_pull = (report.to_pull.len() as i64) - pulled.load(Ordering::Relaxed) as i64;
-    let transferred = bytes.load(Ordering::Relaxed);
-    let rem_bytes: u64 = if restore_mode {
-        report
-            .to_push
+    // Remaining bytes from SCAN sizes of items that did not succeed (copy-
+    // time byte counts drift when files grow/shrink mid-transfer).
+    let rem_bytes: u64 = {
+        let done_rels: HashSet<String> = succeeded_rels
+            .lock()
             .iter()
-            .chain(report.backfill_updates.iter())
-            .filter_map(|i| i.local_bytes)
-            .sum::<u64>()
-            .saturating_add(
-                report
-                    .to_pull
-                    .iter()
-                    .filter_map(|i| i.remote_bytes)
-                    .sum::<u64>()
-                    .saturating_sub(transferred),
-            )
-    } else if failed_count > 0 || !report.conflicts.is_empty() {
-        report.pending_bytes.saturating_sub(transferred)
-    } else {
-        0
+            .map(|(r, _, _)| r.clone())
+            .collect();
+        let mut rem = 0u64;
+        for i in report.to_push.iter().chain(report.backfill_updates.iter()) {
+            if !done_rels.contains(&i.rel_path) {
+                rem = rem.saturating_add(i.local_bytes.unwrap_or(0));
+            }
+        }
+        for i in &report.to_pull {
+            if !done_rels.contains(&i.rel_path) {
+                rem = rem.saturating_add(i.remote_bytes.unwrap_or(0));
+            }
+        }
+        rem
     };
 
     let status = if failed_count > 0 {
@@ -2119,7 +2505,7 @@ where
         "up_to_date"
     };
     let err_msg = if failed_count > 0 {
-        Some(format!("{failed_count} file(s) failed to copy"))
+        Some(format!("{failed_count} failure(s) during sync"))
     } else if !report.conflicts.is_empty() {
         Some(format!(
             "{} file(s) need review (conflicts)",
@@ -2155,10 +2541,38 @@ where
 
 fn update_last_sync_marker_file(backup_root: &Path) -> Result<()> {
     // Create the new marker FIRST: deleting stale markers first would leave
-    // the drive with no marker at all if creation then fails.
-    let stamp = Local::now().format("%Y-%m-%d %H-%M-%S");
-    let marker = backup_root.join(format!("Last Sync - {stamp}.txt"));
-    File::create(&marker)?;
+    // the drive with no marker at all if creation then fails. create_new
+    // (never truncate): a pre-planted symlink at that name must not be
+    // followed, and a same-second collision retries with the next stamp.
+    let mut marker: Option<PathBuf> = None;
+    let mut last_err: Option<std::io::Error> = None;
+    for bump in 0..5i64 {
+        let stamp = (Local::now() + chrono::Duration::seconds(bump)).format("%Y-%m-%d %H-%M-%S");
+        let candidate = backup_root.join(format!("Last Sync - {stamp}.txt"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_f) => {
+                marker = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let marker = match marker {
+        Some(m) => m,
+        None => {
+            return Err(last_err
+                .map(anyhow::Error::from)
+                .unwrap_or_else(|| anyhow!("could not create sync marker file")));
+        }
+    };
     if let Ok(rd) = std::fs::read_dir(backup_root) {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();

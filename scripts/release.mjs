@@ -84,6 +84,9 @@ env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= '';
 // Run the local Tauri CLI through Node: `npx` is `npx.cmd` on Windows, which spawnSync cannot
 // start without a shell.
 const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
+// Record build start: only artifacts produced by THIS build may be picked
+// (a stale .sig from a previous/interrupted build must never publish).
+const buildStartMs = Date.now();
 const build = spawnSync(process.execPath, [tauriCli, 'build', ...args], { cwd: root, env, stdio: 'inherit' });
 if (build.status !== 0) process.exit(build.status ?? 1);
 
@@ -129,6 +132,16 @@ if (!archives.length) {
   console.error('[release] No signed updater archives found (is createUpdaterArtifacts enabled?) — failing the release build.');
   process.exit(1);
 }
+// Freshness gate: discard artifacts older than this build's start (stale
+// leftovers from previous builds, e.g. when this run produced no updater
+// artifact). Small skew allowance for clock granularity.
+const freshArchives = archives.filter((a) => a.mtimeMs >= buildStartMs - 5000);
+if (!freshArchives.length) {
+  console.error('[release] No updater artifacts produced by THIS build (only stale ones exist) — failing instead of publishing a stale signature.');
+  process.exit(1);
+}
+archives.length = 0;
+archives.push(...freshArchives);
 // Prefer newest archive matching the built version (NSIS on Windows, never MSI).
 archives.sort((a, b) => b.mtimeMs - a.mtimeMs);
 const nsisArchives = archives.filter((a) => a.dir.endsWith('nsis'));
