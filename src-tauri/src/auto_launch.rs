@@ -267,6 +267,39 @@ fn snapshot_current_dcim_keys() -> Option<HashSet<String>> {
     )
 }
 
+/// launchctl with a hard 10s ceiling: this runs under settings_write_lock,
+/// so an unbounded wait would head-of-line block every settings save.
+#[cfg(target_os = "macos")]
+fn launchctl_output(args: &[&str]) -> Result<std::process::Output> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/launchctl")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to invoke launchctl")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait().context("failed to wait for launchctl")? {
+            Some(_) => break,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!(
+                        "launchctl {} timed out after 10s",
+                        args.first().copied().unwrap_or("?")
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .context("failed to collect launchctl output")
+}
+
 pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
     #[cfg(target_os = "macos")]
     {
@@ -342,13 +375,9 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                 std::fs::rename(&tmp_path, &plist_path)?;
             }
             // Bootout any prior registration before bootstrapping cleanly
-            let _ = std::process::Command::new("/bin/launchctl")
-                .args(["bootout", &service_target])
-                .output();
-            let boot_out = std::process::Command::new("/bin/launchctl")
-                .args(["bootstrap", &gui_domain])
-                .arg(&plist_path)
-                .output()
+            let _ = launchctl_output(&["bootout", &service_target]);
+            let plist_str = plist_path.to_string_lossy().into_owned();
+            let boot_out = launchctl_output(&["bootstrap", &gui_domain, &plist_str])
                 .context("failed to invoke launchctl bootstrap")?;
             if !boot_out.status.success() {
                 let stderr = String::from_utf8_lossy(&boot_out.stderr).trim().to_string();
@@ -367,15 +396,10 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                 }
                 let restore_note = match plist_backup {
                     Some(bytes) => {
-                        let _ = std::process::Command::new("/bin/launchctl")
-                            .args(["bootout", &service_target])
-                            .output();
+                        let _ = launchctl_output(&["bootout", &service_target]);
                         match std::fs::write(&plist_path, bytes) {
                             Ok(()) => {
-                                let rb = std::process::Command::new("/bin/launchctl")
-                                    .args(["bootstrap", &gui_domain])
-                                    .arg(&plist_path)
-                                    .output();
+                                let rb = launchctl_output(&["bootstrap", &gui_domain, &plist_str]);
                                 match rb {
                                     Ok(o) if o.status.success() => {
                                         "previous agent restored".to_string()
@@ -404,9 +428,7 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                 plist_path.display()
             ))
         } else {
-            let boot_out = std::process::Command::new("/bin/launchctl")
-                .args(["bootout", &service_target])
-                .output()
+            let boot_out = launchctl_output(&["bootout", &service_target])
                 .context("failed to invoke launchctl bootout")?;
             if !boot_out.status.success() {
                 let stderr = String::from_utf8_lossy(&boot_out.stderr).to_ascii_lowercase();

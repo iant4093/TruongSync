@@ -390,7 +390,7 @@ pub fn start_volume_watcher(app: AppHandle) {
                                 let pid = profile.id.clone();
                                 let do_sync = profile.schedule_action == "sync";
                                 tauri::async_runtime::spawn(async move {
-                                    let (ok, cancelled) =
+                                    let (ok, cancelled, disconnected) =
                                         run_locked_external_sync_background_inner(
                                             &app_clone, &pid, do_sync, false, 24,
                                         )
@@ -399,11 +399,12 @@ pub fn start_volume_watcher(app: AppHandle) {
                                     // user-cancelled run must stay cancelled.
                                     // A quiesce/system cancel (update) is NOT
                                     // a user cancel: re-defer so the run
-                                    // re-fires after the quiesce clears.
+                                    // re-fires after the quiesce clears. A
+                                    // disconnected outcome also re-defers.
                                     let quiescing_now = app_clone
                                         .try_state::<AppState>()
                                         .is_some_and(|st| st.is_quiescing());
-                                    if !ok && (!cancelled || quiescing_now) {
+                                    if !ok && (!cancelled || quiescing_now || disconnected) {
                                         if let Some(st) = app_clone.try_state::<AppState>() {
                                             st.deferred_on_connect.lock().insert(pid);
                                         }
@@ -530,10 +531,20 @@ pub fn start_background_scheduler(app: AppHandle) {
                             });
                         }
                         for (pid, spec) in st.drain_queued_followups(LockKind::External) {
-                            let app_d = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                run_followup_spec(app_d, pid, LockKind::External, spec).await;
-                            });
+                            // Connectivity gate: re-queue instead of polling a
+                            // disconnected drive every tick.
+                            let connected =
+                                ext_profiles.iter().find(|p| p.id == pid).is_some_and(|p| {
+                                    truongsync_sync::external::resolve_external_target(p).is_some()
+                                });
+                            if connected {
+                                let app_d = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    run_followup_spec(app_d, pid, LockKind::External, spec).await;
+                                });
+                            } else {
+                                st.queue_followup_pub(LockKind::External, &pid, spec);
+                            }
                         }
                     }
                     let now_utc = Utc::now();

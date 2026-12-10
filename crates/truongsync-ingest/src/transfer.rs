@@ -1656,6 +1656,9 @@ where
         .iter()
         .fold(0u64, |acc, p| acc.saturating_add(p.size_bytes));
 
+    if cancel.is_cancelled() {
+        anyhow::bail!("Import cancelled.");
+    }
     let unique_dirs: HashSet<PathBuf> = plan
         .iter()
         .filter_map(|p| Path::new(&p.dest_path).parent().map(Path::to_path_buf))

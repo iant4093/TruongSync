@@ -32,6 +32,7 @@ export interface ToolsStatus {
   rclone: ToolAvailability;
   rclone_config_exists: boolean;
   rclone_remotes: string[];
+  remotes_error?: string | null;
 }
 
 export interface AppSettings {

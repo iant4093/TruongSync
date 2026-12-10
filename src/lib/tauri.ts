@@ -82,7 +82,7 @@ export const api = {
     invoke<string>('create_category_folder', { baseRoot, year, category }),
 
   listImportPresets: () => invoke<ImportPreset[]>('list_import_presets'),
-  saveImportPreset: (preset: ImportPreset) => invoke<void>('save_import_preset', { preset }),
+  saveImportPreset: (preset: ImportPreset) => invoke<string>('save_import_preset', { preset }),
   deleteImportPreset: (id: string) => invoke<void>('delete_import_preset', { id }),
 
   scanCard: (sourceRoot: string) => invoke<CardScanResult>('scan_card', { sourceRoot }),

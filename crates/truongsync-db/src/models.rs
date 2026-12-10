@@ -323,6 +323,17 @@ impl AppSettings {
         if self.default_max_gps_gap_secs <= 0 {
             self.default_max_gps_gap_secs = 900;
         }
+        // Categories: trim entries, drop empties, dedupe (order-preserving).
+        {
+            let mut seen = std::collections::HashSet::new();
+            self.default_categories.retain(|c| {
+                let t = c.trim();
+                !t.is_empty() && seen.insert(t.to_string())
+            });
+            for c in self.default_categories.iter_mut() {
+                *c = c.trim().to_string();
+            }
+        }
         self
     }
 }

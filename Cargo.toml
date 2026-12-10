@@ -82,5 +82,6 @@ windows = { version = "0.62.2", features = [
 codegen-units = 1
 lto = "thin"
 opt-level = 3
-panic = "abort"
+# NOTE: panic must stay "unwind" (default): catch_unwind guards job-row
+# finalization and follow-up suppression in the pipeline and sync stats.
 strip = true

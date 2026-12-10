@@ -704,7 +704,7 @@ impl DbHandle {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub fn upsert_import_preset(&self, preset: &ImportPreset) -> Result<()> {
+    pub fn upsert_import_preset(&self, preset: &ImportPreset) -> Result<String> {
         let transfer_mode = normalize_transfer_mode(&preset.transfer_mode);
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -803,7 +803,7 @@ impl DbHandle {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(id)
     }
 
     pub fn delete_import_preset(&self, id: &str) -> Result<()> {
