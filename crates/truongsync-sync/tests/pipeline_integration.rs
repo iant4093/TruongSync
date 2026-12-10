@@ -41,25 +41,35 @@ fn staged_sidecar(kind: &str) -> Option<std::path::PathBuf> {
 /// Homebrew/system tool must not satisfy the gate). Locally (no sidecars
 /// staged) tests keep their graceful, logged skip. One probe retry absorbs
 /// cold-start timeout flakes under parallel test load.
-fn require_exiftool() -> ToolAvailability {
-    if in_ci() {
-        if let Some(staged) = staged_sidecar("exiftool") {
-            let et = check_exiftool(Some(&staged.to_string_lossy()));
-            assert!(
-                et.available,
-                "Staged ExifTool must be functional in CI: {}",
-                staged.display()
-            );
-            return et;
+fn probe_exiftool_with_retry(override_path: Option<&str>) -> ToolAvailability {
+    let mut et = check_exiftool(override_path);
+    for _ in 0..2 {
+        if et.available {
+            break;
         }
-        panic!("CI requires staged ExifTool under src-tauri/resources/exiftool (fetch-sidecars must run before cargo test)");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        et = check_exiftool(override_path);
     }
-    let et = check_exiftool(None);
-    if et.available {
+    et
+}
+
+fn require_exiftool() -> ToolAvailability {
+    // A locally STAGED sidecar is authoritative whenever present (CI or not):
+    // resolvers never look in src-tauri/resources, so without this the
+    // documented local flow silently skips tool-dependent coverage.
+    if let Some(staged) = staged_sidecar("exiftool") {
+        let et = probe_exiftool_with_retry(Some(&staged.to_string_lossy()));
+        assert!(
+            et.available,
+            "Staged ExifTool must be functional: {}",
+            staged.display()
+        );
         return et;
     }
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    check_exiftool(None)
+    if in_ci() {
+        panic!("CI requires staged ExifTool under src-tauri/resources/exiftool (fetch-sidecars must run before cargo test)");
+    }
+    probe_exiftool_with_retry(None)
 }
 use truongsync_geo::gpx::{find_matching_gpx_files, load_gpx_files};
 use truongsync_geo::matcher::{build_geotag_plan, MatchStatus};
@@ -215,8 +225,14 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
             .iter()
             .any(|i| i.filename == "CLIP_1001.MP4" && i.status == MatchStatus::SkippedVideo));
 
-        let gt_res =
-            write_geotags_batch(&gt_plan.items, None, true, &cancel, |_, _, _| {}).unwrap();
+        let gt_res = write_geotags_batch(
+            &gt_plan.items,
+            et.path.as_deref(),
+            true,
+            &cancel,
+            |_, _, _| {},
+        )
+        .unwrap();
         assert_eq!(gt_res.tagged_count, 1);
         assert_eq!(gt_res.failed_count, 0);
         assert_ne!(
@@ -328,7 +344,7 @@ fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
     ];
 
     let cancel = CancellationToken::new();
-    let res = write_geotags_batch(&items, None, true, &cancel, |_, _, _| {}).unwrap();
+    let res = write_geotags_batch(&items, et.path.as_deref(), true, &cancel, |_, _, _| {}).unwrap();
     assert_eq!(res.tagged_count, 1);
     // A Matched item refused by the safety allowlist is a failure with a
     // reason (not a benign skip) so the user learns why it was not tagged.
@@ -612,16 +628,25 @@ fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
         check_rclone, resolve_rclone_binary, sync_cloud_profile, verify_cloud_profile_cancellable,
     };
 
-    // Gate on PROBED availability (not mere file existence): in CI the
-    // STAGED binary is authoritative and must actually run.
-    let rclone_bin: std::path::PathBuf = if in_ci() {
-        let staged = staged_sidecar("rclone").expect(
-            "CI requires staged rclone under src-tauri/resources/rclone (fetch-sidecars must run before cargo test)",
-        );
-        let avail = check_rclone(Some(&staged.to_string_lossy()));
+    // Gate on PROBED availability (not mere file existence): a STAGED binary
+    // is authoritative whenever present (CI or local) and must actually run;
+    // probe retries absorb cold-start flakes under parallel test load.
+    let probe_rclone_retry = |staged: &std::path::Path| {
+        let mut avail = check_rclone(Some(&staged.to_string_lossy()));
+        for _ in 0..2 {
+            if avail.available {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            avail = check_rclone(Some(&staged.to_string_lossy()));
+        }
+        avail
+    };
+    let rclone_bin: std::path::PathBuf = if let Some(staged) = staged_sidecar("rclone") {
+        let avail = probe_rclone_retry(&staged);
         assert!(
             avail.available,
-            "Staged rclone must be functional in CI: {}",
+            "Staged rclone must be functional: {}",
             staged.display()
         );
         std::path::PathBuf::from(
@@ -629,6 +654,8 @@ fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
                 .path
                 .unwrap_or_else(|| staged.to_string_lossy().into_owned()),
         )
+    } else if in_ci() {
+        panic!("CI requires staged rclone under src-tauri/resources/rclone (fetch-sidecars must run before cargo test)");
     } else {
         let found = resolve_rclone_binary(None).or_else(|| {
             let app_bin = std::path::PathBuf::from(

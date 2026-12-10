@@ -274,6 +274,33 @@ function verifyRcloneBinary(binPath, expectedArchKey) {
   }
 }
 
+/// Digest over the whole staged tree (sorted relative paths + per-file
+/// SHA-256, excluding stamp/.gitkeep): the ExifTool payload is multi-file
+/// (lib/ or exiftool_files/) and `-ver` only loads a couple of modules, so a
+/// launcher-only hash lets a corrupted support tree fast-path as verified.
+function treeDigest(rootDir) {
+  const files = [];
+  const walk = (dir, rel) => {
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (rel === '' && (name === '.sidecar-stamp' || name === '.gitkeep')) continue;
+      const full = path.join(dir, name);
+      const relPath = rel ? `${rel}/${name}` : name;
+      const st = fs.statSync(full);
+      if (st.isDirectory()) walk(full, relPath);
+      else if (st.isFile()) files.push(relPath);
+    }
+  };
+  walk(rootDir, '');
+  const h = crypto.createHash('sha256');
+  for (const rel of files.sort()) {
+    h.update(rel);
+    h.update('\0');
+    h.update(sha256File(path.join(rootDir, rel)));
+    h.update('\n');
+  }
+  return h.digest('hex');
+}
+
 function verifyExiftoolBinary(binPath) {
   if (!fs.existsSync(binPath)) return null;
   if (targetPlatform !== hostPlatform) {
@@ -376,7 +403,8 @@ function fetchExiftool() {
     fs.existsSync(target) &&
     !hasNativeBundle &&
     fs.existsSync(stampFile) &&
-    fs.readFileSync(stampFile, 'utf8').trim() === `${expectedStamp}:${sha256File(target)}`
+    fs.readFileSync(stampFile, 'utf8').trim() ===
+      `${expectedStamp}:${sha256File(target)}:${treeDigest(exiftoolDir)}`
       ? verifyExiftoolBinary(target)
       : null;
   if (existingVer === EXIFTOOL_VERSION) {
@@ -447,7 +475,7 @@ function fetchExiftool() {
     }
     fs.writeFileSync(
       path.join(stageDir, '.sidecar-stamp'),
-      `${expectedStamp}:${sha256File(stagedTarget)}\n`,
+      `${expectedStamp}:${sha256File(stagedTarget)}:${treeDigest(stageDir)}\n`,
     );
     swapDirAtomic(stageDir, exiftoolDir);
     console.log(`Verified staged ExifTool v${outVer} -> ${target}`);

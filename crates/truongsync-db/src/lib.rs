@@ -2373,20 +2373,71 @@ mod tests {
         assert_eq!(j2.files_done, 0);
         assert_eq!(j2.bytes_done, 0);
         assert_eq!(j2.files_failed, 3);
+        // Happy-path readback: totals/counts/summary round-trip distinctly.
+        let j1 = jobs.iter().find(|j| j.id == job).unwrap();
+        assert_eq!(j1.status, "succeeded");
+        assert_eq!(j1.files_total, 5);
+        assert_eq!(j1.bytes_total, 500);
+        assert_eq!(j1.files_done, 5);
+        assert_eq!(j1.files_failed, 0);
+        assert_eq!(j1.bytes_done, 500);
+        assert_eq!(j1.summary_json.as_deref(), Some("{}"));
+        assert!(j1.finished_at.is_some());
 
+        // Prune actually EVICTS oldest finished jobs (keep floored at 50):
+        // seed 55 more finished jobs with items, then prune.
+        let mut seeded: Vec<String> = Vec::new();
+        for i in 0..55 {
+            let jid = db.create_job("cloud", &format!("Seed{i}"), 1, 1).unwrap();
+            db.add_job_item(&jid, "cloud", &format!("s{i}.jpg"), None, "done", 1, None)
+                .unwrap();
+            db.finish_job(&jid, "succeeded", 1, 0, 0, 1, None, None)
+                .unwrap();
+            seeded.push(jid);
+        }
         // Prune keeps running jobs (and their items) but cascades old finished.
         let running = db.create_job("geotag", "Tag", 1, 1).unwrap();
-        db.add_job_item(&running, "geotag", "p.jpg", None, "done", 1, None)
-            .unwrap();
+        db.add_job_item(
+            &running,
+            "geotag",
+            "p.jpg",
+            Some("dest.jpg"),
+            "done",
+            7,
+            Some("ok"),
+        )
+        .unwrap();
         db.prune_old_jobs(50).unwrap();
-        let after = db.list_jobs(10).unwrap();
+        let after = db.list_jobs(200).unwrap();
         assert!(after.iter().any(|j| j.id == running));
+        // Oldest finished (the original job + earliest seeds) evicted…
+        assert!(!after.iter().any(|j| j.id == job));
+        assert!(!after.iter().any(|j| j.id == seeded[0]));
+        // …their items cascade-deleted…
+        assert_eq!(db.list_job_items_offset(&job, 10, 0).unwrap().len(), 0);
+        assert_eq!(
+            db.list_job_items_offset(&seeded[0], 10, 0).unwrap().len(),
+            0
+        );
+        // …newest finished survive.
+        assert!(after.iter().any(|j| j.id == seeded[54]));
+        assert_eq!(
+            db.list_job_items_offset(&seeded[54], 10, 0).unwrap().len(),
+            1
+        );
+        // Running job + full item field round-trip survive.
         let items = db.list_job_items_offset(&running, 10, 0).unwrap();
         assert_eq!(items.len(), 1);
+        assert_eq!(items[0].stage, "geotag");
+        assert_eq!(items[0].source_path, "p.jpg");
+        assert_eq!(items[0].dest_path.as_deref(), Some("dest.jpg"));
+        assert_eq!(items[0].status, "done");
+        assert_eq!(items[0].bytes, 7);
+        assert_eq!(items[0].message.as_deref(), Some("ok"));
         db.finish_job(&running, "succeeded", 1, 0, 0, 1, None, None)
             .unwrap();
 
-        // Offset pagination returns the tail.
+        // Offset pagination returns the tail, in exact insertion order.
         let job3 = db.create_job("pipeline", "Many", 0, 0).unwrap();
         for i in 0..5 {
             db.add_job_item(&job3, "import", &format!("f{i}.jpg"), None, "done", 1, None)
@@ -2398,7 +2449,27 @@ mod tests {
         assert_eq!(page1.len(), 2);
         assert_eq!(page2.len(), 2);
         assert_eq!(page3.len(), 1);
-        assert_ne!(page1[0].id, page3[0].id);
+        let all_sources: Vec<&str> = page1
+            .iter()
+            .chain(page2.iter())
+            .chain(page3.iter())
+            .map(|r| r.source_path.as_str())
+            .collect();
+        assert_eq!(
+            all_sources,
+            vec!["f0.jpg", "f1.jpg", "f2.jpg", "f3.jpg", "f4.jpg"]
+        );
+        let mut all_ids: Vec<i64> = page1
+            .iter()
+            .chain(page2.iter())
+            .chain(page3.iter())
+            .map(|r| r.id)
+            .collect();
+        let mut sorted_ids = all_ids.clone();
+        sorted_ids.sort_unstable();
+        assert_eq!(all_ids, sorted_ids, "ids ascending across pages");
+        all_ids.dedup();
+        assert_eq!(all_ids.len(), 5, "pages are disjoint");
         db.finish_job(&job3, "succeeded", 5, 0, 0, 5, None, None)
             .unwrap();
 
@@ -2411,7 +2482,7 @@ mod tests {
         };
         let foreign = other.create_job("cloud", "Foreign", 0, 0).unwrap();
         let reopened = DbHandle::open(&dir.path().join("state.db")).unwrap();
-        let jobs = reopened.list_jobs(10).unwrap();
+        let jobs = reopened.list_jobs(200).unwrap();
         assert_eq!(
             jobs.iter().find(|j| j.id == foreign).unwrap().status,
             "running",
@@ -2427,7 +2498,9 @@ mod tests {
             .unwrap();
         }
         let reopened2 = DbHandle::open(&dir.path().join("state.db")).unwrap();
-        let jobs = reopened2.list_jobs(10).unwrap();
+        // Wide limit: backdating started_at pushes the foreign job out of any
+        // newest-N window.
+        let jobs = reopened2.list_jobs(200).unwrap();
         assert_eq!(
             jobs.iter().find(|j| j.id == foreign).unwrap().status,
             "interrupted"
