@@ -12,8 +12,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use truongsync_ingest::volumes::{list_mounted_volumes, DetectedVolume};
 
 use crate::commands::{
-    run_followup_spec, run_locked_cloud_sync_background, run_locked_external_sync_background,
-    run_locked_external_sync_background_inner, AppState, LockKind,
+    run_followup_spec, run_locked_cloud_sync_background, run_locked_external_sync_background_inner,
+    AppState, LockKind,
 };
 use crate::power::on_battery;
 use crate::tray::show_main_window;
@@ -34,25 +34,32 @@ fn volume_key(v: &DetectedVolume) -> (String, String) {
 /// exactly-one candidate; synthetic `label:`/`serial:` UUIDs additionally
 /// require the expected label match. Any-match UUID alone would let a
 /// cloned serial/label impostor prompt and seed deferred syncs.
-fn external_profile_match<'a>(
+/// All volumes matching a profile's identity (0 = absent, 1 = unique,
+/// >1 = ambiguous/cloned). Kept separate from the exactly-one matcher so
+/// purge logic can distinguish ABSENT (purge deferred) from AMBIGUOUS
+/// (retain deferred — the ambiguity may resolve when a clone is removed).
+fn external_profile_candidates<'a>(
     p: &truongsync_db::models::ExternalProfile,
     vols: &'a [DetectedVolume],
-) -> Option<&'a DetectedVolume> {
+) -> Vec<&'a DetectedVolume> {
     let uuid = p.volume_uuid.trim();
     if !uuid.is_empty() {
         let synthetic = uuid.to_ascii_lowercase().starts_with("label:")
             || uuid.to_ascii_lowercase().starts_with("serial:");
-        let expected_label: Option<String> =
-            if uuid.len() > 6 && uuid[..6].eq_ignore_ascii_case("label:") {
-                let expected = uuid[6..].trim().to_string();
-                (!expected.is_empty()).then_some(expected)
-            } else if synthetic {
-                let expected = p.volume_label.trim().to_string();
-                (!expected.is_empty()).then_some(expected)
-            } else {
-                None
-            };
-        let mut matches: Vec<&DetectedVolume> = vols
+        let expected_label: Option<String> = if uuid.len() > 6
+            && uuid
+                .get(..6)
+                .is_some_and(|pfx| pfx.eq_ignore_ascii_case("label:"))
+        {
+            let expected = uuid[6..].trim().to_string();
+            (!expected.is_empty()).then_some(expected)
+        } else if synthetic {
+            let expected = p.volume_label.trim().to_string();
+            (!expected.is_empty()).then_some(expected)
+        } else {
+            None
+        };
+        return vols
             .iter()
             .filter(|v| {
                 v.volume_uuid.eq_ignore_ascii_case(uuid)
@@ -62,25 +69,27 @@ fn external_profile_match<'a>(
                             .is_some_and(|e| v.label.eq_ignore_ascii_case(e)))
             })
             .collect();
-        return if matches.len() == 1 {
-            matches.pop()
-        } else {
-            None
-        };
     }
     let label = p.volume_label.trim();
     if !label.is_empty() {
-        let mut matches: Vec<&DetectedVolume> = vols
+        return vols
             .iter()
             .filter(|v| v.label.eq_ignore_ascii_case(label))
             .collect();
-        return if matches.len() == 1 {
-            matches.pop()
-        } else {
-            None
-        };
     }
-    None
+    Vec::new()
+}
+
+fn external_profile_match<'a>(
+    p: &truongsync_db::models::ExternalProfile,
+    vols: &'a [DetectedVolume],
+) -> Option<&'a DetectedVolume> {
+    let mut matches = external_profile_candidates(p, vols);
+    if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    }
 }
 
 fn external_profile_matches_volume(
@@ -103,6 +112,33 @@ fn fast_volumes_dir_snapshot() -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Cheap Windows poll snapshot: logical-drive letters from the mount
+/// manager cache (no media I/O, never wakes sleeping drives). A same-letter
+/// card swap is invisible here but caught by the 30s periodic full poll.
+#[cfg(windows)]
+fn fast_drive_letters_snapshot() -> Vec<String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetLogicalDriveStringsW;
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 || len > buf.len() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = buf[..len]
+        .split(|&c| c == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            std::ffi::OsString::from_wide(s)
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    out.sort();
+    let _ = PCWSTR::null;
+    out
 }
 
 /// Seeds `deferred_on_connect` for enabled on-connect external profiles whose
@@ -172,6 +208,10 @@ pub fn start_volume_watcher(app: AppHandle) {
         let mut last_dir_snap = fast_volumes_dir_snapshot();
         #[cfg(target_os = "macos")]
         let mut last_full_poll = Instant::now();
+        #[cfg(windows)]
+        let mut last_letter_snap = fast_drive_letters_snapshot();
+        #[cfg(windows)]
+        let mut last_full_poll_win = Instant::now();
         // Candidate diff awaiting a second consecutive confirming poll.
         let mut pending_map: Option<SeenMap> = None;
         #[cfg(target_os = "macos")]
@@ -224,6 +264,26 @@ pub fn start_volume_watcher(app: AppHandle) {
                 pending_snap = Some(cur_snap);
             }
 
+            // Windows fast path (mirror of macOS): unchanged drive-letter
+            // set + no pending confirmation + <30s since full poll → skip
+            // the full enumeration (which queries every drive's storage
+            // descriptor and would wake sleeping USB disks every 2s).
+            #[cfg(windows)]
+            let mut pending_snap_win: Option<Vec<String>>;
+            #[cfg(windows)]
+            {
+                let cur_snap = tokio::task::spawn_blocking(fast_drive_letters_snapshot)
+                    .await
+                    .unwrap_or_default();
+                if cur_snap == last_letter_snap
+                    && last_full_poll_win.elapsed() < Duration::from_secs(30)
+                    && pending_map.is_none()
+                {
+                    continue;
+                }
+                pending_snap_win = Some(cur_snap);
+            }
+
             let current = match tokio::task::spawn_blocking(list_mounted_volumes).await {
                 Ok(v) => v,
                 Err(_) => {
@@ -248,6 +308,11 @@ pub fn start_volume_watcher(app: AppHandle) {
                     if let Some(snap) = pending_snap.take() {
                         last_dir_snap = snap;
                         last_full_poll = Instant::now();
+                    }
+                    #[cfg(windows)]
+                    if let Some(snap) = pending_snap_win.take() {
+                        last_letter_snap = snap;
+                        last_full_poll_win = Instant::now();
                     }
                 };
             }
@@ -332,9 +397,13 @@ pub fn start_volume_watcher(app: AppHandle) {
                 stamp_macos!();
                 let battery_blocked = !settings.sync_on_battery && on_batt != Some(false);
 
+                // Purge deferred only when the drive is ABSENT (zero
+                // candidates). Ambiguous (≥2 candidates, e.g. a clone stick
+                // plugged in beside the real drive) retains the deferral:
+                // removing the clone must not lose the promised on-connect run.
                 let disconnected_profiles: Vec<String> = ext_profiles
                     .iter()
-                    .filter(|p| external_profile_match(p, &current).is_none())
+                    .filter(|p| external_profile_candidates(p, &current).is_empty())
                     .map(|p| p.id.clone())
                     .collect();
                 if !disconnected_profiles.is_empty() {
@@ -390,7 +459,7 @@ pub fn start_volume_watcher(app: AppHandle) {
                                 let pid = profile.id.clone();
                                 let do_sync = profile.schedule_action == "sync";
                                 tauri::async_runtime::spawn(async move {
-                                    let (ok, cancelled, disconnected) =
+                                    let (ok, cancelled, disconnected, not_started) =
                                         run_locked_external_sync_background_inner(
                                             &app_clone, &pid, do_sync, false, 24,
                                         )
@@ -404,9 +473,34 @@ pub fn start_volume_watcher(app: AppHandle) {
                                     let quiescing_now = app_clone
                                         .try_state::<AppState>()
                                         .is_some_and(|st| st.is_quiescing());
-                                    if !ok && (!cancelled || quiescing_now || disconnected) {
-                                        if let Some(st) = app_clone.try_state::<AppState>() {
-                                            st.deferred_on_connect.lock().insert(pid);
+                                    if !ok
+                                        && (!cancelled
+                                            || quiescing_now
+                                            || disconnected
+                                            || not_started)
+                                    {
+                                        // Re-verify connectivity NOW: the drive
+                                        // may have been ejected mid-sync (the
+                                        // watcher already purged/committed that
+                                        // disconnect). Re-deferring a gone drive
+                                        // resurrects an entry nothing reconciles
+                                        // (perpetual due polls). A later arrival
+                                        // event covers the reconnect.
+                                        let still_connected = app_clone
+                                            .try_state::<AppState>()
+                                            .and_then(|st| {
+                                                st.db.get_external_profile(&pid).ok().flatten()
+                                            })
+                                            .is_some_and(|p| {
+                                                truongsync_sync::external::resolve_external_target(
+                                                    &p,
+                                                )
+                                                .is_some()
+                                            });
+                                        if still_connected {
+                                            if let Some(st) = app_clone.try_state::<AppState>() {
+                                                st.deferred_on_connect.lock().insert(pid);
+                                            }
                                         }
                                     }
                                 });
@@ -523,26 +617,67 @@ pub fn start_background_scheduler(app: AppHandle) {
                     // Drain queued follow-ups stranded by transient refusals
                     // (conf lock, quiesce-at-drop): runnable entries run now
                     // instead of waiting for a guard drop that may never come.
+                    // Drained pids are EXCLUDED from this tick's due-spawns
+                    // (double-launch duplicate pass) and cloud drained success
+                    // records startup completion.
+                    let mut drained_cloud: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut drained_ext: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    // One enumeration shared by the external drain gate and
+                    // the candidate poll below (no per-profile diskutil).
+                    let mut shared_mounts: Option<Vec<DetectedVolume>> = None;
                     if let Some(st) = app.try_state::<AppState>() {
                         for (pid, spec) in st.drain_queued_followups(LockKind::Cloud) {
+                            drained_cloud.insert(pid.clone());
                             let app_d = app.clone();
+                            let s_done = Arc::clone(&startup_done);
+                            let fail_map_d = Arc::clone(&last_failure);
                             tauri::async_runtime::spawn(async move {
-                                run_followup_spec(app_d, pid, LockKind::Cloud, spec).await;
+                                let key_d = format!("cloud:{pid}");
+                                let ok = run_followup_spec(
+                                    app_d.clone(),
+                                    pid.clone(),
+                                    LockKind::Cloud,
+                                    spec,
+                                )
+                                .await;
+                                if ok {
+                                    // A drained success fulfills the startup
+                                    // obligation (else it re-runs ~15m later).
+                                    s_done.lock().insert(key_d.clone());
+                                    fail_map_d.lock().remove(&key_d);
+                                }
+                                let _ = app_d;
                             });
                         }
-                        for (pid, spec) in st.drain_queued_followups(LockKind::External) {
-                            // Connectivity gate: re-queue instead of polling a
-                            // disconnected drive every tick.
-                            let connected =
-                                ext_profiles.iter().find(|p| p.id == pid).is_some_and(|p| {
-                                    truongsync_sync::external::resolve_external_target(p).is_some()
-                                });
+                        let ext_drained = st.drain_queued_followups(LockKind::External);
+                        if !ext_drained.is_empty() {
+                            let mounts_res =
+                                tokio::task::spawn_blocking(list_mounted_volumes).await;
+                            if let Ok(mounts) = mounts_res {
+                                shared_mounts = Some(mounts);
+                            }
+                        }
+                        for (pid, spec) in ext_drained {
+                            // Fresh re-read: a profile deleted/disabled during
+                            // the gate must drop its spec, never resurrect it.
+                            let fresh = st.db.get_external_profile(&pid).ok().flatten();
+                            let connected = fresh.as_ref().is_some_and(|p| {
+                                p.enabled
+                                    && shared_mounts.as_ref().is_some_and(|mounts| {
+                                        external_profile_candidates(p, mounts).len() == 1
+                                    })
+                            });
                             if connected {
+                                drained_ext.insert(pid.clone());
                                 let app_d = app.clone();
                                 tauri::async_runtime::spawn(async move {
                                     run_followup_spec(app_d, pid, LockKind::External, spec).await;
                                 });
-                            } else {
+                            } else if fresh.as_ref().is_some_and(|p| p.enabled) {
+                                // Still exists+enabled but disconnected:
+                                // re-queue for the drain on reconnect.
                                 st.queue_followup_pub(LockKind::External, &pid, spec);
                             }
                         }
@@ -552,6 +687,10 @@ pub fn start_background_scheduler(app: AppHandle) {
                     let today_str = now_local.format("%Y-%m-%d").to_string();
 
                     for p in cloud_profiles.into_iter().filter(|p| p.enabled) {
+                        // Drained this tick: its follow-up runner owns the pass.
+                        if drained_cloud.contains(&p.id) {
+                            continue;
+                        }
                         let key = format!("cloud:{}", p.id);
                         if app
                             .try_state::<AppState>()
@@ -598,17 +737,25 @@ pub fn start_background_scheduler(app: AppHandle) {
                             let fail_map = Arc::clone(&last_failure);
                             let today_c = today_str.clone();
                             tauri::async_runtime::spawn(async move {
-                                let ok =
-                                    run_locked_cloud_sync_background(&app_c, &pid, do_sync, false)
-                                        .await;
-                                if ok {
+                                // Inner runner distinguishes user-cancel (obligation
+                                // fulfilled — the user just said no) and quiesce
+                                // not-started (retry next tick, no cooldown).
+                                let (ok, cancelled, not_started) =
+                                    crate::commands::run_locked_cloud_sync_background_inner(
+                                        &app_c, &pid, do_sync, false, 24,
+                                    )
+                                    .await;
+                                let quiescing_now = app_c
+                                    .try_state::<AppState>()
+                                    .is_some_and(|st| st.is_quiescing());
+                                if ok || (cancelled && !quiescing_now && !not_started) {
                                     fail_map.lock().remove(&key);
                                     if mode == "startup" {
                                         s_done.lock().insert(key);
                                     } else if mode == "daily" {
                                         d_done.lock().insert(key, today_c);
                                     }
-                                } else {
+                                } else if !not_started {
                                     fail_map.lock().insert(key, Instant::now());
                                 }
                             });
@@ -619,7 +766,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                     // polling OS volumes so idle 60-second scheduler ticks never spawn `diskutil`.
                     let ext_candidates: Vec<_> = ext_profiles
                         .into_iter()
-                        .filter(|p| p.enabled)
+                        .filter(|p| p.enabled && !drained_ext.contains(&p.id))
                         .filter_map(|p| {
                             let key = format!("external:{}", p.id);
                             let mut was_deferred = app
@@ -676,9 +823,16 @@ pub fn start_background_scheduler(app: AppHandle) {
                         .collect();
 
                     if !ext_candidates.is_empty() {
-                        let mounted_res = tokio::task::spawn_blocking(list_mounted_volumes).await;
-                        let poll_failed = mounted_res.is_err();
-                        let mounted_vols = mounted_res.unwrap_or_default();
+                        // Reuse the drain-gate enumeration when one happened.
+                        let (mounted_vols, poll_failed) = match shared_mounts.take() {
+                            Some(m) => (m, false),
+                            None => {
+                                let mounted_res =
+                                    tokio::task::spawn_blocking(list_mounted_volumes).await;
+                                let failed = mounted_res.is_err();
+                                (mounted_res.unwrap_or_default(), failed)
+                            }
+                        };
 
                         if app
                             .try_state::<AppState>()
@@ -702,15 +856,87 @@ pub fn start_background_scheduler(app: AppHandle) {
                             continue;
                         }
 
-                        for (p, key, was_deferred, due) in ext_candidates {
-                            let connected = external_profile_match(&p, &mounted_vols).is_some();
+                        // FRESH re-read after the poll window: edits/disables/
+                        // manual runs during the poll must not execute the
+                        // stale tick-start decision against the new profile.
+                        let fresh_ext: std::collections::HashMap<
+                            String,
+                            truongsync_db::models::ExternalProfile,
+                        > = app
+                            .try_state::<AppState>()
+                            .map(|st| {
+                                st.db
+                                    .list_external_profiles()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|p| (p.id.clone(), p))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        for (stale_p, key, _was_deferred0, _due0) in ext_candidates {
+                            let Some(p) = fresh_ext.get(&stale_p.id) else {
+                                continue;
+                            };
+                            if !p.enabled {
+                                continue;
+                            }
+                            if app
+                                .try_state::<AppState>()
+                                .is_some_and(|st| st.is_external_locked(&p.id))
+                            {
+                                continue;
+                            }
+                            if recently_attempted(&last_failure.lock(), &key, 15) {
+                                continue;
+                            }
+                            let was_deferred = app
+                                .try_state::<AppState>()
+                                .is_some_and(|st| st.deferred_on_connect.lock().contains(&p.id));
+                            let due = match p.schedule_mode.as_str() {
+                                "on_connect" => was_deferred,
+                                "interval" => {
+                                    let hours: i64 = p
+                                        .schedule_value
+                                        .trim()
+                                        .parse::<i64>()
+                                        .unwrap_or(12)
+                                        .clamp(1, 168);
+                                    let latest_ref = latest_timestamp(
+                                        p.last_sync_at.as_deref(),
+                                        p.last_verify_at.as_deref(),
+                                        p.schedule_action == "check",
+                                    );
+                                    is_interval_due(latest_ref, now_utc, hours)
+                                }
+                                "daily" => {
+                                    let daily_mem = last_daily_key.lock().get(&key).cloned();
+                                    let latest_ref = latest_timestamp(
+                                        p.last_sync_at.as_deref(),
+                                        p.last_verify_at.as_deref(),
+                                        p.schedule_action == "check",
+                                    );
+                                    is_daily_due(
+                                        &p.schedule_value,
+                                        now_local,
+                                        daily_mem.as_deref(),
+                                        latest_ref,
+                                        &today_str,
+                                    )
+                                }
+                                _ => false,
+                            };
+                            if !due {
+                                continue;
+                            }
+                            let connected = external_profile_match(p, &mounted_vols).is_some();
                             if was_deferred && !connected {
                                 // The volume watcher owns disconnect purging
                                 // (transition-based); a single scheduler miss
                                 // may be transient enumeration failure.
                                 continue;
                             }
-                            if due && connected {
+                            if connected {
                                 let app_c = app.clone();
                                 let pid = p.id.clone();
                                 let do_sync = p.schedule_action == "sync";
@@ -719,11 +945,15 @@ pub fn start_background_scheduler(app: AppHandle) {
                                 let fail_map = Arc::clone(&last_failure);
                                 let today_c = today_str.clone();
                                 tauri::async_runtime::spawn(async move {
-                                    let ok = run_locked_external_sync_background(
-                                        &app_c, &pid, do_sync, false,
-                                    )
-                                    .await;
-                                    if ok {
+                                    let (ok, cancelled, disconnected, not_started) =
+                                        run_locked_external_sync_background_inner(
+                                            &app_c, &pid, do_sync, false, 24,
+                                        )
+                                        .await;
+                                    let quiescing_now = app_c
+                                        .try_state::<AppState>()
+                                        .is_some_and(|st| st.is_quiescing());
+                                    if ok || (cancelled && !quiescing_now && !not_started) {
                                         fail_map.lock().remove(&key);
                                         if was_deferred {
                                             if let Some(st) = app_c.try_state::<AppState>() {
@@ -733,7 +963,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                                         if mode == "daily" {
                                             d_done.lock().insert(key, today_c);
                                         }
-                                    } else {
+                                    } else if !not_started && !disconnected {
                                         fail_map.lock().insert(key, Instant::now());
                                     }
                                 });

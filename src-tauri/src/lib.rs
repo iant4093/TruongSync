@@ -26,14 +26,92 @@ fn post_update_marker_path() -> std::path::PathBuf {
     StoragePaths::default_data_dir().join("post_update_relaunch")
 }
 
-fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "truongsync_desktop_lib=info".into()),
-        )
-        .try_init();
+/// The ONE post-update gate used by setup + both single-instance callbacks:
+/// marker present AND carrying the RUNNING binary's version (the writer
+/// stamps the TARGET version at install time). Bare existence checks let
+/// stale-arg replay through after a real update (or suppress legit launches
+/// from a crash-stranded old marker).
+fn post_update_relaunch_active() -> bool {
+    let marker = post_update_marker_path();
+    marker.exists()
+        && std::fs::read_to_string(&marker)
+            .map(|c| c.trim() == env!("CARGO_PKG_VERSION"))
+            .unwrap_or(false)
+}
 
+/// File-backed tracing initialized at `run()` entry (before Builder), so
+/// build/setup failures are recorded somewhere a GUI launch can actually
+/// read — stdout is discarded under windows_subsystem/Finder launches.
+fn init_tracing_file() {
+    struct LogWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+    struct LogGuard(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+    impl std::io::Write for LogGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).flush()
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+        type Writer = LogGuard;
+        fn make_writer(&'a self) -> LogGuard {
+            LogGuard(std::sync::Arc::clone(&self.0))
+        }
+    }
+    let logs_dir = StoragePaths::default_data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs_dir.join("truongsync.log"));
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "truongsync_desktop_lib=info".into());
+    match file {
+        Ok(f) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(LogWriter(std::sync::Arc::new(std::sync::Mutex::new(f))))
+                .try_init();
+        }
+        Err(_) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .try_init();
+        }
+    }
+}
+
+fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // Tauri PANICS on setup-hook Err (never reaching the build() match), and
+    // the panic message goes to discarded stderr in GUI launches — the app
+    // would silently do nothing on double-click (corrupt/locked DB, unwritable
+    // data dir). Convert failures to log + startup-error file + native dialog
+    // + exit instead.
+    if let Err(e) = setup_app_inner(app) {
+        tracing::error!(error = %e, "TruongSync failed to start");
+        let dir = StoragePaths::default_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join("startup-error.txt"),
+            format!("TruongSync failed to start:\n\n{e}\n"),
+        );
+        use tauri_plugin_dialog::DialogExt as _;
+        let _ = app
+            .handle()
+            .dialog()
+            .message(format!(
+                "TruongSync failed to start:\n\n{e}\n\nDetails were written to:\n{}",
+                dir.join("startup-error.txt").display()
+            ))
+            .title("TruongSync failed to start")
+            .blocking_show();
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn setup_app_inner(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let paths = StoragePaths::from_data_dir(StoragePaths::default_data_dir());
     paths.ensure_dirs()?;
     let db = DbHandle::open(&paths.db_path)?;
@@ -45,10 +123,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // start does not burn the one-shot guard.
     // Version-stamped marker: a stranded marker from an aborted install
     // (file predates the running version) is discarded, not trusted.
-    let post_update_relaunch = post_update_marker.exists()
-        && std::fs::read_to_string(&post_update_marker)
-            .map(|c| c.trim() == env!("CARGO_PKG_VERSION"))
-            .unwrap_or(false);
+    let post_update_relaunch = post_update_relaunch_active();
 
     let cli_args: Vec<String> = arg_strings();
     let initial_vol = if post_update_relaunch {
@@ -72,15 +147,15 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .lock()
         .map(|mut q| q.drain(..).collect())
         .unwrap_or_default();
-    let mut extra_vols: Vec<String> = Vec::new();
     if !post_update_relaunch {
-        for (i, vol) in queued_vols.into_iter().enumerate() {
-            if i == 0 {
-                app.state::<commands::AppState>()
-                    .set_initial_import_volume_if_unbootstrapped(vol);
-            } else {
-                extra_vols.push(vol);
-            }
+        // First fills the initial slot (only if the CLI slot is free — the
+        // primary launch volume is never overwritten); the rest queue for
+        // bootstrap delivery after the frontend is listening. (Emitting
+        // them here would drop them: Tauri events are unbuffered and the
+        // webview has not registered its listener yet.)
+        for vol in queued_vols {
+            app.state::<commands::AppState>()
+                .set_initial_import_volume_if_unbootstrapped(vol);
         }
     }
 
@@ -111,9 +186,6 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // let a second instance arriving mid-setup see the marker and drop its
     // volume (or vice versa) depending on a 100ms race.
     let _ = std::fs::remove_file(&post_update_marker);
-    for vol in &extra_vols {
-        let _ = app.handle().emit("auto-import-volume-path", vol);
-    }
     let main_win = window.clone();
     // Hide-to-tray on close is only safe when a tray icon actually exists;
     // set after tray setup below (before any user close can happen).
@@ -176,6 +248,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    init_tracing_file();
     // Fast headless exit path for macOS LaunchAgent `--check-mounts`:
     // If a new SD card arrived, launch the main app bundle via `--import-volume` and exit immediately
     // so the LaunchAgent never owns the GUI process (and warm handoff uses `--import-volume`).
@@ -200,7 +273,7 @@ pub fn run() {
             let Some(st) = app.try_state::<commands::AppState>() else {
                 // Same post-update marker gate as the managed path: never
                 // stash a volume for replay while the marker is present.
-                if post_update_marker_path().exists() {
+                if post_update_relaunch_active() {
                     return;
                 }
                 if let Some(pos) = args.iter().position(|a| a == "--import-volume") {
@@ -229,8 +302,7 @@ pub fn run() {
             // Read-only here: setup_app is the marker's sole remover, so a
             // second instance must not burn the one-shot guard before the
             // fresh post-update instance's setup has consumed it.
-            let marker = post_update_marker_path();
-            if marker.exists() {
+            if post_update_relaunch_active() {
                 tray::show_main_window(app);
                 return;
             }
@@ -303,8 +375,6 @@ pub fn run() {
             commands::sync_external_cmd,
             commands::list_jobs,
             commands::list_job_items,
-            commands::show_main_window_cmd,
-            commands::quit_app_cmd,
             commands::check_update_feed,
             commands::install_native_update,
         ])
@@ -312,8 +382,14 @@ pub fn run() {
     let app = match app {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("TruongSync failed to start: {e}");
+            eprintln!("TruongSync failed to build: {e}");
             tracing::error!(error = %e, "failed to build TruongSync application");
+            let dir = StoragePaths::default_data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                dir.join("startup-error.txt"),
+                format!("TruongSync failed to build:\n\n{e}\n"),
+            );
             std::process::exit(1);
         }
     };

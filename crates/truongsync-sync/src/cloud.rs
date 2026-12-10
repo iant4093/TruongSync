@@ -70,6 +70,11 @@ pub struct CloudSyncResult {
     pub skipped_tombstones: usize,
     #[serde(default)]
     pub skipped_duplicates: usize,
+    /// False when the remote root folder does not exist and nothing was
+    /// transferred (mistyped remote path) — scheduled runners must treat
+    /// this as not-clean instead of looping every tick.
+    #[serde(default)]
+    pub remote_root_exists: bool,
     pub duration_ms: u64,
     pub notes: Vec<String>,
 }
@@ -4524,6 +4529,10 @@ where
         } else {
             report.cross_path_duplicates.len()
         },
+        remote_root_exists: report.remote_root_exists
+            || uploaded_count > 0
+            || downloaded_count > 0
+            || backfill_replaced > 0,
         duration_ms: started.elapsed().as_millis() as u64,
         notes,
     })

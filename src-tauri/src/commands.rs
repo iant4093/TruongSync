@@ -40,7 +40,6 @@ use truongsync_sync::external::{
 };
 
 use crate::power::SleepGuard;
-use crate::tray::show_main_window;
 
 static CANCEL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -166,40 +165,97 @@ pub(crate) async fn run_followup_spec(
     pid: String,
     kind: LockKind,
     spec: FollowupSpec,
-) {
+) -> bool {
     match kind {
         LockKind::Cloud => {
+            let mut ok = true;
             if spec.restore_mode {
-                let (_, cancelled) =
+                let (restore_ok, cancelled, not_started) =
                     run_locked_cloud_sync_background_inner(&app, &pid, true, true, 24).await;
+                ok = restore_ok;
+                if not_started {
+                    // Quiesce/shutdown refused registration before anything
+                    // ran: requeue the whole spec (unless permanently
+                    // shutting down) instead of silently dropping it.
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if !st.is_shutting_down() {
+                            st.queue_followup_pub(LockKind::Cloud, &pid, spec);
+                        }
+                    }
+                    return false;
+                }
                 if cancelled {
-                    return;
+                    return false;
                 }
             }
             if spec.normal_sync {
-                let _ = run_locked_cloud_sync_background_inner(&app, &pid, true, false, 24).await;
+                let (normal_ok, _, not_started) =
+                    run_locked_cloud_sync_background_inner(&app, &pid, true, false, 24).await;
+                ok = ok && normal_ok;
+                if not_started {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if !st.is_shutting_down() {
+                            st.queue_followup_pub(
+                                LockKind::Cloud,
+                                &pid,
+                                FollowupSpec {
+                                    normal_sync: true,
+                                    restore_mode: false,
+                                },
+                            );
+                        }
+                    }
+                    return false;
+                }
             }
+            ok
         }
         LockKind::External => {
+            let mut ok = true;
             if spec.restore_mode {
-                let (_, cancelled, disconnected) =
+                let (restore_ok, cancelled, disconnected, not_started) =
                     run_locked_external_sync_background_inner(&app, &pid, true, true, 24).await;
+                ok = restore_ok;
+                // Cancelled FIRST: a user cancel during resolve must never
+                // resurrect the spec via the disconnected requeue below.
+                if not_started {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if !st.is_shutting_down() {
+                            st.queue_followup_pub(LockKind::External, &pid, spec);
+                        }
+                    }
+                    return false;
+                }
+                if cancelled {
+                    return false;
+                }
                 if disconnected {
                     // Drive absent: re-queue the whole spec for the drain
                     // once it reconnects instead of losing the pass.
                     if let Some(st) = app.try_state::<AppState>() {
                         st.queue_followup_pub(LockKind::External, &pid, spec);
                     }
-                    return;
-                }
-                if cancelled {
-                    return;
+                    return false;
                 }
             }
             if spec.normal_sync {
-                let (_, _, disconnected) =
+                let (normal_ok, cancelled, disconnected, not_started) =
                     run_locked_external_sync_background_inner(&app, &pid, true, false, 24).await;
-                if disconnected {
+                ok = ok && normal_ok;
+                if not_started {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if !st.is_shutting_down() {
+                            st.queue_followup_pub(
+                                LockKind::External,
+                                &pid,
+                                FollowupSpec {
+                                    normal_sync: true,
+                                    restore_mode: false,
+                                },
+                            );
+                        }
+                    }
+                } else if !cancelled && disconnected {
                     if let Some(st) = app.try_state::<AppState>() {
                         st.queue_followup_pub(
                             LockKind::External,
@@ -212,6 +268,7 @@ pub(crate) async fn run_followup_spec(
                     }
                 }
             }
+            ok
         }
     }
 }
@@ -322,6 +379,11 @@ pub struct AppState {
     pub db: DbHandle,
     pub paths: StoragePaths,
     pub initial_import_volume: Mutex<Option<String>>,
+    /// Overflow queue for simultaneous second-instance volumes (two-card
+    /// bursts): delivered via bootstrap after the frontend is listening,
+    /// instead of overwriting the single initial slot or emitting into the
+    /// void before the webview registers its listener.
+    pub pending_import_volumes: Mutex<std::collections::VecDeque<String>>,
     bootstrapped: AtomicBool,
     shutting_down: AtomicBool,
     update_quiescing: Arc<AtomicBool>,
@@ -350,6 +412,7 @@ impl AppState {
             db,
             paths,
             initial_import_volume: Mutex::new(initial_import_volume),
+            pending_import_volumes: Mutex::new(std::collections::VecDeque::new()),
             bootstrapped: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             update_quiescing: Arc::new(AtomicBool::new(false)),
@@ -524,8 +587,27 @@ impl AppState {
     pub fn set_initial_import_volume_if_unbootstrapped(&self, vol: String) {
         let mut slot = self.initial_import_volume.lock();
         if !self.bootstrapped.load(Ordering::SeqCst) {
-            *slot = Some(vol);
+            if slot.is_none() {
+                *slot = Some(vol);
+                return;
+            }
+            // Slot occupied (primary CLI volume): queue instead of
+            // overwriting it — simultaneous cards must not lose all but one.
+            let mut q = self.pending_import_volumes.lock();
+            if q.len() >= 8 {
+                q.pop_front();
+            }
+            q.push_back(vol);
         }
+    }
+
+    /// Queues a volume for bootstrap delivery (pre-frontend arrivals).
+    pub fn queue_pending_import_volume(&self, vol: String) {
+        let mut q = self.pending_import_volumes.lock();
+        if q.len() >= 8 {
+            q.pop_front();
+        }
+        q.push_back(vol);
     }
 
     pub fn try_lock_import(&self) -> Option<FlagLockGuard> {
@@ -794,18 +876,23 @@ pub async fn run_locked_cloud_sync_background(
         .0
 }
 
-async fn run_locked_cloud_sync_background_inner(
+pub(crate) async fn run_locked_cloud_sync_background_inner(
     app: &AppHandle,
     profile_id: &str,
     do_sync: bool,
     restore_mode: bool,
     overlap_retry_budget: u32,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
+    // (ok, cancelled, not_started_quiesce): the third distinguishes
+    // "never started because an update quiesce/shutdown refused token
+    // registration (or began during claim backoff)" from a genuine user
+    // cancel — drained follow-up specs must be REQUEUED for the former,
+    // not silently dropped (R4-89#3/R4-91#2).
     let Some(state) = app.try_state::<AppState>() else {
-        return (false, false);
+        return (false, false, false);
     };
     let Some(cancel_reg) = state.try_register_cancel(&format!("bg-cloud:{profile_id}")) else {
-        return (false, true);
+        return (false, true, true);
     };
     let followup = FollowupSpec::from_sync(do_sync, restore_mode);
     // Claim: profile lock acquired ONCE and held across the whole write-root
@@ -814,7 +901,7 @@ async fn run_locked_cloud_sync_background_inner(
     // registration retries; the queued follow-up entry is consumed only once
     // a job actually starts (inside the worker).
     let Some(lock_guard) = state.try_lock_cloud(profile_id, Some(app.clone()), followup) else {
-        return (false, false);
+        return (false, false, false);
     };
     let lock_guard = Arc::new(lock_guard);
     let mut retry_budget = overlap_retry_budget;
@@ -824,14 +911,14 @@ async fn run_locked_cloud_sync_background_inner(
                 if !profile.enabled {
                     // Disabled while waiting (or before start): abort without
                     // a job. Bg runner serves scheduler/tray/follow-up only.
-                    return (false, cancel_reg.token.is_cancelled());
+                    return (false, cancel_reg.token.is_cancelled(), false);
                 }
                 match state.try_register_write_roots(&[PathBuf::from(profile.local_root.trim())]) {
                     Some(g) => break g,
                     None => {
                         if cancel_reg.token.is_cancelled() {
                             lock_guard.suppress_followup_on_cancel();
-                            return (false, true);
+                            return (false, true, false);
                         }
                         if !do_sync || retry_budget == 0 {
                             if do_sync {
@@ -839,7 +926,7 @@ async fn run_locked_cloud_sync_background_inner(
                                     state.queue_followup_pub(LockKind::Cloud, profile_id, spec);
                                 }
                             }
-                            return (false, false);
+                            return (false, false, false);
                         }
                         retry_budget -= 1;
                         {
@@ -857,10 +944,10 @@ async fn run_locked_cloud_sync_background_inner(
                         }
                         if cancel_reg.token.is_cancelled() {
                             lock_guard.suppress_followup_on_cancel();
-                            return (false, true);
+                            return (false, true, false);
                         }
                         if state.is_quiescing() {
-                            return (false, true);
+                            return (false, true, true);
                         }
                     }
                 }
@@ -869,7 +956,7 @@ async fn run_locked_cloud_sync_background_inner(
                 if cancel_reg.token.is_cancelled() {
                     lock_guard.suppress_followup_on_cancel();
                 }
-                return (false, cancel_reg.token.is_cancelled());
+                return (false, cancel_reg.token.is_cancelled(), false);
             }
         }
     };
@@ -977,7 +1064,15 @@ async fn run_locked_cloud_sync_background_inner(
                         )
                         .map_err(|e| tracing::error!(error = %e, "background cloud sync: finish_job failed"))
                         .is_ok();
-                    s.failed_count == 0 && finish_ok
+                    // Clean = no failures AND nothing needs review: conflicts,
+                    // cross-path duplicates, or a missing remote root must
+                    // NOT read as success (the scheduler would clear its
+                    // cooldown and re-run a full sync every tick).
+                    s.failed_count == 0
+                        && s.conflicts_count == 0
+                        && s.skipped_duplicates == 0
+                        && s.remote_root_exists
+                        && finish_ok
                 }
                 Err(e) => {
                     if !cancel.is_cancelled() {
@@ -1036,9 +1131,12 @@ async fn run_locked_cloud_sync_background_inner(
                 false,
                 &cancel,
             ) {
-                Ok(_) => {
+                Ok(report) => {
                     let _ = app_clone.emit("profiles-updated", ());
-                    true
+                    // A missing remote root is not a clean verification
+                    // (verify deliberately does not advance last_verify_at):
+                    // reporting success would re-verify every tick.
+                    report.remote_root_exists
                 }
                 Err(e) => {
                     if !cancel.is_cancelled() {
@@ -1126,7 +1224,7 @@ async fn run_locked_cloud_sync_background_inner(
     if cancelled {
         lock_guard.suppress_followup_on_cancel();
     }
-    (ok, cancelled)
+    (ok, cancelled, false)
 }
 
 /// Shared background External Drive sync/verify runner with RAII per-profile locking & job history.
@@ -1147,12 +1245,14 @@ pub(crate) async fn run_locked_external_sync_background_inner(
     do_sync: bool,
     restore_mode: bool,
     overlap_retry_budget: u32,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool) {
+    // (ok, cancelled, disconnected_at_entry, not_started_quiesce) — see the
+    // cloud runner for the not-started semantics (requeue, don't drop).
     let Some(state) = app.try_state::<AppState>() else {
-        return (false, false, false);
+        return (false, false, false, false);
     };
     let Some(cancel_reg) = state.try_register_cancel(&format!("bg-ext:{profile_id}")) else {
-        return (false, true, false);
+        return (false, true, false, true);
     };
     let followup = FollowupSpec::from_sync(do_sync, restore_mode);
     // Claim (see cloud runner): profile lock held across the whole backoff;
@@ -1160,7 +1260,7 @@ pub(crate) async fn run_locked_external_sync_background_inner(
     // disconnected-at-entry (callers re-queue/re-defer instead of losing
     // the promised pass to the guard-Drop spawn).
     let Some(lock_guard) = state.try_lock_external(profile_id, Some(app.clone()), followup) else {
-        return (false, false, false);
+        return (false, false, false, false);
     };
     let lock_guard = Arc::new(lock_guard);
     let mut retry_budget = overlap_retry_budget;
@@ -1168,7 +1268,7 @@ pub(crate) async fn run_locked_external_sync_background_inner(
         match state.db.get_external_profile(profile_id) {
             Ok(Some(profile)) => {
                 if !profile.enabled {
-                    return (false, cancel_reg.token.is_cancelled(), false);
+                    return (false, cancel_reg.token.is_cancelled(), false, false);
                 }
                 let mut roots = vec![PathBuf::from(profile.local_root.trim())];
                 // Snapshot the canonical claimed root NOW (registration
@@ -1187,7 +1287,7 @@ pub(crate) async fn run_locked_external_sync_background_inner(
                         if cancel_reg.token.is_cancelled() {
                             lock_guard.suppress_followup_on_cancel();
                         }
-                        return (false, cancel_reg.token.is_cancelled(), true);
+                        return (false, cancel_reg.token.is_cancelled(), true, false);
                     }
                 }
                 match state.try_register_write_roots(&roots) {
@@ -1196,7 +1296,7 @@ pub(crate) async fn run_locked_external_sync_background_inner(
                         if cancel_reg.token.is_cancelled() {
                             lock_guard.suppress_followup_on_cancel();
                             state.deferred_on_connect.lock().remove(profile_id);
-                            return (false, true, false);
+                            return (false, true, false, false);
                         }
                         if !do_sync || retry_budget == 0 {
                             if do_sync {
@@ -1204,7 +1304,7 @@ pub(crate) async fn run_locked_external_sync_background_inner(
                                     state.queue_followup_pub(LockKind::External, profile_id, spec);
                                 }
                             }
-                            return (false, false, false);
+                            return (false, false, false, false);
                         }
                         retry_budget -= 1;
                         {
@@ -1223,10 +1323,10 @@ pub(crate) async fn run_locked_external_sync_background_inner(
                         if cancel_reg.token.is_cancelled() {
                             lock_guard.suppress_followup_on_cancel();
                             state.deferred_on_connect.lock().remove(profile_id);
-                            return (false, true, false);
+                            return (false, true, false, false);
                         }
                         if state.is_quiescing() {
-                            return (false, true, false);
+                            return (false, true, false, true);
                         }
                     }
                 }
@@ -1235,7 +1335,7 @@ pub(crate) async fn run_locked_external_sync_background_inner(
                 if cancel_reg.token.is_cancelled() {
                     lock_guard.suppress_followup_on_cancel();
                 }
-                return (false, cancel_reg.token.is_cancelled(), false);
+                return (false, cancel_reg.token.is_cancelled(), false, false);
             }
         }
     };
@@ -1499,7 +1599,7 @@ pub(crate) async fn run_locked_external_sync_background_inner(
     if cancelled {
         lock_guard.suppress_followup_on_cancel();
     }
-    (ok, cancelled, false)
+    (ok, cancelled, false, false)
 }
 
 /// Rejects relative roots, `..` segments, and bare filesystem roots as sync roots.
@@ -1661,6 +1761,7 @@ pub struct BootstrapInfo {
     /// must not render that as "on AC".
     pub on_battery: Option<bool>,
     pub initial_import_volume: Option<String>,
+    pub pending_import_volumes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2014,6 +2115,7 @@ pub async fn get_bootstrap_info(
         state.bootstrapped.store(true, Ordering::SeqCst);
         slot.take()
     };
+    let pending_vols: Vec<String> = state.pending_import_volumes.lock().drain(..).collect();
     let version = app.package_info().version.to_string();
     let data_dir = state.paths.data_dir.to_string_lossy().to_string();
     let on_battery = tokio::task::spawn_blocking(crate::power::on_battery)
@@ -2025,6 +2127,7 @@ pub async fn get_bootstrap_info(
         data_dir,
         on_battery,
         initial_import_volume: initial_vol,
+        pending_import_volumes: pending_vols,
     })
 }
 
@@ -2553,7 +2656,7 @@ pub async fn run_import_pipeline(
                 .into(),
         );
     };
-    let (mut held_cloud_locks, mut held_ext_locks) =
+    let (held_cloud_locks, held_ext_locks) =
         lock_overlapping_profiles(&state, &app, &[dest_target], "start SD card import")?;
 
     let db = state.db.clone();
@@ -2562,11 +2665,32 @@ pub async fn run_import_pipeline(
 
     let shared_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let shared_job_id_inner = Arc::clone(&shared_job_id);
+    // Pipeline accounting snapshot for the panic arm: counts + stage_errors
+    // + active sync profile, updated as stages complete (the unwound stack
+    // would otherwise lose finished-stage accounting entirely).
+    #[derive(Default)]
+    struct PipeAcct {
+        moved: i64,
+        skipped: i64,
+        failed: i64,
+        bytes: i64,
+        stage_errors: usize,
+        active: Option<(LockKind, String)>,
+    }
+    let pipe_acct: Arc<Mutex<PipeAcct>> = Arc::new(Mutex::new(PipeAcct::default()));
+    let pipe_acct_inner = Arc::clone(&pipe_acct);
     let res = tokio::task::spawn_blocking(move || {
         let shared_job_id = shared_job_id_inner;
+        let pipe_acct = pipe_acct_inner;
         // Declared BEFORE retained_locks so it drops AFTER them (reverse
         // declaration order): the eject claim must outlive guard drops.
         let mut eject_claim: Option<WriteRootsGuard> = None;
+        // Shadow the held locks into BODY locals (declared after eject_claim,
+        // before retained_locks): closure-env captures would drop AFTER
+        // eject_claim, defeating the outlive guarantee. Reverse-order drop:
+        // retained → held → eject_claim.
+        let mut held_cloud_locks = held_cloud_locks;
+        let mut held_ext_locks = held_ext_locks;
         let mut retained_locks: Vec<ProfileLockGuard> = Vec::new();
         // catch_unwind around the whole body: a panic after create_job must
         // finish the job row and suppress held follow-ups BEFORE their
@@ -2797,6 +2921,13 @@ pub async fn run_import_pipeline(
             }
         };
 
+        {
+            let mut acct = pipe_acct.lock();
+            acct.moved = import_res.files_moved as i64;
+            acct.skipped = import_res.files_skipped as i64;
+            acct.failed = import_res.files_failed as i64;
+            acct.bytes = import_res.bytes_transferred as i64;
+        }
         for (src, msg) in &import_res.failures {
             let _ = db.add_job_item(&job_id, "import", src, None, "failed", 0, Some(msg));
         }
@@ -2878,7 +3009,7 @@ pub async fn run_import_pipeline(
             let db_hook = db.clone();
             let hook_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let hook_failures_inner = Arc::clone(&hook_failures);
-            let hook_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let hook_error: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
             let hook_error_inner = Arc::clone(&hook_error);
             let plan_counts: Arc<Mutex<Option<GeotagPlanCounts>>> = Arc::new(Mutex::new(None));
             let plan_counts_inner = Arc::clone(&plan_counts);
@@ -2955,7 +3086,9 @@ pub async fn run_import_pipeline(
                             "gps_backfill",
                         ) {
                             hook_failures_inner.fetch_add(1, Ordering::Relaxed);
-                            *hook_error_inner.lock() = Some(e.to_string());
+                            hook_error_inner
+                                .lock()
+                                .push((rec.path.clone(), e.to_string()));
                         }
                     },
                 )
@@ -2994,7 +3127,21 @@ pub async fn run_import_pipeline(
                         ));
                     }
                     if hook_errs > 0 {
-                        if let Some(he) = hook_error.lock().clone() {
+                        // Per-file job items (not just count+last error) so
+                        // Run Details failed rows match the failed count.
+                        let hook_list = hook_error.lock().clone();
+                        for (p, msg) in &hook_list {
+                            let _ = db.add_job_item(
+                                &job_id,
+                                "geotag",
+                                p,
+                                None,
+                                "failed",
+                                0,
+                                Some(&format!("GPS backfill record failed: {msg}")),
+                            );
+                        }
+                        if let Some((_, he)) = hook_list.last() {
                             notes.push(format!(
                                 "Failed to record {hook_errs} GPS backfill update(s): {he}"
                             ));
@@ -3045,6 +3192,8 @@ pub async fn run_import_pipeline(
                     .into(),
             );
         }
+
+        pipe_acct.lock().stage_errors = stage_errors;
 
         // Stages 1 & 2 (local file writes & in-place ExifTool geotagging) are finished:
         // release the active write-roots registration before Stage 3/4 syncs begin.
@@ -3104,7 +3253,30 @@ pub async fn run_import_pipeline(
                     let lock = retained_locks.last_mut().unwrap();
                     let profile_res = db.get_cloud_profile(pid);
                     if let Ok(Some(profile)) = &profile_res {
-                        lock.clear_pending_normal_sync();
+                        let had_pending = lock.clear_pending_normal_sync();
+                        // Write-root claim for the inline stage (the import
+                        // roots were dropped above): a distinct overlapping
+                        // profile must not sync the same tree concurrently.
+                        let _stage_roots =
+                            match st.try_register_write_roots(&[PathBuf::from(
+                                profile.local_root.trim(),
+                            )]) {
+                                Some(g) => g,
+                                None => {
+                                    if had_pending {
+                                        lock.requeue_normal_sync();
+                                    }
+                                    followup_queued = true;
+                                    notes.push(format!(
+                                        "Google Drive '{}' sync deferred: another job is modifying the same folder; queued automatic follow-up pass.",
+                                        profile.name
+                                    ));
+                                    pipe_acct.lock().active = None;
+                                    continue;
+                                }
+                            };
+                        pipe_acct.lock().active =
+                            Some((LockKind::Cloud, profile.id.clone()));
                         let _ = app.emit(
                             "job-progress",
                             JobProgressEvent {
@@ -3180,6 +3352,9 @@ pub async fn run_import_pipeline(
                             }
                             Err(e) => {
                                 if !cancel.is_cancelled() {
+                                    if had_pending {
+                                        lock.requeue_normal_sync();
+                                    }
                                     // Re-read pending counts: the failed sync may
                                     // already have persisted fresher ones.
                                     let (pu, pd, pb) = db
@@ -3221,6 +3396,8 @@ pub async fn run_import_pipeline(
                                 }
                             }
                         }
+                        pipe_acct.lock().active = None;
+                        pipe_acct.lock().stage_errors = stage_errors;
                     } else {
                         stage_errors += 1;
                         notes.push(format!(
@@ -3278,16 +3455,42 @@ pub async fn run_import_pipeline(
                     let lock = retained_locks.last_mut().unwrap();
                     let profile_res = db.get_external_profile(pid);
                     if let Ok(Some(profile)) = &profile_res {
-                        if truongsync_sync::external::resolve_external_target(profile).is_none() {
+                        let resolved = truongsync_sync::external::resolve_external_target(profile);
+                        if resolved.is_none() {
                             stage_errors += 1;
-                            lock.clear_pending_normal_sync();
+                            // Do NOT clear pending: no sync ran — the queued
+                            // pass must survive until the drive reconnects
+                            // (guard drop / scheduler drain re-fires it).
                             notes.push(format!(
                                 "External drive '{}' not connected; skipped.",
                                 profile.name
                             ));
                             continue;
                         }
-                        lock.clear_pending_normal_sync();
+                        let ext_root = resolved.unwrap().1;
+                        let had_pending = lock.clear_pending_normal_sync();
+                        // Write-root claim across BOTH roots (mirror manual/bg):
+                        // distinct-profile overlap and the eject backstop both
+                        // depend on it.
+                        let _stage_roots = match st.try_register_write_roots(&[
+                            PathBuf::from(profile.local_root.trim()),
+                            ext_root,
+                        ]) {
+                            Some(g) => g,
+                            None => {
+                                if had_pending {
+                                    lock.requeue_normal_sync();
+                                }
+                                followup_queued = true;
+                                notes.push(format!(
+                                    "External '{}' sync deferred: another job is modifying the same folder; queued automatic follow-up pass.",
+                                    profile.name
+                                ));
+                                continue;
+                            }
+                        };
+                        pipe_acct.lock().active =
+                            Some((LockKind::External, profile.id.clone()));
                         let _ = app.emit(
                             "job-progress",
                             JobProgressEvent {
@@ -3368,6 +3571,9 @@ pub async fn run_import_pipeline(
                             }
                             Err(e) => {
                                 if !cancel.is_cancelled() {
+                                    if had_pending {
+                                        lock.requeue_normal_sync();
+                                    }
                                     let (pp, pu, pb) = db
                                         .get_external_profile(&profile.id)
                                         .ok()
@@ -3404,6 +3610,8 @@ pub async fn run_import_pipeline(
                                 }
                             }
                         }
+                        pipe_acct.lock().active = None;
+                        pipe_acct.lock().stage_errors = stage_errors;
                     } else {
                         stage_errors += 1;
                         notes.push(format!(
@@ -3592,16 +3800,67 @@ pub async fn run_import_pipeline(
                     "unknown panic".to_string()
                 };
                 if let Some(jid) = shared_job_id.lock().clone() {
+                    // Finished-stage accounting survives via the snapshot:
+                    // a panic after a successful transfer must not rewrite
+                    // history as 0/0/1/0, and a panicking sync stage must
+                    // mark its profile freshness failed (like bg runners).
+                    let acct = pipe_acct.lock();
+                    let completed_work = acct.moved > 0 || acct.skipped > 0;
                     let st = if cancel.is_cancelled() {
                         "cancelled"
+                    } else if completed_work {
+                        "partial"
                     } else {
                         "failed"
                     };
-                    if let Err(fe) =
-                        db.finish_job(&jid, st, 0, 0, 1, 0, None, Some(&msg))
-                    {
+                    let failed_total = (acct.failed + acct.stage_errors as i64 + 1).max(1);
+                    if let Err(fe) = db.finish_job(
+                        &jid,
+                        st,
+                        acct.moved,
+                        acct.skipped,
+                        failed_total,
+                        acct.bytes,
+                        None,
+                        Some(&msg),
+                    ) {
                         tracing::error!(error = %fe, "pipeline: finish_job after panic failed");
                     }
+                    if let Some((kind, pid)) = &acct.active {
+                        if !cancel.is_cancelled() {
+                            match kind {
+                                LockKind::Cloud => {
+                                    if let Ok(Some(p)) = db.get_cloud_profile(pid) {
+                                        let _ = db.update_cloud_freshness(
+                                            pid,
+                                            false,
+                                            false,
+                                            "failed",
+                                            Some("background worker panicked"),
+                                            p.pending_upload_count,
+                                            p.pending_download_count,
+                                            p.pending_bytes,
+                                        );
+                                    }
+                                }
+                                LockKind::External => {
+                                    if let Ok(Some(p)) = db.get_external_profile(pid) {
+                                        let _ = db.update_external_freshness(
+                                            pid,
+                                            false,
+                                            false,
+                                            "failed",
+                                            Some("background worker panicked"),
+                                            p.pending_push_count,
+                                            p.pending_pull_count,
+                                            p.pending_bytes,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    drop(acct);
                     let _ = app.emit("jobs-updated", Some(jid));
                 }
                 Err(anyhow::anyhow!("Import worker panicked: {msg}"))
@@ -3883,9 +4142,14 @@ pub async fn run_geotag(
     match join_result {
         Ok(r) => {
             if cancel_reg.token.is_cancelled() {
-                // Worker already finished the job as cancelled; report the
-                // cancellation, not the operational error.
-                return Err("Geotagging cancelled.".into());
+                match r {
+                    // Worker finished as cancelled WITH counts: return the
+                    // result so the UI renders the cancelled banner with
+                    // partial counts instead of a discarding error.
+                    Ok(res) => return Ok(res),
+                    // Operational error racing the cancel: report cancel.
+                    Err(_) => return Err("Geotagging cancelled.".into()),
+                }
             }
             r.map_err(map_err)
         }
@@ -4271,11 +4535,19 @@ pub async fn sync_cloud_cmd(
     let cancel = cancel_reg.token.clone();
     let shared_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let shared_job_id_inner = Arc::clone(&shared_job_id);
+    let shared_had_pending = Arc::new(AtomicBool::new(false));
+    let shared_had_pending_inner = Arc::clone(&shared_had_pending);
+    let pending_snap = (
+        profile.pending_upload_count,
+        profile.pending_download_count,
+        profile.pending_bytes,
+    );
     let lock_guard_inner = Arc::clone(&lock_guard);
     let app_join = app.clone();
 
     let join_result = tokio::task::spawn_blocking(move || -> anyhow::Result<CloudSyncResult> {
         let shared_job_id = shared_job_id_inner;
+        let shared_had_pending = shared_had_pending_inner;
         let _write_roots_guard = _write_roots_guard;
         let _guard = SleepGuard::acquire(settings.prevent_sleep_during_transfers);
         let kind = if restore_mode {
@@ -4291,8 +4563,10 @@ pub async fn sync_cloud_cmd(
         let job_id = db.create_job(kind, &title, 0, 0)?;
         *shared_job_id.lock() = Some(job_id.clone());
         if !restore_mode {
-            // This run satisfies any queued normal-sync follow-up.
-            lock_guard_inner.clear_pending_normal_sync();
+            // This run satisfies any queued normal-sync follow-up; snapshot
+            // it so a failure/panic can requeue the promise (bg parity).
+            let had = lock_guard_inner.clear_pending_normal_sync();
+            shared_had_pending.store(had, Ordering::SeqCst);
         }
         let _exact_cancel = app
             .try_state::<AppState>()
@@ -4348,6 +4622,9 @@ pub async fn sync_cloud_cmd(
             }
             Err(e) => {
                 if !cancel.is_cancelled() {
+                    if shared_had_pending.load(Ordering::SeqCst) {
+                        lock_guard_inner.requeue_normal_sync();
+                    }
                     let (pu, pd, pb) = db
                         .get_cloud_profile(&profile.id)
                         .ok()
@@ -4408,33 +4685,37 @@ pub async fn sync_cloud_cmd(
                     .db
                     .finish_job(&jid, st, 0, 0, 1, 0, None, Some(&e.to_string()));
                 let _ = app_join.emit("jobs-updated", Some(jid));
-                // Mirror the worker Err path: a panic after the inner verify
-                // persisted freshness must not leave a non-failed status.
-                if !cancel_reg.token.is_cancelled() {
-                    let (pu, pd, pb) = state
-                        .db
-                        .get_cloud_profile(&profile_id)
-                        .ok()
-                        .flatten()
-                        .map(|p| {
-                            (
-                                p.pending_upload_count,
-                                p.pending_download_count,
-                                p.pending_bytes,
-                            )
-                        })
-                        .unwrap_or((0, 0, 0));
-                    let _ = state.db.update_cloud_freshness(
-                        &profile_id,
-                        false,
-                        false,
-                        "failed",
-                        Some("sync worker panicked"),
-                        pu,
-                        pd,
-                        pb,
-                    );
+            }
+            // Freshness OUTSIDE the job gate (a panic before create_job must
+            // still mark failed) with the pre-run pending snapshot as
+            // fallback — never zero real counts on a transient re-read miss.
+            if !cancel_reg.token.is_cancelled() {
+                if shared_had_pending.load(Ordering::SeqCst) {
+                    lock_guard.requeue_normal_sync();
                 }
+                let (pu, pd, pb) = state
+                    .db
+                    .get_cloud_profile(&profile_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| {
+                        (
+                            p.pending_upload_count,
+                            p.pending_download_count,
+                            p.pending_bytes,
+                        )
+                    })
+                    .unwrap_or(pending_snap);
+                let _ = state.db.update_cloud_freshness(
+                    &profile_id,
+                    false,
+                    false,
+                    "failed",
+                    Some("sync worker panicked"),
+                    pu,
+                    pd,
+                    pb,
+                );
             }
             let _ = app_join.emit("profiles-updated", ());
             Err(e.to_string())
@@ -4623,11 +4904,18 @@ pub async fn verify_external_cmd(
     let join_result = tokio::task::spawn_blocking(move || -> anyhow::Result<ExternalVerifyReport> {
         let _write_roots_guard = _write_roots_guard;
         let _guard = SleepGuard::acquire(settings.prevent_sleep_during_transfers);
-        if let Some(claimed) = &claimed_ext_root {
+        {
             let now = truongsync_sync::external::resolve_external_target(&profile)
                 .map(|(_, d)| canonical_or_norm(&d));
-            match &now {
-                Some(n) if paths_equal_folded(claimed, n) => {}
+            match (&claimed_ext_root, &now) {
+                (Some(claimed), Some(n)) if paths_equal_folded(claimed, n) => {}
+                (None, None) => {
+                    // Disconnected at both points: verify's own disconnected
+                    // report path handles it below.
+                }
+                // Claimed↔now mismatch (including disconnected-at-registration
+                // but connected now): the root was never write-roots claimed —
+                // verify mutates the manifest, so refuse to scan unclaimed.
                 _ => {
                     anyhow::bail!(
                         "External drive '{}' changed between registration and verify start; refusing to scan an unclaimed volume.",
@@ -5004,43 +5292,6 @@ pub fn list_job_items(
         .map_err(map_err)
 }
 
-#[tauri::command]
-pub fn show_main_window_cmd(app: AppHandle) {
-    show_main_window(&app);
-}
-
-#[tauri::command]
-pub async fn quit_app_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    // Claim shutdown-vs-update atomically (try_lock_update cross-checks the
-    // same lock): whoever loses refuses cleanly.
-    if !state.claim_shutdown() {
-        return Err(
-            "An update is installing; please wait for it to finish before quitting.".into(),
-        );
-    }
-    // Drain off the main thread (sync commands run on it; a 2s sleep-poll
-    // would freeze the UI for the full drain).
-    let quit_app = app.clone();
-    let drained = tokio::task::spawn_blocking(move || {
-        if let Some(st) = quit_app.try_state::<AppState>() {
-            st.cancel_all_and_wait(std::time::Duration::from_secs(2))
-        } else {
-            true
-        }
-    })
-    .await
-    .unwrap_or(false);
-    if !drained {
-        tracing::warn!("quit: some jobs did not stop within 2s; exiting anyway");
-    }
-    if state.is_update_running() {
-        tracing::warn!("quit: an update started during drain; aborting quit");
-        return Err("An update just started; quit aborted. Please wait for it to finish.".into());
-    }
-    app.exit(0);
-    Ok(())
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateFeedStatus {
     pub available: bool,
@@ -5267,7 +5518,7 @@ pub async fn install_native_update(
     // jobs drained, immediately before install), version-stamped so a
     // stranded marker from an aborted install is discarded at next start.
     // The RAII guard removes it on every failure/panic exit below.
-    if let Err(e) = std::fs::write(&marker_path, env!("CARGO_PKG_VERSION")) {
+    if let Err(e) = std::fs::write(&marker_path, &update.version) {
         let _ = std::fs::remove_file(&marker_path);
         return Err(format!(
             "Failed to write the post-update relaunch marker ({e}); running jobs were stopped. Update aborted before install."
