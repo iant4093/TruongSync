@@ -99,7 +99,10 @@ pub fn validate_rclone_remote_name(raw: &str) -> Result<String> {
         ));
     }
     // A single letter (`C`, `C:`) would build `C:path` specs that rclone
-    // reads as a drive-relative LOCAL path, not a remote.
+    // reads as a drive-relative LOCAL path, not a remote. Windows-only:
+    // rclone's drive-letter check never fires on other platforms, where a
+    // one-letter remote name is legitimate.
+    #[cfg(windows)]
     if clean.len() == 1 && bytes[0].is_ascii_alphabetic() {
         return Err(anyhow!(
             "Remote name '{clean}' is a single letter and would be interpreted as a local Windows drive path."
@@ -116,12 +119,15 @@ pub fn validate_rclone_remote_name(raw: &str) -> Result<String> {
     Ok(clean.to_string())
 }
 
-/// Runs `rclone version` with a 5s deadline and kill-on-expiry (mirrors the
-/// ExifTool probe). Lines stream in incrementally so a descendant holding
-/// stdout open cannot stall acceptance; real output (`rclone vX.Y.Z` plus
-/// `- os/version:`/`- go/version:` lines) is required. Never blocks unboundedly.
-fn probe_rclone_version(bin: &Path) -> Option<String> {
-    use std::io::BufRead as _;
+/// Runs `rclone version` with a 5s deadline capped by the caller's global
+/// budget, and kill-on-expiry (mirrors the ExifTool probe). Lines stream in
+/// incrementally so a descendant holding stdout open cannot stall
+/// acceptance; real output (`rclone vX.Y.Z` plus `- os/version:`/
+/// `- go/version:` lines) AND a successful direct-child exit are required
+/// (accepting on markers alone raced try_wait and could select a shim that
+/// prints then fails). The whole process tree is terminated on every exit
+/// path via the job/process-group guard. Never blocks unboundedly.
+fn probe_rclone_version(bin: &Path, budget_deadline: Instant) -> Option<String> {
     let mut child = new_rclone_cmd(bin)
         .arg("version")
         .stdin(std::process::Stdio::null())
@@ -129,6 +135,15 @@ fn probe_rclone_version(bin: &Path) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    let mut guard = RcloneJobGuard::attach(child.id());
+    let result = probe_rclone_inner(&mut child, budget_deadline);
+    guard.terminate_and_close();
+    let _ = child.wait();
+    result
+}
+
+fn probe_rclone_inner(child: &mut std::process::Child, budget_deadline: Instant) -> Option<String> {
+    use std::io::BufRead as _;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let spawned = std::thread::Builder::new()
@@ -149,14 +164,16 @@ fn probe_rclone_version(bin: &Path) -> Option<String> {
             }
         });
     if spawned.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
         return None;
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let now = Instant::now();
+    let reserve_deadline = budget_deadline
+        .checked_sub(Duration::from_millis(250))
+        .unwrap_or(now);
+    let deadline = (now + Duration::from_secs(5)).min(reserve_deadline.max(now));
     let mut version_line: Option<String> = None;
     let mut saw_os_line = false;
-    let mut check_lines = |line: &[u8]| -> Option<String> {
+    let mut check_lines = |line: &[u8]| {
         let text = String::from_utf8_lossy(line);
         let trimmed = text.trim();
         if trimmed.starts_with("- os/version:") || trimmed.starts_with("- go/version:") {
@@ -169,53 +186,38 @@ fn probe_rclone_version(bin: &Path) -> Option<String> {
         {
             version_line = Some(trimmed.to_string());
         }
-        if saw_os_line {
-            version_line.clone()
-        } else {
-            None
-        }
     };
     loop {
         while let Ok(line) = rx.try_recv() {
-            if let Some(v) = check_lines(&line) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Some(v);
-            }
+            check_lines(&line);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return None;
                 }
-                // Drain remaining buffered lines briefly within the deadline.
+                // Drain remaining buffered lines briefly within the deadline:
+                // Timeout means the reader is merely lagging — keep waiting
+                // until the hard deadline; only Disconnected ends the drain.
                 let drain_deadline = Instant::now() + Duration::from_millis(250);
                 let hard = deadline.min(drain_deadline);
                 while Instant::now() < hard {
                     match rx.recv_timeout(Duration::from_millis(25)) {
-                        Ok(line) => {
-                            if let Some(v) = check_lines(&line) {
-                                return Some(v);
-                            }
-                        }
-                        Err(_) => break,
+                        Ok(line) => check_lines(&line),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                return None;
+                // Accept only after the DIRECT child exited successfully.
+                return if saw_os_line { version_line } else { None };
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+            Err(_) => return None,
         }
     }
 }
@@ -232,14 +234,24 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
         return Vec::new();
     }
     let mut out: Vec<(PathBuf, bool)> = Vec::new();
-    let push = |cand: PathBuf, bundled: bool, out: &mut Vec<(PathBuf, bool)>| {
+    // Dedup by FILE IDENTITY (hardlinks collapse), falling back to the
+    // canonical path; each candidate's key is computed once.
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let push = |cand: PathBuf,
+                bundled: bool,
+                out: &mut Vec<(PathBuf, bool)>,
+                seen_keys: &mut HashSet<String>| {
         if !cand.is_file() {
             return;
         }
-        let key = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
-        if out.iter().any(|(existing, _)| {
-            std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == key
-        }) {
+        let key = match file_identity(&cand) {
+            Some((a, b)) => format!("id:{a}:{b}"),
+            None => {
+                let canon = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+                format!("path:{}", canon.display())
+            }
+        };
+        if !seen_keys.insert(key) {
             return;
         }
         out.push((cand, bundled));
@@ -260,7 +272,7 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
                 dir.join("rclone"),
             ];
             for c in bundled_candidates {
-                push(c, true, &mut out);
+                push(c, true, &mut out, &mut seen_keys);
             }
         }
     }
@@ -273,7 +285,7 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     #[cfg(windows)]
     let common = [r"C:\Program Files\rclone\rclone.exe"];
     for c in common {
-        push(PathBuf::from(c), false, &mut out);
+        push(PathBuf::from(c), false, &mut out, &mut seen_keys);
     }
     // PATH fallback: absolute candidates only (never a bare name, which
     // Windows would resolve via app-dir/CWD search before PATH).
@@ -289,7 +301,7 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
                 continue;
             }
-            push(dir.join(name), false, &mut out);
+            push(dir.join(name), false, &mut out, &mut seen_keys);
         }
     }
     out
@@ -303,16 +315,18 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
 /// rejected shim must never be spawned for real operations. (Diagnostics use
 /// `check_rclone`, which reports the first candidate separately.)
 pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
+    // Budget starts BEFORE candidate enumeration (canonicalize/is_file work
+    // counts against the same 15s), and each probe is capped by it.
+    let budget = Instant::now() + Duration::from_secs(15);
     let candidates = rclone_candidates(override_path);
     if override_path.is_some_and(|s| !s.trim().is_empty()) {
         return candidates.into_iter().next();
     }
-    let budget = Instant::now() + Duration::from_secs(15);
     for cand in candidates {
         if Instant::now() >= budget {
             break;
         }
-        if probe_rclone_version(&cand.0).is_some() {
+        if probe_rclone_version(&cand.0, budget).is_some() {
             return Some(cand);
         }
     }
@@ -334,10 +348,10 @@ pub struct RcloneAvailability {
 }
 
 pub fn check_rclone(override_path: Option<&str>) -> RcloneAvailability {
+    let budget = Instant::now() + Duration::from_secs(15);
     let candidates = rclone_candidates(override_path);
     let override_active = override_path.is_some_and(|s| !s.trim().is_empty());
     let mut diagnosed: Option<(PathBuf, bool)> = None;
-    let budget = Instant::now() + Duration::from_secs(15);
     for (bin, bundled) in &candidates {
         if diagnosed.is_none() {
             diagnosed = Some((bin.clone(), *bundled));
@@ -345,7 +359,7 @@ pub fn check_rclone(override_path: Option<&str>) -> RcloneAvailability {
         if Instant::now() >= budget {
             break;
         }
-        if let Some(ver) = probe_rclone_version(bin) {
+        if let Some(ver) = probe_rclone_version(bin, budget) {
             return RcloneAvailability {
                 available: true,
                 bundled: *bundled,
@@ -917,6 +931,108 @@ pub(crate) fn short_err(bytes: &[u8], secrets: &[&str]) -> String {
     text
 }
 
+struct ConfSection {
+    name: String,
+    kvs: Vec<(String, String)>,
+}
+
+/// Decodes a goconfig value: backtick-quoted and triple-quote-quoted values
+/// must be terminated (goconfig hard-fails the whole file otherwise).
+fn decode_conf_value(raw: &str) -> Result<String> {
+    let v = raw.trim();
+    if let Some(rest) = v.strip_prefix('`') {
+        return match rest.strip_suffix('`') {
+            Some(inner) => Ok(inner.to_string()),
+            None => Err(anyhow!("Unterminated backtick-quoted value in rclone.conf")),
+        };
+    }
+    if let Some(rest) = v.strip_prefix("\"\"\"") {
+        return match rest.strip_suffix("\"\"\"") {
+            Some(inner) => Ok(inner.to_string()),
+            None => Err(anyhow!("Unterminated triple-quoted value in rclone.conf")),
+        };
+    }
+    Ok(v.to_string())
+}
+
+fn parse_kv_line(t: &str) -> Result<(String, String)> {
+    let first = t.chars().next();
+    if matches!(first, Some('"') | Some('`')) {
+        let q = first.unwrap();
+        let rest = &t[q.len_utf8()..];
+        let Some(end) = rest.find(q) else {
+            return Err(anyhow!("Unterminated quoted key in rclone.conf: '{t}'"));
+        };
+        let key = rest[..end].to_string();
+        let after = rest[end + q.len_utf8()..].trim_start();
+        let value = after
+            .strip_prefix('=')
+            .or_else(|| after.strip_prefix(':'))
+            .ok_or_else(|| anyhow!("Quoted key without delimiter in rclone.conf: '{t}'"))?;
+        return Ok((key, value.trim().to_string()));
+    }
+    let Some(pos) = t.find(|c| c == '=' || c == ':') else {
+        return Err(anyhow!(
+            "Unparseable line in rclone.conf (expected 'key = value'): '{t}'"
+        ));
+    };
+    let key = t[..pos].trim();
+    if key.is_empty() {
+        return Err(anyhow!(
+            "Unparseable line in rclone.conf (empty key): '{t}'"
+        ));
+    }
+    Ok((key.to_string(), t[pos + 1..].trim().to_string()))
+}
+
+/// Parses rclone.conf text mirroring goconfig grammar: quoted keys/values
+/// (unterminated = whole-file error), `=` or `:` delimiters, comments.
+/// Duplicate sections are preserved in order (callers merge last-wins).
+fn parse_rclone_conf(txt: &str) -> Result<Vec<ConfSection>> {
+    let mut sections: Vec<ConfSection> = Vec::new();
+    for line in txt.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') {
+            if !t.ends_with(']') || t.len() <= 2 {
+                return Err(anyhow!("Unparseable section header in rclone.conf: '{t}'"));
+            }
+            let name = t[1..t.len() - 1].trim().to_string();
+            if name.is_empty() {
+                return Err(anyhow!("Empty section name in rclone.conf: '{t}'"));
+            }
+            sections.push(ConfSection {
+                name,
+                kvs: Vec::new(),
+            });
+            continue;
+        }
+        let (key, raw_value) = parse_kv_line(t)?;
+        let value = decode_conf_value(&raw_value)?;
+        let Some(cur) = sections.last_mut() else {
+            return Err(anyhow!(
+                "Key-value line before any section in rclone.conf: '{t}'"
+            ));
+        };
+        cur.kvs.push((key, value));
+    }
+    Ok(sections)
+}
+
+fn count_raw_section_occurrences(txt: &str, name: &str) -> usize {
+    txt.lines()
+        .filter(|line| {
+            let t = line.trim();
+            t.starts_with('[')
+                && t.ends_with(']')
+                && t.len() > 2
+                && t[1..t.len() - 1].trim() == name
+        })
+        .count()
+}
+
 /// Safely copies an existing `rclone.conf` into TruongSync's managed config path
 /// (guards against self-copy truncation, enforces 1 MiB size cap, validates all remote section names,
 /// writes via 0600 temp file).
@@ -948,73 +1064,72 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
     let raw_txt = std::str::from_utf8(&contents)
         .map_err(|_| anyhow!("Selected rclone.conf is not valid UTF-8 INI text."))?;
     let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(raw_txt);
-    // Strict rclone-grammar validation: rclone's INI parser is case-sensitive
-    // with exact key `type`, non-empty values, last-wins duplicates — and it
-    // hard-fails the WHOLE file on garbage lines. Mirror that here before
-    // replacing a working config.
-    let mut remotes: Vec<String> = Vec::new();
-    let mut section_type_counts: Vec<usize> = Vec::new();
-    let mut section_type_values: Vec<String> = Vec::new();
-    for line in txt.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
-            continue;
-        }
-        if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
-            let raw_name = t[1..t.len() - 1].trim();
-            if raw_name.contains(':') {
-                return Err(anyhow!(
-                    "Invalid remote section '[{raw_name}]' in rclone.conf: ':' is not allowed in on-disk section names"
-                ));
-            }
-            let valid = validate_rclone_remote_name(raw_name).map_err(|e| {
-                anyhow!("Invalid remote section '[{raw_name}]' in rclone.conf: {e}")
-            })?;
-            if remotes.contains(&valid) {
-                return Err(anyhow!(
-                    "Duplicate remote section '[{valid}]' in rclone.conf."
-                ));
-            }
-            remotes.push(valid);
-            section_type_counts.push(0);
-            section_type_values.push(String::new());
-        } else if let Some(eq) = t.find('=') {
-            let key = t[..eq].trim();
-            if key.is_empty() {
-                return Err(anyhow!(
-                    "Unparseable line in rclone.conf (empty key): '{t}'"
-                ));
-            }
-            if key == "type" {
-                if let (Some(count), Some(value)) = (
-                    section_type_counts.last_mut(),
-                    section_type_values.last_mut(),
-                ) {
-                    *count += 1;
-                    *value = t[eq + 1..].trim().to_string();
-                }
-            }
-        } else {
+    // Grammar validation mirroring goconfig (rclone's parser): quoted
+    // keys/values must terminate, `=` or `:` delimiters, duplicate sections
+    // merge with last-wins keys, and `parent.child` inherits `parent`'s
+    // type. The effective (decoded, last-wins) type must be non-empty and
+    // free of unresolvable `%(var)s` references (which decode to empty).
+    // goconfig hard-fails the WHOLE file on garbage lines — mirror that
+    // before replacing a working config.
+    let parsed_sections = parse_rclone_conf(txt)?;
+    let mut merged: Vec<ConfSection> = Vec::new();
+    let mut merged_index: HashMap<String, usize> = HashMap::new();
+    for s in parsed_sections {
+        if s.name.contains(':') {
             return Err(anyhow!(
-                "Unparseable line in rclone.conf (expected 'key = value'): '{t}'"
+                "Invalid remote section '[{}]' in rclone.conf: ':' is not allowed in on-disk section names",
+                s.name
             ));
         }
+        let valid = validate_rclone_remote_name(&s.name)
+            .map_err(|e| anyhow!("Invalid remote section '[{}]' in rclone.conf: {e}", s.name))?;
+        match merged_index.get(&valid) {
+            Some(&i) => merged[i].kvs.extend(s.kvs),
+            None => {
+                merged_index.insert(valid.clone(), merged.len());
+                merged.push(ConfSection {
+                    name: valid,
+                    kvs: s.kvs,
+                });
+            }
+        }
     }
-    if remotes.is_empty() {
+    if merged.is_empty() {
         return Err(anyhow!(
             "Selected file does not contain any valid [remote] sections."
         ));
     }
-    for (name, (count, value)) in remotes
-        .iter()
-        .zip(section_type_counts.iter().zip(section_type_values.iter()))
-    {
-        if *count != 1 || value.is_empty() {
-            return Err(anyhow!(
-                "Remote section '[{name}]' in rclone.conf must have exactly one non-empty 'type =' entry; refusing to replace the working config."
-            ));
+    let effective_type = |kvs: &[(String, String)]| -> Option<String> {
+        kvs.iter()
+            .rev()
+            .find(|(k, _)| k == "type")
+            .map(|(_, v)| v.clone())
+    };
+    let mut types: HashMap<String, String> = HashMap::new();
+    for s in &merged {
+        if let Some(v) = effective_type(&s.kvs) {
+            types.insert(s.name.clone(), v);
         }
     }
+    for s in &merged {
+        let eff = types.get(&s.name).or_else(|| {
+            s.name
+                .split('.')
+                .next()
+                .filter(|base| *base != s.name)
+                .and_then(|base| types.get(base))
+        });
+        match eff {
+            Some(v) if !v.trim().is_empty() && !v.contains("%(") => {}
+            _ => {
+                return Err(anyhow!(
+                    "Remote section '[{}]' in rclone.conf must have a non-empty effective 'type' entry; refusing to replace the working config.",
+                    s.name
+                ));
+            }
+        }
+    }
+    let remotes: Vec<String> = merged.iter().map(|s| s.name.clone()).collect();
     if let (Ok(cs), Ok(cm)) = (
         std::fs::canonicalize(source_conf),
         std::fs::canonicalize(managed_conf),
@@ -1035,10 +1150,19 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
     // under umask 022 and only chmod afterwards, swallowing errors).
     if managed_conf.is_file() {
         let bak = managed_conf.with_extension("conf.bak");
-        let existing = std::fs::read(managed_conf)
+        // Streamed backup through a capped reader (never an unbounded
+        // whole-file read of a possibly oversized/growing managed conf).
+        let mut src = std::fs::File::open(managed_conf)
             .context("failed to read current managed config for backup")?;
         let mut bak_tmp = NamedTempFile::new_in(parent)?;
-        bak_tmp.write_all(&existing)?;
+        let mut limited = std::io::Read::take(&mut src, 16 * 1024 * 1024 + 1);
+        let copied = std::io::copy(&mut limited, &mut bak_tmp)
+            .context("failed to read current managed config for backup")?;
+        if copied > 16 * 1024 * 1024 {
+            return Err(anyhow!(
+                "Existing rclone.conf exceeds the 16 MiB backup cap; refusing import."
+            ));
+        }
         bak_tmp.flush()?;
         bak_tmp.as_file().sync_all()?;
         bak_tmp
@@ -1084,14 +1208,14 @@ fn parse_remote_names_from_conf(conf_path: &Path) -> Result<Vec<String>> {
     let raw_txt =
         std::str::from_utf8(&buf).map_err(|_| anyhow!("rclone config is not valid UTF-8 text."))?;
     let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(raw_txt);
+    // Same grammar as import validation: an unloadable file is an Err, not
+    // a plausible-looking remote list.
+    let sections = parse_rclone_conf(txt)?;
     let mut out: Vec<String> = Vec::new();
-    for line in txt.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
-            let name = t[1..t.len() - 1].trim().to_string();
-            if !name.is_empty() && !out.contains(&name) {
-                out.push(name);
-            }
+    let mut seen: HashSet<String> = HashSet::new();
+    for s in sections {
+        if !s.name.is_empty() && seen.insert(s.name.clone()) {
+            out.push(s.name);
         }
     }
     Ok(out)
@@ -1188,7 +1312,21 @@ pub fn connect_cloud_oauth(
         ));
     }
     let remotes = parse_remote_names_from_conf(managed_conf)?;
-    if remotes.iter().filter(|r| *r == &clean_name).count() != 1 {
+    // Raw occurrence count (the deduped list above can never observe
+    // duplicate sections): exactly one [clean_name] header must exist.
+    let raw_count = {
+        use std::io::Read as _;
+        let text = std::fs::File::open(managed_conf)
+            .and_then(|mut f| {
+                let mut buf = Vec::new();
+                std::io::Read::take(&mut f, 1024 * 1024 + 1).read_to_end(&mut buf)?;
+                String::from_utf8(buf)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })
+            .unwrap_or_default();
+        count_raw_section_occurrences(&text, &clean_name)
+    };
+    if raw_count != 1 {
         return Err(anyhow!(
             "{provider_label} sign-in did not persist exactly one remote '{clean_name}'"
         ));
@@ -1220,21 +1358,63 @@ pub fn connect_google_drive_oauth(
 /// Rejects traversal/control segments in a stored relative remote/dest path.
 /// Empty is allowed for cloud (whole-remote root, legacy profiles); callers
 /// that require a subfolder (external dest) check emptiness separately.
+#[derive(PartialEq, Eq)]
+enum SegClass {
+    /// Ordinary segment; payload is the (trimmed) usable form.
+    Keep(String),
+    /// Empty / current-dir segment (incl. DOS dots/spaces-only forms).
+    Drop,
+    /// Parent traversal (`..` after trimming, incl. DOS trailing space).
+    Parent,
+    /// Drive-prefixed segment (`C:...`) judged on the TRIMMED segment.
+    Drive,
+}
+
+fn classify_segment(seg: &str) -> SegClass {
+    let t = seg.trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
+    if t.is_empty() {
+        return SegClass::Drop;
+    }
+    if t == ".." {
+        return SegClass::Parent;
+    }
+    // Dots/spaces-only cores ("...", ".. .", ". .") strip to empty under
+    // Win32 trailing dot/space removal → current-dir semantics. NOTE:
+    // `trim_end_matches(['.',' ']) == ".."` can never hold (it strips the
+    // dots themselves) — the empty-core check is the real predicate.
+    if t.trim_end_matches(['.', ' ']).is_empty() {
+        return SegClass::Drop;
+    }
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        return SegClass::Drive;
+    }
+    SegClass::Keep(t.to_string())
+}
+
 pub fn validate_relative_segments(rel: &str, what: &str) -> Result<()> {
     for seg in rel.replace('\\', "/").split('/') {
-        // Trim first (incl. NBSP), then judge: `" .."` / `".. "` must not slip
-        // past validation only to be revealed by later trimming, and Win32
-        // DOS normalization strips trailing dots/spaces turning `".. "`
-        // into a real parent traversal on local writes.
-        let seg_trimmed = seg.trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
-        let seg_dos = seg_trimmed.trim_end_matches(['.', ' ']);
-        if seg_trimmed == ".." || seg == ".." || seg_dos == ".." {
-            return Err(anyhow!("{what} must not contain '..' segments: '{rel}'"));
-        }
-        if seg.len() >= 2 && seg.as_bytes()[1] == b':' && seg.as_bytes()[0].is_ascii_alphabetic() {
-            return Err(anyhow!(
-                "{what} must not contain drive-prefixed segments: '{rel}'"
-            ));
+        match classify_segment(seg) {
+            SegClass::Parent => {
+                return Err(anyhow!("{what} must not contain '..' segments: '{rel}'"));
+            }
+            SegClass::Drive => {
+                return Err(anyhow!(
+                    "{what} must not contain drive-prefixed segments: '{rel}'"
+                ));
+            }
+            SegClass::Drop => {
+                // Dots/spaces-only segments are current-dir under Win32
+                // stripping; reject them in stored relative paths so a
+                // segment can never flatten/disguise the root.
+                if !seg
+                    .trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}')
+                    .is_empty()
+                {
+                    return Err(anyhow!("{what} must not contain '.' segments: '{rel}'"));
+                }
+            }
+            SegClass::Keep(_) => {}
         }
         if seg.chars().any(|c| c.is_control()) {
             return Err(anyhow!("{what} contains control characters: '{rel}'"));
@@ -1296,15 +1476,13 @@ pub(crate) fn ensure_no_symlink_ancestors(root: &Path, dst: &Path) -> Result<()>
 }
 
 fn join_remote_path(remote_root: &str, rel_raw: &str) -> String {
-    // Drop empty/`.`/`..` segments (incl. DOS trailing dot/space forms that
-    // Windows would resolve to `..`) so a raw listing path can never resolve
-    // outside the profile's remote prefix.
+    // Drop parent/current-dir segments (incl. DOS dots/spaces-only forms the
+    // old trim_end==".." predicate could never match) so a raw listing path
+    // can never resolve outside the profile's remote prefix.
     let clean_rel = rel_raw
         .replace('\\', "/")
         .split('/')
-        .filter(|s| {
-            !s.is_empty() && *s != "." && *s != ".." && s.trim_end_matches(['.', ' ']) != ".."
-        })
+        .filter(|s| !matches!(classify_segment(s), SegClass::Parent | SegClass::Drop))
         .collect::<Vec<_>>()
         .join("/");
     if remote_root.ends_with(':') {
@@ -1317,17 +1495,20 @@ fn join_remote_path(remote_root: &str, rel_raw: &str) -> String {
 pub(crate) fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
     let mut out = base.to_path_buf();
     for seg in rel.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        // Windows: shared classifier — DOS dots/spaces-only and parent forms
+        // (incl. leading-space/NBSP forms) never push. Other platforms keep
+        // exact ./.. handling (Finder encodes `/` in names as `B:W` on APFS,
+        // and leading-space names are legit there).
+        #[cfg(windows)]
+        if matches!(
+            classify_segment(seg),
+            SegClass::Parent | SegClass::Drop | SegClass::Drive
+        ) {
             continue;
         }
-        // Only reject Windows drive-prefix segments (`C:`, `D:`) on Windows; on macOS,
-        // Finder legitimately encodes `/` in folder names like `B/W` as `B:W` on POSIX APFS.
-        #[cfg(windows)]
-        {
-            let b = seg.as_bytes();
-            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                continue;
-            }
+        #[cfg(not(windows))]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
         }
         if matches!(
             Path::new(seg).components().next(),
@@ -1430,22 +1611,58 @@ fn scan_local_tree_excluding(
     cancel: &CancellationToken,
     exclude_abs: &[PathBuf],
 ) -> Result<(HashMap<String, LocalFileMeta>, HashSet<String>, usize)> {
-    let prune_canon: Vec<PathBuf> = exclude_abs
+    let mut prune_canon: Vec<PathBuf> = exclude_abs
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
-    // Prune the whole managed data-dir subtree (covers rclone.conf.bak and
-    // import temp copies, not just exact conf/db filenames) when it lives
-    // under the sync root.
-    let prune_dir_canon: Option<PathBuf> =
-        std::fs::canonicalize(truongsync_db::models::StoragePaths::default_data_dir()).ok();
+    // Prune dirs derived from the MANAGED conf/db parents (not re-derived
+    // from default_data_dir, which diverges under a custom TS_DATA_DIR),
+    // unioned with the default dir for the production layout.
+    let mut prune_dirs: Vec<PathBuf> = Vec::new();
+    for p in exclude_abs {
+        if let Some(parent) = p.parent() {
+            if let Ok(c) = std::fs::canonicalize(parent) {
+                if !prune_dirs.contains(&c) {
+                    prune_dirs.push(c);
+                }
+            }
+        }
+    }
+    if let Ok(d) = std::fs::canonicalize(truongsync_db::models::StoragePaths::default_data_dir()) {
+        if !prune_dirs.contains(&d) {
+            prune_dirs.push(d);
+        }
+    }
+    // Sibling prune targets in each managed dir (token-bearing backup and
+    // DB journal files an exact-filename prune would miss, incl. hardlink
+    // aliases of the .bak outside the dir).
+    for dir in &prune_dirs {
+        for name in ["rclone.conf.bak", "state.db-journal"] {
+            let cand = dir.join(name);
+            if let Ok(c) = std::fs::canonicalize(&cand) {
+                if !prune_canon.contains(&c) {
+                    prune_canon.push(c);
+                }
+            }
+        }
+    }
     // File identities (dev+inode / volume+index) of prune targets: catches
     // hardlinks to the managed conf/DB whose alias path differs.
     let prune_identities: std::collections::HashSet<(u64, u64)> = prune_canon
         .iter()
         .filter_map(|p| file_identity(p))
         .collect();
-    let has_prune_guard = !prune_canon.is_empty() || prune_dir_canon.is_some();
+    // Overlap computed ONCE: per-file canonicalize is only paid when a prune
+    // target can actually appear under this root (the common AppData-vs-
+    // Photos layout is disjoint and pays nothing).
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let prune_overlap_possible = prune_dirs
+        .iter()
+        .any(|d| root_canon.starts_with(d) || d.starts_with(&root_canon))
+        || prune_canon.iter().any(|f| {
+            f.parent()
+                .is_some_and(|par| root_canon.starts_with(par) || par.starts_with(&root_canon))
+        });
     let mut map = HashMap::new();
     let mut exact_collisions = HashSet::new();
     let mut ignored_mac = 0usize;
@@ -1488,39 +1705,92 @@ fn scan_local_tree_excluding(
             continue;
         }
         let p = entry.path();
-        if has_prune_guard {
+        // Metadata first (fetched once, reused below): a vanished file is a
+        // counted skip; other stat failures abort the scan with context
+        // (consistent with the later stat) instead of silently dropping.
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e)
+                if e.io_error()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                ignored_mac += 1;
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", p.display()));
+            }
+        };
+        if prune_overlap_possible {
             // Fail closed: an unresolvable path under a guarded root is
-            // skipped+counted, never scanned/uploaded.
-            match std::fs::canonicalize(p) {
-                Ok(canon) => {
-                    if prune_canon.contains(&canon)
-                        || prune_dir_canon
-                            .as_ref()
-                            .is_some_and(|d| canon.starts_with(d))
-                    {
+            // aborted, never silently scanned/uploaded.
+            let canon = match std::fs::canonicalize(p) {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ignored_mac += 1;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("failed to resolve {}", p.display()));
+                }
+            };
+            if prune_canon.contains(&canon) || prune_dirs.iter().any(|d| canon.starts_with(d)) {
+                ignored_mac += 1;
+                continue;
+            }
+            // Hardlink identity on the CANONICAL path (the WalkDir form can
+            // exceed MAX_PATH on Windows); only when link count > 1.
+            let multi_link = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.nlink() > 1
+                }
+                #[cfg(windows)]
+                {
+                    // number_of_links is unstable on this toolchain: always
+                    // check identity on Windows (cheap relative to the
+                    // canonicalize already paid under the prune guard).
+                    let _ = &meta;
+                    true
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    true
+                }
+            };
+            if multi_link {
+                match file_identity(&canon) {
+                    Some(id) if prune_identities.contains(&id) => {
+                        ignored_mac += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Identity unknowable under a prune guard: fail closed.
                         ignored_mac += 1;
                         continue;
                     }
                 }
-                Err(_) => {
-                    ignored_mac += 1;
-                    continue;
-                }
-            }
-            if file_identity(p).is_some_and(|id| prune_identities.contains(&id)) {
-                ignored_mac += 1;
-                continue;
             }
         }
-        // Backup/temp siblings of the managed conf (exact-name prune misses
-        // them): rclone.conf.bak and tempfile-pattern leaves.
+        // Managed-dir sibling names (rclone.conf.bak / tempfile leaves):
+        // scoped to files whose canonical parent IS a prune dir (a user's
+        // own same-named backup elsewhere in the tree must still sync).
         if let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
             let is_tempfile_leaf = fname.len() == 10
                 && fname.starts_with(".tmp")
                 && fname[4..].chars().all(|c| c.is_ascii_alphanumeric());
-            if fname == "rclone.conf.bak" || is_tempfile_leaf {
-                ignored_mac += 1;
-                continue;
+            if fname.eq_ignore_ascii_case("rclone.conf.bak") || is_tempfile_leaf {
+                let parent_pruned = p.parent().is_some_and(|par| {
+                    std::fs::canonicalize(par)
+                        .map(|c| prune_dirs.contains(&c))
+                        .unwrap_or(false)
+                });
+                if parent_pruned {
+                    ignored_mac += 1;
+                    continue;
+                }
             }
         }
         // Non-UTF-8 components cannot round-trip through lossy rel keys or
@@ -1542,9 +1812,7 @@ fn scan_local_tree_excluding(
             continue;
         }
         let raw_rel = raw_rel_for_rclone(root, p).unwrap_or_else(|| rel.clone());
-        let meta = entry
-            .metadata()
-            .with_context(|| format!("failed to stat {}", p.display()))?;
+        // `meta` fetched once above (before pruning).
         let mtime = meta
             .modified()
             .ok()
@@ -1734,11 +2002,9 @@ fn list_remote_tree(
         // match a local file safely and must not be fed to rclone as
         // transfer paths.
         if rel.is_empty()
-            || rel.split('/').any(|s| {
-                s == ".."
-                    || s.trim_end_matches(['.', ' ']).is_empty()
-                    || s.trim_end_matches(['.', ' ']) == ".."
-            })
+            || rel
+                .split('/')
+                .any(|s| matches!(classify_segment(s), SegClass::Parent | SegClass::Drop))
             || is_mac_metadata_path(&rel)
             || is_temp_partial_file(&rel)
             || matches_exclude_patterns(&rel, exclude_patterns)
@@ -1828,43 +2094,32 @@ struct CloudVerifyContext {
 /// Used as a cross-path duplicate guard so a local file whose exact bytes already exist
 /// elsewhere on Google Drive is flagged and skipped instead of uploaded as a duplicate.
 struct RemoteContentIndex {
+    /// Sizes of MD5-bearing remotes ONLY: an MD5-less size collision must
+    /// not trigger a wasted local hash whose failure becomes a conflict.
     sizes: HashSet<u64>,
     by_size_md5: HashMap<(u64, String), Vec<String>>,
-    /// Size-only buckets for MD5-less remotes (Dropbox/OneDrive): a size
-    /// candidate still triggers the duplicate guard's local-hash path.
-    by_size_only: HashMap<u64, Vec<String>>,
 }
 
 impl RemoteContentIndex {
     fn from_remote_map(remote_map: &HashMap<String, RemoteFileMeta>) -> Self {
         let mut sizes = HashSet::new();
         let mut by_size_md5: HashMap<(u64, String), Vec<String>> = HashMap::new();
-        let mut by_size_only: HashMap<u64, Vec<String>> = HashMap::new();
         for (rel, meta) in remote_map {
             if meta.size == 0 {
                 continue;
             }
-            sizes.insert(meta.size);
             if let Some(md5) = meta.md5.as_deref().filter(|m| !m.is_empty()) {
+                sizes.insert(meta.size);
                 by_size_md5
                     .entry((meta.size, md5.to_ascii_lowercase()))
                     .or_default()
                     .push(rel.clone());
-            } else {
-                by_size_only.entry(meta.size).or_default().push(rel.clone());
             }
         }
         for paths in by_size_md5.values_mut() {
             paths.sort();
         }
-        for paths in by_size_only.values_mut() {
-            paths.sort();
-        }
-        Self {
-            sizes,
-            by_size_md5,
-            by_size_only,
-        }
+        Self { sizes, by_size_md5 }
     }
 
     fn has_candidate_size(&self, size: u64) -> bool {
@@ -1872,11 +2127,8 @@ impl RemoteContentIndex {
     }
 
     fn find_matches(&self, size: u64, md5: &str) -> Option<&[String]> {
-        if size == 0 {
+        if size == 0 || md5.is_empty() {
             return None;
-        }
-        if md5.is_empty() {
-            return self.by_size_only.get(&size).map(Vec::as_slice);
         }
         self.by_size_md5
             .get(&(size, md5.to_ascii_lowercase()))
@@ -2159,8 +2411,39 @@ fn verify_cloud_inner(
         }
         compute_file_md5(p).map_err(|e| e.to_string())
     };
-    // Case-variant sameness: manifest-confirm (with MD5 agreement when both
-    // known) or explicit MD5 equality — never size alone in quick mode.
+    // Lowercase manifest index (ALL casing variants, sorted): built BEFORE
+    // variant_same so case-variant sameness can find the entry even when
+    // the manifest kept the other casing after a remote-only case rename.
+    let manifest_lower: HashMap<String, Vec<String>> = {
+        let mut keys: Vec<&String> = manifest.keys().collect();
+        keys.sort();
+        let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        for k in keys {
+            grouped.entry(k.to_lowercase()).or_default().push(k.clone());
+        }
+        grouped
+    };
+    // Lowercase intentional index (sorted-key merge, first post wins) for
+    // case-variant pending-GPS handling.
+    let intentional_by_lower: HashMap<String, (Vec<String>, HashSet<String>, String)> = {
+        let mut grouped: HashMap<String, (Vec<String>, HashSet<String>, String)> = HashMap::new();
+        let mut rels: Vec<&String> = intentional_by_rel.keys().collect();
+        rels.sort();
+        for rk in rels {
+            let (ids, pre_set, post) = &intentional_by_rel[rk];
+            let entry = grouped
+                .entry(rk.to_lowercase())
+                .or_insert_with(|| (Vec::new(), HashSet::new(), post.clone()));
+            entry.0.extend(ids.iter().cloned());
+            entry.1.extend(pre_set.iter().cloned());
+        }
+        grouped
+    };
+    // Case-variant sameness: manifest-confirm (exact key first, then other
+    // casings; MD5 agreement required when the remote MD5 is known — a
+    // missing manifest MD5 must fall through to the hash check, never
+    // count as agreement) or explicit MD5 equality — never size alone.
+    // The local hash is only computed when the remote MD5 exists.
     let variant_same = |local: &LocalFileMeta,
                         remote: &RemoteFileMeta,
                         manifest_key: &str|
@@ -2168,15 +2451,35 @@ fn verify_cloud_inner(
         if local.size != remote.size {
             return false;
         }
+        let hash_eq = |remote: &RemoteFileMeta| -> bool {
+            match remote.md5.as_deref() {
+                Some(rm) => {
+                    matches!(lookup_local_md5(&local.abs_path), Ok(lm) if rm.eq_ignore_ascii_case(&lm))
+                }
+                None => false,
+            }
+        };
         if deep_md5 {
-            return matches!((&remote.md5, lookup_local_md5(&local.abs_path)), (Some(rm), Ok(lm)) if rm.eq_ignore_ascii_case(&lm));
+            return hash_eq(remote);
         }
-        let manifest_ok = manifest.get(manifest_key).is_some_and(|e| {
+        let mut candidates: Vec<&ManifestEntry> = Vec::new();
+        if let Some(e) = manifest.get(manifest_key) {
+            candidates.push(e);
+        }
+        if let Some(variants) = manifest_lower.get(&manifest_key.to_lowercase()) {
+            for k in variants {
+                if k != manifest_key {
+                    if let Some(e) = manifest.get(k) {
+                        candidates.push(e);
+                    }
+                }
+            }
+        }
+        let manifest_ok = candidates.iter().any(|e| {
             e.size_bytes == local.size as i64
                 && e.mtime_unix == local.mtime_unix
                 && e.state == "synced"
                 && (remote.md5.is_none()
-                    || e.md5_hash.is_none()
                     || e.md5_hash.as_deref().is_some_and(|mh| {
                         remote
                             .md5
@@ -2184,8 +2487,7 @@ fn verify_cloud_inner(
                             .is_some_and(|rm| mh.eq_ignore_ascii_case(rm))
                     }))
         });
-        manifest_ok
-            || matches!((&remote.md5, lookup_local_md5(&local.abs_path)), (Some(rm), Ok(lm)) if rm.eq_ignore_ascii_case(&lm))
+        manifest_ok || hash_eq(remote)
     };
 
     // Compute (but do not yet execute) manifest pruning: sync-only (never in
@@ -2211,11 +2513,7 @@ fn verify_cloud_inner(
     } else {
         Vec::new()
     };
-    // Lowercase manifest index for was_synced/tombstone resolution.
-    let manifest_lower: HashMap<String, String> = manifest
-        .keys()
-        .map(|k| (k.to_lowercase(), k.clone()))
-        .collect();
+    // (manifest_lower built above, before variant_same.)
 
     let two_way = profile.direction != "push_only";
     let mut missing_on_remote = Vec::new();
@@ -2229,6 +2527,21 @@ fn verify_cloud_inner(
     let mut new_tombstones = Vec::new();
     let mut confirmed_both: Vec<ManifestEntry> = Vec::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
+    // Pending-GPS outcome for a case-variant pair: 1 = both sides provably
+    // at post_md5 (auto-apply), 2 = pending update exists but not provably
+    // applied (explicit conflict, never seal via variant_same), None = no
+    // pending update for this lowercase bucket.
+    let variant_intentional =
+        |local: &LocalFileMeta, remote: &RemoteFileMeta, lower: &str| -> Option<u8> {
+            let (_, _pre, post) = intentional_by_lower.get(lower)?;
+            let lm = lookup_local_md5(&local.abs_path).ok()?;
+            let local_post = lm.eq_ignore_ascii_case(post);
+            let remote_post = remote
+                .md5
+                .as_deref()
+                .is_some_and(|rm| rm.eq_ignore_ascii_case(post));
+            Some(if local_post && remote_post { 1 } else { 2 })
+        };
     let mut handled_case_buckets: HashSet<String> = HashSet::new();
 
     for rel in sorted_keys {
@@ -2284,14 +2597,43 @@ fn verify_cloud_inner(
             (Some(l), None) => {
                 // Symmetric cross-side case-variant check
                 if let Some(rem_variant) = remote_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    if handled_case_buckets.insert(lower) {
+                    if handled_case_buckets.insert(lower.clone()) {
                         let r = &remote_map[rem_variant];
                         let quarantined = dup_remote_set.contains(rem_variant);
-                        let same = !quarantined && variant_same(l, r, rem_variant);
-                        if same {
-                            up_to_date_count += 1;
-                        } else {
-                            conflicts.push(SyncDiffItem {
+                        match variant_intentional(l, r, &lower) {
+                            Some(1) => {
+                                if let Some((ids, _, _)) = intentional_by_lower.get(&lower) {
+                                    auto_applied_update_ids.extend(ids.iter().cloned());
+                                }
+                                up_to_date_count += 1;
+                                confirmed_both.push(ManifestEntry {
+                                    profile_kind: "cloud".into(),
+                                    profile_id: profile.id.clone(),
+                                    rel_path: rem_variant.clone(),
+                                    size_bytes: l.size as i64,
+                                    md5_hash: r.md5.clone(),
+                                    mtime_unix: l.mtime_unix,
+                                    state: "synced".into(),
+                                });
+                            }
+                            Some(_) => {
+                                conflicts.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "conflict".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(r.size),
+                                    note: Some(
+                                        "Pending GPS update on a case-variant path needs manual review"
+                                            .into(),
+                                    ),
+                                });
+                            }
+                            None => {
+                                let same = !quarantined && variant_same(l, r, rem_variant);
+                                if same {
+                                    up_to_date_count += 1;
+                                } else {
+                                    conflicts.push(SyncDiffItem {
                                 rel_path: rel.clone(),
                                 direction: "conflict".into(),
                                 local_bytes: Some(l.size),
@@ -2306,6 +2648,8 @@ fn verify_cloud_inner(
                                     )
                                 }),
                             });
+                                }
+                            }
                         }
                     }
                     continue;
@@ -2352,14 +2696,44 @@ fn verify_cloud_inner(
             (None, Some(r)) => {
                 if let Some(local_variant) = local_lower_groups.get(&lower).and_then(|v| v.first())
                 {
-                    if handled_case_buckets.insert(lower) {
+                    if handled_case_buckets.insert(lower.clone()) {
                         let l = &local_map[local_variant];
-                        let quarantined = local_exact_dups.contains(local_variant);
-                        let same = !quarantined && variant_same(l, r, rel);
-                        if same {
-                            up_to_date_count += 1;
-                        } else {
-                            conflicts.push(SyncDiffItem {
+                        let quarantined = local_exact_dups.contains(local_variant)
+                            || dup_remote_set.contains(rel);
+                        match variant_intentional(l, r, &lower) {
+                            Some(1) => {
+                                if let Some((ids, _, _)) = intentional_by_lower.get(&lower) {
+                                    auto_applied_update_ids.extend(ids.iter().cloned());
+                                }
+                                up_to_date_count += 1;
+                                confirmed_both.push(ManifestEntry {
+                                    profile_kind: "cloud".into(),
+                                    profile_id: profile.id.clone(),
+                                    rel_path: rel.clone(),
+                                    size_bytes: l.size as i64,
+                                    md5_hash: r.md5.clone(),
+                                    mtime_unix: l.mtime_unix,
+                                    state: "synced".into(),
+                                });
+                            }
+                            Some(_) => {
+                                conflicts.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "conflict".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(r.size),
+                                    note: Some(
+                                        "Pending GPS update on a case-variant path needs manual review"
+                                            .into(),
+                                    ),
+                                });
+                            }
+                            None => {
+                                let same = !quarantined && variant_same(l, r, rel);
+                                if same {
+                                    up_to_date_count += 1;
+                                } else {
+                                    conflicts.push(SyncDiffItem {
                                 rel_path: rel.clone(),
                                 direction: "conflict".into(),
                                 local_bytes: Some(l.size),
@@ -2374,14 +2748,18 @@ fn verify_cloud_inner(
                                     )
                                 }),
                             });
+                                }
+                            }
                         }
                     }
                     continue;
                 }
 
-                let was_synced = manifest_lower.get(&lower).cloned();
-                if let (Some(stored_key), false) = (&was_synced, restore_mode) {
-                    new_tombstones.push(stored_key.clone());
+                let was_synced_keys: Vec<String> =
+                    manifest_lower.get(&lower).cloned().unwrap_or_default();
+                if !was_synced_keys.is_empty() && !restore_mode {
+                    // Tombstone EVERY casing variant in the manifest.
+                    new_tombstones.extend(was_synced_keys.iter().cloned());
                     tombstoned_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "tombstone_restore".into(),
@@ -2395,7 +2773,7 @@ fn verify_cloud_inner(
                     pending_bytes = pending_bytes.saturating_add(r.size);
                     missing_on_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
-                        direction: if was_synced.is_some() {
+                        direction: if !was_synced_keys.is_empty() {
                             "tombstone_restore".into()
                         } else {
                             "download".into()
@@ -2469,15 +2847,19 @@ fn verify_cloud_inner(
                 let content_same = if !size_same {
                     false
                 } else if deep_md5 {
-                    match (&r.md5, lookup_local_md5(&l.abs_path)) {
-                        (Some(rm), Ok(lm)) => rm.eq_ignore_ascii_case(&lm),
-                        (_, Err(e)) => {
-                            hash_error_note = Some(format!(
-                                "Failed reading local file for MD5 verification: {e}"
-                            ));
-                            false
-                        }
-                        (None, Ok(_)) => false,
+                    // Branch on the remote MD5 FIRST: never hash the local
+                    // file when the result will be discarded anyway.
+                    match r.md5.as_deref() {
+                        Some(rm) => match lookup_local_md5(&l.abs_path) {
+                            Ok(lm) => rm.eq_ignore_ascii_case(&lm),
+                            Err(e) => {
+                                hash_error_note = Some(format!(
+                                    "Failed reading local file for MD5 verification: {e}"
+                                ));
+                                false
+                            }
+                        },
+                        None => false,
                     }
                 } else {
                     // Quick mode: size equality alone must not seal a same-size
@@ -2489,7 +2871,6 @@ fn verify_cloud_inner(
                             && e.mtime_unix == l.mtime_unix
                             && e.state == "synced"
                             && (r.md5.is_none()
-                                || e.md5_hash.is_none()
                                 || e.md5_hash.as_deref().is_some_and(|mh| {
                                     r.md5
                                         .as_deref()
@@ -2499,15 +2880,17 @@ fn verify_cloud_inner(
                     if manifest_confirms {
                         true
                     } else {
-                        match (&r.md5, lookup_local_md5(&l.abs_path)) {
-                            (Some(rm), Ok(lm)) => rm.eq_ignore_ascii_case(&lm),
-                            (_, Err(e)) => {
-                                hash_error_note = Some(format!(
-                                    "Failed reading local file for MD5 verification: {e}"
-                                ));
-                                false
-                            }
-                            (None, Ok(_)) => false,
+                        match r.md5.as_deref() {
+                            Some(rm) => match lookup_local_md5(&l.abs_path) {
+                                Ok(lm) => rm.eq_ignore_ascii_case(&lm),
+                                Err(e) => {
+                                    hash_error_note = Some(format!(
+                                        "Failed reading local file for MD5 verification: {e}"
+                                    ));
+                                    false
+                                }
+                            },
+                            None => false,
                         }
                     }
                 };
@@ -2555,24 +2938,75 @@ fn verify_cloud_inner(
 
     // Final cancel recheck before ANY persistence: prune/freshness writes
     // must not land for a cancelled verify (callers only see the Err).
+    // Cancellation is rechecked BETWEEN batches too: a cancel landing while
+    // an early batch executes must stop later manifest mutations (noted as
+    // partial in the Err), and a DB error mid-sequence persists a FAILED
+    // freshness (preserving counts) before propagating so freshness never
+    // contradicts the partially mutated manifest.
     if cancel.is_cancelled() {
         return Err(anyhow!("Sync cancelled."));
     }
-    if !stale_manifest_prune.is_empty() {
-        db.prune_manifest_entries("cloud", &profile.id, &stale_manifest_prune)
-            .context("failed to prune stale manifest entries")?;
+    let do_writes = |db: &DbHandle| -> Result<()> {
+        if !stale_manifest_prune.is_empty() {
+            db.prune_manifest_entries("cloud", &profile.id, &stale_manifest_prune)
+                .context("failed to prune stale manifest entries")?;
+        }
+        if cancel.is_cancelled() {
+            anyhow::bail!("Sync cancelled.");
+        }
+        if !confirmed_both.is_empty() {
+            db.upsert_manifest_entries(&confirmed_both)
+                .context("failed to persist manifest entries")?;
+        }
+        if cancel.is_cancelled() {
+            anyhow::bail!("Sync cancelled.");
+        }
+        if !new_tombstones.is_empty() {
+            db.mark_local_tombstones("cloud", &profile.id, &new_tombstones)
+                .context("failed to persist tombstones")?;
+        }
+        if cancel.is_cancelled() {
+            anyhow::bail!("Sync cancelled.");
+        }
+        if !auto_applied_update_ids.is_empty() {
+            db.mark_intentional_updates_applied(&auto_applied_update_ids, "cloud", &profile.id)
+                .context("failed to mark intentional updates applied")?;
+        }
+        Ok(())
+    };
+    if let Err(e) = do_writes(db) {
+        if !cancel.is_cancelled() && !restore_mode {
+            let (pu, pd, pb) = db
+                .get_cloud_profile(&profile.id)
+                .ok()
+                .flatten()
+                .map(|p| {
+                    (
+                        p.pending_upload_count,
+                        p.pending_download_count,
+                        p.pending_bytes,
+                    )
+                })
+                .unwrap_or((
+                    (missing_on_remote.len() + backfill_updates.len()) as i64,
+                    missing_on_local.len() as i64,
+                    pending_bytes as i64,
+                ));
+            let _ = db.update_cloud_freshness(
+                &profile.id,
+                false,
+                false,
+                "failed",
+                Some(&e.to_string()),
+                pu,
+                pd,
+                pb,
+            );
+        }
+        return Err(e);
     }
-    if !confirmed_both.is_empty() {
-        db.upsert_manifest_entries(&confirmed_both)
-            .context("failed to persist manifest entries")?;
-    }
-    if !new_tombstones.is_empty() {
-        db.mark_local_tombstones("cloud", &profile.id, &new_tombstones)
-            .context("failed to persist tombstones")?;
-    }
-    if !auto_applied_update_ids.is_empty() {
-        db.mark_intentional_updates_applied(&auto_applied_update_ids, "cloud", &profile.id)
-            .context("failed to mark intentional updates applied")?;
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Sync cancelled."));
     }
 
     let status = if !remote_root_exists
@@ -2591,7 +3025,7 @@ fn verify_cloud_inner(
     };
 
     if !restore_mode {
-        db.update_cloud_freshness(
+        if let Err(e) = db.update_cloud_freshness(
             &profile.id,
             false,
             remote_root_exists,
@@ -2600,8 +3034,12 @@ fn verify_cloud_inner(
             (missing_on_remote.len() + backfill_updates.len()) as i64,
             missing_on_local.len() as i64,
             pending_bytes as i64,
-        )
-        .context("failed to persist cloud freshness")?;
+        ) {
+            return Err(e).context("failed to persist cloud freshness");
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Sync cancelled."));
     }
 
     let report = CloudVerifyReport {
