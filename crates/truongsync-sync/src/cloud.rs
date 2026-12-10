@@ -736,7 +736,10 @@ fn is_temp_partial_file(rel: &str) -> bool {
 /// Local MD5s keyed by path and checked against size + modified time, kept for the life of the
 /// app. Without it, every sync re-reads each pending upload that shares a size with a Drive file
 /// (common for RAWs), which during a multi-day first upload means re-reading hundreds of GB.
-static LOCAL_MD5_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, i64, String)>>> =
+/// Path -> (size, modified time, md5).
+type LocalMd5Cache = HashMap<PathBuf, (u64, i64, String)>;
+
+static LOCAL_MD5_CACHE: std::sync::LazyLock<Mutex<LocalMd5Cache>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cached_local_md5(path: &Path, size: u64, mtime_unix: i64) -> Option<String> {
