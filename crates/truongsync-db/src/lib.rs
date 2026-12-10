@@ -14,7 +14,25 @@ use uuid::Uuid;
 /// collapse duplicate separators (preserving a leading UNC `//`), strip trailing
 /// separators (except a filesystem root like `C:\` or `/`).
 fn normalize_target_path(p: &str) -> String {
-    let raw = p.trim().replace('\\', "/");
+    // Strip Windows verbatim prefixes (\\?\UNC\ -> \\, \\?\ -> "") before
+    // separator unification, mirroring models::normalize_abs_for_prefix:
+    // canonicalization/pickers return verbatim spellings that must compare
+    // equal to their plain forms or unchanged targets wipe manifests.
+    let p_trimmed = p.trim();
+    let de_verbatim_owned: String;
+    let p_ref: &str = if p_trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|pfx| pfx.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
+        de_verbatim_owned = format!(r"\\{}", &p_trimmed[8..]);
+        &de_verbatim_owned
+    } else if let Some(rest) = p_trimmed.strip_prefix(r"\\?\") {
+        rest
+    } else {
+        p_trimmed
+    };
+    let raw = p_ref.replace('\\', "/");
     let collapsed: String = {
         let mut out = String::with_capacity(raw.len());
         let mut prev_slash = false;
@@ -35,6 +53,10 @@ fn normalize_target_path(p: &str) -> String {
         let leading_slash = collapsed.starts_with('/');
         let mut parts: Vec<&str> = Vec::new();
         for seg in collapsed.split('/') {
+            // Win32 strips trailing dots/spaces per segment ("Photos." ≡
+            // "Photos"); normalize so such spellings compare equal.
+            #[cfg(windows)]
+            let seg = seg.trim_end_matches(['.', ' ']);
             if seg.is_empty() || seg == "." {
                 continue;
             }
@@ -121,10 +143,29 @@ fn normalize_direction(raw: &str) -> Result<&'static str> {
     }
 }
 
-/// True when `abs_path` is under `root` (normalized comparison).
+/// True when `abs_path` is under `root`. Canonical-aware first (sync
+/// consumers match via `relative_normalized`, resolving symlink/junction/
+/// subst aliases and `/var`→`/private/var`); lexical normalized comparison
+/// is the fallback for deleted paths. The root prefix is built correctly
+/// for filesystem roots (`/` and `C:/` already end in `/`).
 fn path_under_root(abs_path: &str, root: &str) -> bool {
+    if !root.trim().is_empty() {
+        if let Some(rel) = relative_normalized(Path::new(root), Path::new(abs_path)) {
+            let _ = rel;
+            return true;
+        }
+        // Canonical mismatch is decisive ONLY when both paths exist (the
+        // file/root still there): fall through to lexical solely for
+        // missing paths, where canonicalize cannot answer.
+        if Path::new(root).exists() && Path::new(abs_path).exists() {
+            return false;
+        }
+    }
     let a = normalize_target_path(abs_path);
     let r = normalize_target_path(root);
+    if r.is_empty() {
+        return false;
+    }
     if a == r {
         return true;
     }
@@ -133,12 +174,100 @@ fn path_under_root(abs_path: &str, root: &str) -> bool {
         use unicode_normalization::UnicodeNormalization as _;
         let (a, r): (String, String) = (a.nfc().collect(), r.nfc().collect());
         let (a, r) = (a.to_lowercase(), r.to_lowercase());
-        a.starts_with(&format!("{r}/"))
+        let prefix = if r.ends_with('/') {
+            r.clone()
+        } else {
+            format!("{r}/")
+        };
+        a.starts_with(&prefix)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        a.starts_with(&format!("{r}/"))
+        let prefix = if r.ends_with('/') {
+            r.clone()
+        } else {
+            format!("{r}/")
+        };
+        a.starts_with(&prefix)
     }
+}
+
+/// Canonical-aware target equality: lexical `target_paths_equal`, or both
+/// paths exist and canonicalize to the same location (alias spellings of
+/// the same folder must not wipe sync state).
+fn same_target_path(a: &str, b: &str) -> bool {
+    if target_paths_equal(a, b) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (
+        std::fs::canonicalize(a.trim()),
+        std::fs::canonicalize(b.trim()),
+    ) {
+        return ca == cb;
+    }
+    false
+}
+
+/// Cloud remote path: one canonicalization for store AND compare. Separators
+/// unify BEFORE trimming so a leading backslash cannot survive as `/`.
+fn normalize_remote_path(p: &str) -> String {
+    normalize_target_path(p.trim().replace('\\', "/").trim_matches('/'))
+}
+
+/// External relative dest compare: exact after normalization + NFC fold
+/// only. Case sensitivity is a property of the VOLUME's filesystem, not
+/// the host OS, so host-folded case-only edits must register as changes;
+/// leading separators are stripped (legacy `/Backup` ≡ `Backup`).
+fn dest_paths_equal(a: &str, b: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization as _;
+    let norm = |s: &str| -> String {
+        let unified = s.trim().replace('\\', "/");
+        let stripped = unified.trim_start_matches('/');
+        normalize_target_path(stripped).nfc().collect()
+    };
+    norm(a) == norm(b)
+}
+
+/// A volume id is a REAL identifier only when non-empty and not one of the
+/// synthetic fallbacks (`label:<name>`, `serial:<hex>`).
+fn is_real_volume_id(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    !(lower.starts_with("label:") || lower.starts_with("serial:"))
+}
+
+/// Canonical stored form for intentional-update abs paths: shared by
+/// record + migration cleanup so legacy spellings dedupe against new rows.
+/// `normalize_target_path` (segment collapse, verbatim strip) + NFC +
+/// case-fold on case-insensitive hosts.
+fn canonical_intentional_path(p: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let normalized = normalize_target_path(p);
+    let nfc: String = normalized.nfc().collect();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        nfc.to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        nfc
+    }
+}
+
+/// Label identity: trim + NFC + Unicode lowercase; both must be non-empty
+/// to prove identity (empty==empty proves nothing).
+fn volume_labels_equal(a: &str, b: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization as _;
+    let (ta, tb) = (a.trim(), b.trim());
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let na: String = ta.nfc().collect();
+    let nb: String = tb.nfc().collect();
+    na.to_lowercase() == nb.to_lowercase()
 }
 
 /// Deletes intentional updates that no currently-configured profile still
@@ -223,12 +352,41 @@ const MIGRATION_0003: &str = include_str!("../migrations/0003_cloud_direction.sq
 const MIGRATION_0004: &str = "ALTER TABLE jobs ADD COLUMN owner_id TEXT;\n\
      ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT;";
 
-#[derive(Clone)]
 pub struct DbHandle {
     conn: Arc<Mutex<Connection>>,
     /// Random per-open session epoch stamped on jobs created by this handle;
     /// stale-job recovery only touches other owners' stale-heartbeat jobs.
     owner_id: String,
+    /// Live-clone count for the heartbeat thread: it stops only when the
+    /// LAST clone drops (transient clones must not kill it).
+    heartbeat_refs: Arc<std::sync::atomic::AtomicUsize>,
+    heartbeat_stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Clone for DbHandle {
+    fn clone(&self) -> Self {
+        self.heartbeat_refs
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            conn: Arc::clone(&self.conn),
+            owner_id: self.owner_id.clone(),
+            heartbeat_refs: Arc::clone(&self.heartbeat_refs),
+            heartbeat_stop: Arc::clone(&self.heartbeat_stop),
+        }
+    }
+}
+
+impl Drop for DbHandle {
+    fn drop(&mut self) {
+        if self
+            .heartbeat_refs
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.heartbeat_stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 impl DbHandle {
@@ -255,11 +413,44 @@ impl DbHandle {
         let handle = Self {
             conn: Arc::new(Mutex::new(conn)),
             owner_id: Uuid::new_v4().to_string(),
+            heartbeat_refs: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            heartbeat_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         handle.migrate()?;
         handle.ensure_defaults()?;
         handle.recover_stale_running_jobs()?;
         handle.prune_old_jobs(500)?;
+        // Per-owner heartbeat thread: job heartbeats were otherwise only
+        // refreshed by incidental writes, so long silent phases (scan,
+        // copy, ExifTool, rclone) let a second open falsely recover LIVE
+        // jobs as interrupted. Refresh every ~30s while any clone lives;
+        // NULL-owner (readonly) handles never spawn one.
+        {
+            let conn = Arc::clone(&handle.conn);
+            let owner = handle.owner_id.clone();
+            let stop = Arc::clone(&handle.heartbeat_stop);
+            let refs = Arc::clone(&handle.heartbeat_refs);
+            std::thread::spawn(move || {
+                use std::sync::atomic::Ordering;
+                loop {
+                    for _ in 0..30 {
+                        if stop.load(Ordering::SeqCst) || refs.load(Ordering::SeqCst) == 0 {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                    if stop.load(Ordering::SeqCst) || refs.load(Ordering::SeqCst) == 0 {
+                        return;
+                    }
+                    if let Some(c) = conn.try_lock() {
+                        let _ = c.execute(
+                            "UPDATE jobs SET heartbeat_at = ?1 WHERE owner_id = ?2 AND status = 'running'",
+                            params![Utc::now().to_rfc3339(), owner],
+                        );
+                    }
+                }
+            });
+        }
         Ok(handle)
     }
 
@@ -299,6 +490,8 @@ impl DbHandle {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             owner_id: String::new(),
+            heartbeat_refs: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            heartbeat_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -370,28 +563,44 @@ impl DbHandle {
                 )
                 .optional()?;
             if applied.is_none() {
-                // Bare-ALTER migrations (0003/0004): skip when the columns
-                // already exist (drifted DB) instead of bricking every launch.
-                let skip_alter = {
-                    let (table, wanted): (&str, &[&str]) = match *ver {
-                        3 => ("cloud_profiles", &["direction"]),
-                        4 => ("jobs", &["owner_id", "heartbeat_at"]),
-                        _ => ("", &[]),
-                    };
-                    if table.is_empty() {
-                        false
-                    } else {
+                // Bare-ALTER migrations (0003/0004): apply per-column, only
+                // the missing ones. A partially-present column set (exactly
+                // one of owner_id/heartbeat_at) must not re-run the whole
+                // batch into a duplicate-column brick.
+                let alter_cols: &[(&str, &str, &str)] = match *ver {
+                    3 => &[(
+                        "cloud_profiles",
+                        "direction",
+                        "ALTER TABLE cloud_profiles ADD COLUMN direction TEXT NOT NULL DEFAULT 'two_way_additive'",
+                    )],
+                    4 => &[
+                        ("jobs", "owner_id", "ALTER TABLE jobs ADD COLUMN owner_id TEXT"),
+                        (
+                            "jobs",
+                            "heartbeat_at",
+                            "ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT",
+                        ),
+                    ],
+                    _ => &[],
+                };
+                if alter_cols.is_empty() {
+                    tx.execute_batch(sql)?;
+                } else {
+                    for (table, col, alter) in alter_cols {
                         let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
                         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-                        let mut present: Vec<String> = Vec::new();
+                        let mut present = false;
                         for c in cols {
-                            present.push(c?.to_ascii_lowercase());
+                            if c?.eq_ignore_ascii_case(col) {
+                                present = true;
+                                break;
+                            }
                         }
-                        wanted.iter().all(|w| present.iter().any(|p| p == w))
+                        drop(stmt);
+                        if !present {
+                            tx.execute(alter, [])?;
+                        }
                     }
-                };
-                if !skip_alter {
-                    tx.execute_batch(sql)?;
                 }
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
@@ -457,6 +666,160 @@ impl DbHandle {
                 }
             }
         }
+        // jobs owner/heartbeat columns: repair per-column unconditionally.
+        // NULL owner has defined legacy semantics, so adding a missing
+        // column is safe regardless of recorded version rows (a recorded
+        // v4 with a missing column must not brick recovery UPDATEs).
+        {
+            let has_jobs: Option<String> = tx
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'jobs'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if has_jobs.is_some() {
+                for (col, alter) in [
+                    ("owner_id", "ALTER TABLE jobs ADD COLUMN owner_id TEXT"),
+                    (
+                        "heartbeat_at",
+                        "ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT",
+                    ),
+                ] {
+                    let mut stmt = tx.prepare("PRAGMA table_info(jobs)")?;
+                    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                    let mut present = false;
+                    for c in cols {
+                        if c?.eq_ignore_ascii_case(col) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    drop(stmt);
+                    if !present {
+                        tx.execute(alter, [])?;
+                    }
+                }
+            }
+        }
+        // Core-table verification: version rows present but tables missing
+        // (partially restored DB) must bail clearly, not break later at
+        // first use with cryptic no-such-table errors.
+        {
+            let core_tables = [
+                "import_presets",
+                "settings",
+                "sync_manifest",
+                "external_profiles",
+                "intentional_updates",
+                "intentional_update_applied",
+                "jobs",
+                "cloud_profiles",
+            ];
+            let mut missing: Vec<&str> = Vec::new();
+            for t in core_tables {
+                let exists: Option<String> = tx
+                    .query_row(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        params![t],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    missing.push(t);
+                }
+            }
+            if !missing.is_empty() {
+                anyhow::bail!(
+                    "database is missing core table(s) {} (damaged or partially restored state.db); refusing to open",
+                    missing.join(", ")
+                );
+            }
+        }
+        // NULL direction values (nullable drift-added column): backfill for
+        // pre-0003 drift; recorded-v3 NULLs fail closed like a missing column.
+        {
+            let null_dirs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM cloud_profiles WHERE direction IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            if null_dirs > 0 {
+                let v3_recorded: Option<i64> = tx
+                    .query_row(
+                        "SELECT version FROM schema_migrations WHERE version = 3",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if v3_recorded.is_some() {
+                    anyhow::bail!(
+                        "database has NULL cloud_profiles.direction although migration 0003 is recorded; refusing to open rather than guessing sync directions"
+                    );
+                }
+                tx.execute(
+                    "UPDATE cloud_profiles SET direction = 'two_way_additive' WHERE direction IS NULL",
+                    [],
+                )?;
+            }
+        }
+        // Normalize pre-existing intentional-update rows (verbatim/unnormalized
+        // legacy triples can never dedupe again and strand chains forever):
+        // canonical path + trimmed/lowered MD5s, collapse duplicates keeping
+        // the earliest row (remapping applied rows), drop no-op/empty rows.
+        {
+            let rows: Vec<(String, String, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, abs_path, pre_md5, post_md5 FROM intentional_updates ORDER BY created_at ASC, id ASC",
+                )?;
+                let q = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                q.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut keepers: std::collections::HashMap<(String, String, String), String> =
+                std::collections::HashMap::new();
+            for (id, abs_path, pre_md5, post_md5) in rows {
+                let pre = pre_md5.trim().to_ascii_lowercase();
+                let post = post_md5.trim().to_ascii_lowercase();
+                if pre.is_empty() || post.is_empty() || pre == post {
+                    tx.execute("DELETE FROM intentional_updates WHERE id = ?1", params![id])?;
+                    continue;
+                }
+                let key = (
+                    canonical_intentional_path(&abs_path),
+                    pre.clone(),
+                    post.clone(),
+                );
+                if let Some(keeper) = keepers.get(&key) {
+                    // Remap applied rows without PK collisions (keeper may
+                    // already have the same profile applied).
+                    tx.execute(
+                        "INSERT OR IGNORE INTO intentional_update_applied \
+                         (update_id, profile_kind, profile_id, applied_at) \
+                         SELECT ?1, profile_kind, profile_id, applied_at \
+                         FROM intentional_update_applied WHERE update_id = ?2",
+                        params![keeper, id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM intentional_update_applied WHERE update_id = ?1",
+                        params![id],
+                    )?;
+                    tx.execute("DELETE FROM intentional_updates WHERE id = ?1", params![id])?;
+                } else {
+                    tx.execute(
+                        "UPDATE intentional_updates SET abs_path = ?1, pre_md5 = ?2, post_md5 = ?3 WHERE id = ?4",
+                        params![key.0, pre, post, id],
+                    )?;
+                    keepers.insert(key, id);
+                }
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -479,7 +842,7 @@ impl DbHandle {
             let defaults: AppSettings = {
                 let raw_opt: Option<String> = tx
                     .query_row(
-                        "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                        "SELECT CAST(value_json AS TEXT) FROM settings WHERE key = 'app_settings'",
                         [],
                         |r| r.get::<_, String>(0),
                     )
@@ -562,7 +925,7 @@ impl DbHandle {
         let conn = self.conn.lock();
         let raw: Option<String> = conn
             .query_row(
-                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                "SELECT CAST(value_json AS TEXT) FROM settings WHERE key = 'app_settings'",
                 [],
                 |r| r.get(0),
             )
@@ -765,7 +1128,7 @@ impl DbHandle {
         if id == "default-photo-dump" {
             let raw_opt: Option<String> = tx
                 .query_row(
-                    "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                    "SELECT CAST(value_json AS TEXT) FROM settings WHERE key = 'app_settings'",
                     [],
                     |r| r.get::<_, String>(0),
                 )
@@ -862,7 +1225,7 @@ impl DbHandle {
                     let seed_settings: AppSettings = {
                         let raw_opt: Option<String> = tx
                             .query_row(
-                                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                                "SELECT CAST(value_json AS TEXT) FROM settings WHERE key = 'app_settings'",
                                 [],
                                 |r| r.get::<_, String>(0),
                             )
@@ -990,7 +1353,7 @@ impl DbHandle {
         let direction = normalize_direction(&p.direction)?;
         let local_root_n = normalize_target_path(&p.local_root);
         let remote_name_n = p.remote_name.trim().trim_end_matches(':').to_string();
-        let remote_path_n = normalize_target_path(p.remote_path.trim_matches('/'));
+        let remote_path_n = normalize_remote_path(&p.remote_path);
         let stale_days = p.stale_after_days.clamp(1, 3650);
         let existing_target: Option<(String, String, String, String)> = tx
             .query_row(
@@ -1000,13 +1363,20 @@ impl DbHandle {
             )
             .optional()?;
         let target_changed = existing_target.as_ref().is_some_and(|(lr, rn, rp, _)| {
-            !target_paths_equal(lr, &local_root_n)
+            !same_target_path(lr, &local_root_n)
                 || rn.trim().trim_end_matches(':') != remote_name_n
-                || normalize_target_path(rp.trim_matches('/')) != remote_path_n
+                || normalize_remote_path(rp) != remote_path_n
         });
-        let direction_changed = existing_target
-            .as_ref()
-            .is_some_and(|(_, _, _, dir)| dir != direction);
+        // Normalize the STORED side too: legacy "Push_Only"/"push_only "
+        // re-saved with the same semantics is not a direction change.
+        // Unparseable stored values count as changed (fail-safe reset).
+        let direction_changed =
+            existing_target
+                .as_ref()
+                .is_some_and(|(_, _, _, dir)| match normalize_direction(dir) {
+                    Ok(stored) => stored != direction,
+                    Err(_) => true,
+                });
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO cloud_profiles (
@@ -1223,7 +1593,14 @@ impl DbHandle {
         let local_root_n = normalize_target_path(&p.local_root);
         let volume_uuid_n = p.volume_uuid.trim().to_string();
         let volume_label_n = p.volume_label.trim().to_string();
-        let dest_path_n = normalize_target_path(&p.relative_dest_path);
+        // Strip leading separators (legacy "/Backup" ≡ "Backup") so a
+        // cosmetic slash drop cannot wipe the manifest.
+        let dest_path_n = normalize_target_path(
+            p.relative_dest_path
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches('/'),
+        );
         let stale_days = p.stale_after_days.clamp(1, 3650);
         let existing_target: Option<(String, String, String, String, String)> = tx
             .query_row(
@@ -1233,18 +1610,24 @@ impl DbHandle {
             )
             .optional()?;
         let target_changed = existing_target.as_ref().is_some_and(|(lr, vu, vl, rd, _)| {
-            // UUIDs decide only when BOTH sides have one (legacy label-only
-            // profile gaining a UUID for the same drive is not a change);
-            // otherwise the trimmed label decides.
-            let both_uuid = !vu.trim().is_empty() && !volume_uuid_n.is_empty();
-            let identity_changed = if both_uuid {
-                !vu.trim().eq_ignore_ascii_case(&volume_uuid_n)
+            // Real UUIDs decide only when BOTH sides have one (synthetic
+            // `label:`/`serial:` ids are unstable and must not pose as
+            // UUIDs — adoption of a real GUID for the same drive is not a
+            // change); otherwise the label decides, and empty labels prove
+            // nothing (treated as changed, fail-safe wipe).
+            let both_real = is_real_volume_id(vu) && is_real_volume_id(&volume_uuid_n);
+            let identity_changed = if both_real {
+                !vu.trim().eq_ignore_ascii_case(volume_uuid_n.trim())
+                    && vu.trim() != volume_uuid_n.trim()
             } else {
-                !vl.trim().eq_ignore_ascii_case(&volume_label_n)
+                !volume_labels_equal(vl, &volume_label_n)
             };
-            !target_paths_equal(lr, &local_root_n)
+            // Dest path lives on the VOLUME: exact normalized compare (no
+            // host-OS case folding — a case-only edit on a case-sensitive
+            // volume is a different folder and must wipe).
+            !same_target_path(lr, &local_root_n)
                 || identity_changed
-                || !target_paths_equal(rd, &dest_path_n)
+                || !dest_paths_equal(rd, &dest_path_n)
         });
         let direction_changed = existing_target
             .as_ref()
@@ -1515,37 +1898,51 @@ impl DbHandle {
         post_md5: &str,
         reason: &str,
     ) -> Result<()> {
-        if pre_md5.eq_ignore_ascii_case(post_md5) {
+        // Trim/lowercase FIRST: comparing raw spellings let pre==" ABC" vs
+        // post=="abc" (and empty-MD5 no-ops) through as stored rows that
+        // can never match a real hash and never prune.
+        let pre = pre_md5.trim().to_ascii_lowercase();
+        let post = post_md5.trim().to_ascii_lowercase();
+        if pre.is_empty() || post.is_empty() || pre == post {
             return Ok(());
         }
         let conn = self.conn.lock();
-        let pre = pre_md5.trim().to_ascii_lowercase();
-        let post = post_md5.trim().to_ascii_lowercase();
-        // Normalize the stored path (trim, unify separators, NFC, case-fold
-        // on case-insensitive platforms) so the same file recorded via a
-        // differently-spelled root dedupes instead of lingering pending.
-        let abs_path_n = {
-            use unicode_normalization::UnicodeNormalization as _;
-            let unified = abs_path.trim().replace('\\', "/");
-            let nfc: String = unified.nfc().collect();
-            #[cfg(any(windows, target_os = "macos"))]
-            {
-                nfc.to_lowercase()
+        // One shared canonicalizer for store AND dedupe (segment collapse,
+        // verbatim strip, NFC, case-fold): `//`, `/./`, and `\\?\` spellings
+        // of the same file must not insert duplicate rows (duplicates
+        // strand the consumer's backward chain-walk forever).
+        let abs_path_n = canonical_intentional_path(abs_path);
+        // Dedupe against canonical forms of EXISTING rows too (legacy rows
+        // written before this normalization may be spelled differently).
+        let duplicate = {
+            let mut stmt =
+                conn.prepare("SELECT abs_path, pre_md5, post_md5 FROM intentional_updates")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut found = false;
+            for row in rows {
+                let (ep, epre, epost) = row?;
+                if canonical_intentional_path(&ep) == abs_path_n
+                    && epre.trim().to_ascii_lowercase() == pre
+                    && epost.trim().to_ascii_lowercase() == post
+                {
+                    found = true;
+                    break;
+                }
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
-            {
-                nfc
-            }
+            found
         };
-        // Dedupe exact (path, pre, post) triples: repeated overwrite-mode
-        // backfills previously accumulated permanently-unreachable rows.
+        if duplicate {
+            return Ok(());
+        }
         conn.execute(
             "INSERT INTO intentional_updates (id, abs_path, pre_md5, post_md5, reason, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM intentional_updates
-                 WHERE abs_path = ?2 AND pre_md5 = ?3 AND post_md5 = ?4
-             )",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 Uuid::new_v4().to_string(),
                 abs_path_n,

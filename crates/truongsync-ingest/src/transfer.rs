@@ -187,9 +187,11 @@ fn plausible_capture_datetime(naive: &NaiveDateTime) -> bool {
     if !(1980..=2100).contains(&y) {
         return false;
     }
-    // Zero-epoch sentinels: EXIF unset-clock 2000-01-01T00:00:00 and
-    // Matroska DateUTC=0 (2001-01-01T00:00:00Z, the MKV epoch).
-    !((y == 2000 || y == 2001)
+    // EXIF unset-clock wall sentinel only. The Matroska DateUTC=0 epoch
+    // (2001-01-01T00:00:00Z) is a UTC INSTANT sentinel checked in the video
+    // branch — applying it to wall time would false-reject real midnight
+    // shoots at that wall time in every timezone.
+    !(y == 2000
         && naive.month() == 1
         && naive.day() == 1
         && naive.hour() == 0
@@ -279,6 +281,12 @@ fn read_video_capture_time(
             if !plausible_capture_datetime(&dt.naive_local()) {
                 return None;
             }
+            // Matroska DateUTC=0 sentinel: the MKV epoch as a UTC INSTANT.
+            let mkv_epoch =
+                chrono::NaiveDate::from_ymd_opt(2001, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0));
+            if mkv_epoch.is_some_and(|epoch| dt.naive_utc() == epoch) {
+                return None;
+            }
             // Per ISO 14496-12, raw `mvhd` creation_time is UTC (+00:00) without local TZ;
             // convert UTC-offset timestamps to local date so evening shoots match EXIF photo dates.
             let local_date = if dt.offset().local_minus_utc() == 0 {
@@ -329,22 +337,13 @@ fn read_exif_capture_metadata(
         .or_else(|| exif.get(ExifTag::Make).and_then(&clean_text));
 
     let offset_for = |tag: ExifTag| -> Option<FixedOffset> {
+        // Per-tag offset first, then the IFD0 global OffsetTime — NEVER a
+        // sibling tag's offset (mirrors matcher.rs; borrowing shifts UTC
+        // by the inter-tag delta).
         let candidates: &[ExifTag] = match tag {
-            ExifTag::DateTimeOriginal => &[
-                ExifTag::OffsetTimeOriginal,
-                ExifTag::OffsetTimeDigitized,
-                ExifTag::OffsetTime,
-            ],
-            ExifTag::CreateDate => &[
-                ExifTag::OffsetTimeDigitized,
-                ExifTag::OffsetTimeOriginal,
-                ExifTag::OffsetTime,
-            ],
-            _ => &[
-                ExifTag::OffsetTime,
-                ExifTag::OffsetTimeOriginal,
-                ExifTag::OffsetTimeDigitized,
-            ],
+            ExifTag::DateTimeOriginal => &[ExifTag::OffsetTimeOriginal, ExifTag::OffsetTime],
+            ExifTag::CreateDate => &[ExifTag::OffsetTimeDigitized, ExifTag::OffsetTime],
+            _ => &[ExifTag::OffsetTime],
         };
         candidates.iter().find_map(|&ot| match exif.get(ot) {
             Some(EntryValue::Text(s)) => parse_fixed_offset(s),

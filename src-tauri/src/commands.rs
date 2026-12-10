@@ -2076,17 +2076,40 @@ pub fn save_settings(state: State<'_, AppState>, mut settings: AppSettings) -> R
             settings.bandwidth_limit_mbps = None;
         }
     }
-    if settings.folder_template.trim().is_empty() {
+    // Functional-blank checks (mirroring sanitized()): a template of only
+    // separators, a date format of only quoted-empty literals, or type
+    // folder names of only dots/slashes would land/co-mingle imports.
+    if settings
+        .folder_template
+        .split(['/', '\\'])
+        .all(|s| s.trim().is_empty())
+    {
         return Err("Folder template cannot be empty.".into());
     }
-    if settings.date_format.trim().is_empty() {
+    if settings.date_format.trim().is_empty()
+        || settings
+            .date_format
+            .trim()
+            .trim_matches('\'')
+            .trim()
+            .is_empty()
+    {
         return Err("Date format cannot be empty.".into());
     }
-    if settings.raw_folder_name.trim().is_empty()
-        || settings.jpeg_folder_name.trim().is_empty()
-        || settings.video_folder_name.trim().is_empty()
+    let type_folder_bad = |v: &str| -> bool {
+        v.trim().is_empty()
+            || v.contains('/')
+            || v.contains('\\')
+            || v.trim().trim_matches(['.', ' ', '/', '\\']).is_empty()
+    };
+    if type_folder_bad(&settings.raw_folder_name)
+        || type_folder_bad(&settings.jpeg_folder_name)
+        || type_folder_bad(&settings.video_folder_name)
     {
-        return Err("RAW, JPEG, and Video subfolder names cannot be empty.".into());
+        return Err(
+            "RAW, JPEG, and Video subfolder names cannot be empty, dots-only, or contain path separators."
+                .into(),
+        );
     }
     if !(1..=16).contains(&settings.import_threads) {
         return Err("Parallel import threads must be between 1 and 16.".into());

@@ -280,30 +280,75 @@ impl AppSettings {
         norm_exts(&mut self.raw_extensions);
         norm_exts(&mut self.jpeg_extensions);
         norm_exts(&mut self.video_extensions);
-        // Blank required naming fields (hand-corrupt JSON) restore defaults.
+        // Extension lists that normalize to empty can only come from
+        // hand-corruption (no UI path clears them): restore defaults.
         {
             let defaults = AppSettings::default();
-            if self.folder_template.trim().is_empty() {
+            if self.raw_extensions.is_empty() {
+                self.raw_extensions = defaults.raw_extensions;
+            }
+            if self.jpeg_extensions.is_empty() {
+                self.jpeg_extensions = defaults.jpeg_extensions;
+            }
+            if self.video_extensions.is_empty() {
+                self.video_extensions = defaults.video_extensions;
+            }
+        }
+        // Blank required naming fields (hand-corrupt JSON) restore defaults.
+        // "Blank" is FUNCTIONAL: templates whose segments are all empty,
+        // type-folder names of only dots/slashes/spaces (co-mingling
+        // RAW/JPEG/VID), and date formats rendering empty (quoted-empty
+        // literals) all count.
+        {
+            let defaults = AppSettings::default();
+            let template_blank = self
+                .folder_template
+                .split(['/', '\\'])
+                .all(|s| s.trim().is_empty());
+            if template_blank {
                 self.folder_template = defaults.folder_template;
             } else {
                 self.folder_template = self.folder_template.trim().to_string();
             }
-            if self.date_format.trim().is_empty() {
+            let date_renders_empty = {
+                // Strip single-quoted literal spans; empty remainder = blank.
+                let mut rest = String::new();
+                let mut chars = self.date_format.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\'' {
+                        for c2 in chars.by_ref() {
+                            if c2 == '\'' {
+                                break;
+                            }
+                        }
+                    } else {
+                        rest.push(c);
+                    }
+                }
+                rest.trim().is_empty()
+            };
+            if date_renders_empty {
                 self.date_format = defaults.date_format;
             } else {
                 self.date_format = self.date_format.trim().to_string();
             }
-            if self.raw_folder_name.trim().is_empty() {
+            let type_folder_blank = |v: &str| -> bool {
+                v.trim().is_empty()
+                    || v.contains('/')
+                    || v.contains('\\')
+                    || v.trim().trim_matches(['.', ' ', '/', '\\']).is_empty()
+            };
+            if type_folder_blank(&self.raw_folder_name) {
                 self.raw_folder_name = defaults.raw_folder_name;
             } else {
                 self.raw_folder_name = self.raw_folder_name.trim().to_string();
             }
-            if self.jpeg_folder_name.trim().is_empty() {
+            if type_folder_blank(&self.jpeg_folder_name) {
                 self.jpeg_folder_name = defaults.jpeg_folder_name;
             } else {
                 self.jpeg_folder_name = self.jpeg_folder_name.trim().to_string();
             }
-            if self.video_folder_name.trim().is_empty() {
+            if type_folder_blank(&self.video_folder_name) {
                 self.video_folder_name = defaults.video_folder_name;
             } else {
                 self.video_folder_name = self.video_folder_name.trim().to_string();
@@ -318,10 +363,16 @@ impl AppSettings {
         if self.import_threads == 0 {
             self.import_threads = 8;
         }
-        self.import_threads = self.import_threads.clamp(1, 64);
+        // Match the save/executor range exactly (1..=16) so a stored value
+        // never displays fine yet fails an unrelated save.
+        self.import_threads = self.import_threads.clamp(1, 16);
         self.stale_warning_days = self.stale_warning_days.clamp(1, 3650);
         if self.default_max_gps_gap_secs <= 0 {
             self.default_max_gps_gap_secs = 900;
+        } else {
+            // Ceiling matching the UI cap: a huge hand-edited gap gate
+            // would fabricate GPS interpolations days apart.
+            self.default_max_gps_gap_secs = self.default_max_gps_gap_secs.min(86400);
         }
         // Categories: trim entries, drop empties, dedupe (order-preserving).
         {
