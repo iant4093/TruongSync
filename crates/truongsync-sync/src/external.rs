@@ -2216,6 +2216,18 @@ where
         return Err(anyhow!("Sync cancelled."));
     }
 
+    // Re-read writability AFTER the (long) verify scan: the resolve-time
+    // snapshot can be stale in both directions (RO→RW remount would spuriously
+    // refuse every push; RW→RO would fail per-file mid-copy). Same-device
+    // remounts don't trip mount-identity checks. Fall back to the snapshot
+    // only when re-resolution finds nothing.
+    let ext_writable = truongsync_ingest::volumes::find_mounted_volume(
+        &profile.volume_uuid,
+        &profile.volume_label,
+    )
+    .map(|v| v.writable)
+    .unwrap_or(ext_writable);
+
     let pulls: Vec<String> = report.to_pull.iter().map(|i| i.rel_path.clone()).collect();
     let pushes: Vec<String> = if restore_mode {
         Vec::new()

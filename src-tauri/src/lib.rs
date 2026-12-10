@@ -139,6 +139,17 @@ fn setup_app_inner(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error
 
     let state = commands::AppState::new(db, paths, initial_vol);
     app.manage(state);
+    // Relocated-install reconciliation: if OS-native auto-launch is enabled
+    // but the registration points at a previous exe location, refresh it.
+    if app
+        .state::<commands::AppState>()
+        .db
+        .load_settings()
+        .map(|s| s.os_native_auto_launch)
+        .unwrap_or(false)
+    {
+        auto_launch::refresh_os_native_registration();
+    }
     // Drain pre-manage second-instance volumes queue. The first becomes the
     // initial slot; extras are emitted after the window exists (frontend
     // queues them behind any running import). Suppressed entirely when the

@@ -24,7 +24,7 @@ truongsync-sync = { path = "crates/truongsync-sync" }
 
 # Async & concurrency
 tokio = { version = "1.54.1", features = ["rt", "time"] }
-tokio-util = { version = "0.7.20", features = ["rt", "io"] }
+tokio-util = "0.7.20"
 parking_lot = "0.12.5"
 rayon = "1.12.0"
 
@@ -52,7 +52,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 anyhow = "1.0.104"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-dirs = "6.0.0"
+dirs = "7.0.0"
 
 # Tauri v2 (matching TruongPhoto)
 tauri = { version = "2.12.7", features = ["macos-private-api", "tray-icon", "image-png"] }
