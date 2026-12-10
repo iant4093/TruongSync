@@ -1113,8 +1113,10 @@ impl DbHandle {
     pub fn list_jobs(&self, limit: i64) -> Result<Vec<JobRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
+            // summary_json is left out: import summaries hold every imported file path and the
+            // Activity list never shows them, so loading 100 of them on each refresh is wasted work.
             "SELECT id, kind, title, status, started_at, finished_at, files_total, files_done,
-                    files_skipped, files_failed, bytes_total, bytes_done, summary_json, error_message
+                    files_skipped, files_failed, bytes_total, bytes_done, NULL, error_message
              FROM jobs ORDER BY started_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |r| {

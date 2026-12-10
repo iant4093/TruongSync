@@ -733,6 +733,28 @@ fn is_temp_partial_file(rel: &str) -> bool {
         || lower.ends_with("_exiftool_tmp")
 }
 
+/// Local MD5s keyed by path and checked against size + modified time, kept for the life of the
+/// app. Without it, every sync re-reads each pending upload that shares a size with a Drive file
+/// (common for RAWs), which during a multi-day first upload means re-reading hundreds of GB.
+static LOCAL_MD5_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, i64, String)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_local_md5(path: &Path, size: u64, mtime_unix: i64) -> Option<String> {
+    LOCAL_MD5_CACHE
+        .lock()
+        .get(path)
+        .filter(|(s, m, _)| *s == size && *m == mtime_unix)
+        .map(|(_, _, h)| h.clone())
+}
+
+fn remember_local_md5(path: &Path, size: u64, mtime_unix: i64, md5: &str) {
+    let mut cache = LOCAL_MD5_CACHE.lock();
+    if cache.len() >= 500_000 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (size, mtime_unix, md5.to_string()));
+}
+
 #[derive(Debug, Clone)]
 struct LocalFileMeta {
     abs_path: PathBuf,
@@ -1203,7 +1225,28 @@ fn verify_cloud_inner(
             _ => {}
         }
     }
-    let precomputed_md5s: HashMap<PathBuf, Result<String, String>> = if md5_targets.len() > 1 {
+    let local_meta_by_path: HashMap<&Path, (u64, i64)> = local_map
+        .values()
+        .map(|l| (l.abs_path.as_path(), (l.size, l.mtime_unix)))
+        .collect();
+    let mut cached_md5s: HashMap<PathBuf, Result<String, String>> = HashMap::new();
+    // A deep check re-reads every file on purpose, so it never uses the cache.
+    md5_targets.retain(|p| {
+        if deep_md5 {
+            return true;
+        }
+        let hit = local_meta_by_path
+            .get(p)
+            .and_then(|&(size, mtime)| cached_local_md5(p, size, mtime));
+        match hit {
+            Some(h) => {
+                cached_md5s.insert(p.to_path_buf(), Ok(h));
+                false
+            }
+            None => true,
+        }
+    });
+    let mut precomputed_md5s: HashMap<PathBuf, Result<String, String>> = if md5_targets.len() > 1 {
         let targets: Vec<PathBuf> = md5_targets.into_iter().map(Path::to_path_buf).collect();
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1249,6 +1292,12 @@ fn verify_cloud_inner(
     } else {
         HashMap::new()
     };
+    for (p, res) in &precomputed_md5s {
+        if let (Ok(h), Some(&(size, mtime))) = (res, local_meta_by_path.get(p.as_path())) {
+            remember_local_md5(p, size, mtime, h);
+        }
+    }
+    precomputed_md5s.extend(cached_md5s);
     if cancel.is_cancelled() {
         return Err(anyhow!("Sync cancelled."));
     }
@@ -2567,6 +2616,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_md5_cache_misses_when_size_or_mtime_changes() {
+        let p = Path::new("/tmp/ts-cache-test/IMG_1.NEF");
+        remember_local_md5(p, 100, 5, "abc");
+        assert_eq!(cached_local_md5(p, 100, 5).as_deref(), Some("abc"));
+        assert_eq!(cached_local_md5(p, 101, 5), None);
+        assert_eq!(cached_local_md5(p, 100, 6), None);
+    }
 
     fn remote_meta(raw_path: &str, size: u64, md5: Option<&str>) -> RemoteFileMeta {
         RemoteFileMeta {
