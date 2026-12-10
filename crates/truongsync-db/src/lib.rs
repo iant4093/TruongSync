@@ -14,6 +14,9 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_backfill_targets.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_cloud_direction.sql");
 
+/// Runs kept in the Activity history; older ones are dropped when the app starts.
+const KEPT_JOB_HISTORY: i64 = 500;
+
 #[derive(Clone)]
 pub struct DbHandle {
     conn: Arc<Mutex<Connection>>,
@@ -46,6 +49,7 @@ impl DbHandle {
         handle.migrate()?;
         handle.ensure_defaults()?;
         handle.recover_stale_running_jobs()?;
+        let _ = handle.prune_old_jobs(KEPT_JOB_HISTORY);
         Ok(handle)
     }
 
@@ -61,6 +65,19 @@ impl DbHandle {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Keeps the newest `keep` runs and drops older ones (their items go with them). Import and
+    /// geotag runs store every file path in `summary_json`, so without this the database grows
+    /// with every shoot forever, while the Activity view only ever shows the latest 100 runs.
+    fn prune_old_jobs(&self, keep: i64) -> Result<usize> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "DELETE FROM jobs WHERE status != 'running' AND id IN (
+                SELECT id FROM jobs ORDER BY started_at DESC LIMIT -1 OFFSET ?1
+             )",
+            params![keep],
+        )?)
     }
 
     fn recover_stale_running_jobs(&self) -> Result<()> {
@@ -1245,5 +1262,38 @@ mod tests {
         assert_eq!(reloaded.pending_download_count, 0);
         // Existing last_sync_at is preserved on direction-only switch (only verify/pending reset)
         assert!(reloaded.last_sync_at.is_some());
+    }
+
+    #[test]
+    fn old_job_history_is_dropped_with_its_items() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(&dir.path().join("state.db")).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let id = db.create_job("import", &format!("run {i}"), 1, 1).unwrap();
+            db.finish_job(&id, "succeeded", 1, 0, 0, 1, Some("{}"), None)
+                .unwrap();
+            db.conn
+                .lock()
+                .execute(
+                    "UPDATE jobs SET started_at = ?2 WHERE id = ?1",
+                    params![id, format!("2026-01-0{}T00:00:00+00:00", i + 1)],
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        db.add_job_item(&ids[0], "import", "/card/a.jpg", None, "failed", 0, None)
+            .unwrap();
+
+        assert_eq!(db.prune_old_jobs(3).unwrap(), 2);
+        let kept: Vec<String> = db
+            .list_jobs(10)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(kept, vec![ids[4].clone(), ids[3].clone(), ids[2].clone()]);
+        assert!(db.list_job_items(&ids[0], 10).unwrap().is_empty());
+        assert_eq!(db.prune_old_jobs(3).unwrap(), 0);
     }
 }
