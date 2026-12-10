@@ -2121,13 +2121,24 @@ pub fn save_settings(state: State<'_, AppState>, mut settings: AppSettings) -> R
         .watched_gpx_folder
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // Unquote Explorer-style quoted overrides BEFORE validation/storage:
+    // resolvers already tolerate surrounding quotes, so save must too or a
+    // pasted quoted path is rejected as a literal (nonexistent) file.
+    fn unquote_override(s: String) -> String {
+        let t = s.trim();
+        if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+            t[1..t.len() - 1].trim().to_string()
+        } else {
+            t.to_string()
+        }
+    }
     settings.rclone_path_override = settings
         .rclone_path_override
-        .map(|s| s.trim().to_string())
+        .map(unquote_override)
         .filter(|s| !s.is_empty());
     settings.exiftool_path_override = settings
         .exiftool_path_override
-        .map(|s| s.trim().to_string())
+        .map(unquote_override)
         .filter(|s| !s.is_empty());
     settings.default_import_root = settings.default_import_root.trim().to_string();
     if !settings.default_import_root.is_empty()

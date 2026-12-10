@@ -240,7 +240,9 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
             trimmed
         };
         let pb = PathBuf::from(unquoted);
-        if pb.is_file() && !is_interactive_windows_exiftool(&pb) {
+        // Absolute only: a relative override would resolve against the
+        // process CWD (plantable) instead of the user's intent.
+        if pb.is_absolute() && pb.is_file() && !is_interactive_windows_exiftool(&pb) {
             return vec![(pb, false)];
         }
         return Vec::new();
@@ -293,6 +295,11 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            // Skip empty/relative PATH entries: they resolve against the
+            // process CWD, executing a planted binary (mirror cloud resolver).
+            if !dir.is_absolute() {
+                continue;
+            }
             for name in names {
                 push_cand(dir.join(name), false, &mut out);
             }
@@ -308,12 +315,16 @@ fn resolve_exiftool_with_origin(override_path: Option<&str>) -> Option<(PathBuf,
     }
     // Mirror check_exiftool: the write path must use the same probed choice,
     // not blindly take the first existing candidate (which may be broken).
+    let budget_deadline = Instant::now() + PROBE_TOTAL_BUDGET;
     let mut first_existing: Option<(PathBuf, bool)> = None;
     for cand in candidates {
         if first_existing.is_none() {
             first_existing = Some(cand.clone());
         }
-        if probe_exiftool_version(&cand.0).is_some() {
+        if Instant::now() >= budget_deadline {
+            break;
+        }
+        if probe_exiftool_version(&cand.0, budget_deadline).is_some() {
             return Some(cand);
         }
     }
@@ -336,9 +347,13 @@ pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
     // path's resolver falls back to — never the last probed.
     let last_bin = bin.clone();
     let last_bundled = bundled;
+    let budget_deadline = Instant::now() + PROBE_TOTAL_BUDGET;
     let mut found: Option<(PathBuf, bool, String)> = None;
     for (cand_bin, cand_bundled) in &candidates {
-        if let Some(version) = probe_exiftool_version(cand_bin) {
+        if Instant::now() >= budget_deadline {
+            break;
+        }
+        if let Some(version) = probe_exiftool_version(cand_bin, budget_deadline) {
             found = Some((cand_bin.clone(), *cand_bundled, version));
             break;
         }
@@ -363,16 +378,23 @@ pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
 }
 
 fn is_exiftool_version_line(line: &str) -> bool {
-    // Real `exiftool -ver` prints only a dotted numeric version.
-    !line.is_empty()
-        && line.contains('.')
-        && line.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && !line.contains("..")
-        && line.starts_with(|c: char| c.is_ascii_digit())
-        && line.ends_with(|c: char| c.is_ascii_digit())
+    // Real `exiftool -ver` prints a dotted numeric version. Some builds add
+    // a trailing warning suffix; validate the LEADING whitespace-delimited
+    // token: exactly one dot-separated numeric dotted form, no `..`.
+    let tok = line.split_whitespace().next().unwrap_or("");
+    !tok.is_empty()
+        && tok.contains('.')
+        && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && !tok.contains("..")
+        && tok.starts_with(|c: char| c.is_ascii_digit())
+        && tok.ends_with(|c: char| c.is_ascii_digit())
 }
 
-fn probe_exiftool_version(bin: &Path) -> Option<String> {
+/// Total candidate-probe budget shared across resolve/check loops: without
+/// it, N candidates × 5s stall every availability check and write resolve.
+const PROBE_TOTAL_BUDGET: Duration = Duration::from_secs(15);
+
+fn probe_exiftool_version(bin: &Path, budget_deadline: Instant) -> Option<String> {
     let version = (|| -> Option<String> {
         let mut child = new_exiftool_cmd(bin)
             .args(["-config", "", "-ver"])
@@ -387,17 +409,27 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
         // descendant holding stdout open must not stall or false-negative
         // the probe). Builder spawn failure is a clean None, never a panic.
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        if let Some(mut stdout) = child.stdout.take() {
+        if let Some(stdout) = child.stdout.take() {
             let spawned = std::thread::Builder::new()
                 .name("ts-exiftool-probe".into())
                 .spawn(move || {
                     use std::io::BufRead as _;
-                    let mut reader = BufReader::new(stdout.by_ref().take(4096));
+                    // Byte-wise read_until + lossy conversion: strict
+                    // UTF-8 read_line false-rejects warning-spewing builds.
+                    // Cumulative cap 64 KiB (a long first line must not be
+                    // cut at 4096 before the version token).
+                    let mut reader = BufReader::new(stdout);
+                    let mut total: usize = 0;
                     loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line) {
+                        let mut buf: Vec<u8> = Vec::new();
+                        match reader.read_until(b'\n', &mut buf) {
                             Ok(0) => break,
                             Ok(_) => {
+                                total += buf.len();
+                                if total > 64 * 1024 {
+                                    break;
+                                }
+                                let line = String::from_utf8_lossy(&buf).into_owned();
                                 if tx.send(line).is_err() {
                                     break;
                                 }
@@ -413,7 +445,9 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
                 return None;
             }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Per-candidate cap (5s) bounded by the caller's shared budget.
+        let per_candidate = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = per_candidate.min(budget_deadline);
         loop {
             // Accept a valid version line as soon as it arrives.
             while let Ok(line) = rx.try_recv() {
@@ -422,28 +456,68 @@ fn probe_exiftool_version(bin: &Path) -> Option<String> {
                     job_guard.terminate_and_close();
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Some(trimmed.to_string());
+                    return Some(
+                        trimmed
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or(trimmed)
+                            .to_string(),
+                    );
                 }
             }
             match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        return None;
-                    }
-                    // Kill descendants holding stdout, then drain briefly
-                    // within the same deadline for the version line.
+                Ok(Some(_status)) => {
+                    // Unified terminal handling: terminate the process
+                    // group on ANY exit (nonzero included — descendants
+                    // holding stdout must not leak), then drain briefly
+                    // for a version line already in flight. A valid line
+                    // is accepted regardless of exit status (the line is
+                    // the evidence; status races must not false-negative).
                     job_guard.terminate_and_close();
                     let drain_deadline = Instant::now() + Duration::from_millis(250);
                     let hard_deadline = deadline.min(drain_deadline);
-                    while Instant::now() < hard_deadline {
+                    loop {
+                        // Drain anything already queued first.
+                        let mut drained_any = false;
+                        while let Ok(line) = rx.try_recv() {
+                            drained_any = true;
+                            let trimmed = line.trim();
+                            if is_exiftool_version_line(trimmed) {
+                                return Some(
+                                    trimmed
+                                        .split_whitespace()
+                                        .next()
+                                        .unwrap_or(trimmed)
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        if Instant::now() >= hard_deadline {
+                            break;
+                        }
                         match rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(line) => {
                                 let trimmed = line.trim();
                                 if is_exiftool_version_line(trimmed) {
-                                    return Some(trimmed.to_string());
+                                    return Some(
+                                        trimmed
+                                            .split_whitespace()
+                                            .next()
+                                            .unwrap_or(trimmed)
+                                            .to_string(),
+                                    );
                                 }
                             }
-                            Err(_) => break,
+                            // Timeout: keep draining until the hard
+                            // deadline (a single 25ms timeout must not
+                            // abort the 250ms drain). Disconnected: done.
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if !drained_any && Instant::now() >= hard_deadline {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                     return None;
