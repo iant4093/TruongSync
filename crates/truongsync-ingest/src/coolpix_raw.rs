@@ -1550,6 +1550,9 @@ pub struct ConvertedDngStats {
     pub width: u16,
     pub height: u16,
     pub copied_gps: bool,
+    /// True when the companion carried any parseable EXIF field (independent
+    /// of `wb_source`, which only tracks white-balance provenance).
+    pub has_exif: bool,
     /// Provenance of companion use: "full" | "missing" | "unreadable" | "oversized".
     pub companion_status: String,
     /// WB provenance: "companion" | "gray_world" | "hardcoded_daylight".
@@ -1684,6 +1687,16 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
         width: info.size_x,
         height: info.size_y,
         copied_gps,
+        has_exif: exif_meta.orientation.is_some()
+            || exif_meta.date_time.is_some()
+            || exif_meta.exposure_time.is_some()
+            || exif_meta.f_number.is_some()
+            || exif_meta.iso.is_some()
+            || exif_meta.date_time_original.is_some()
+            || exif_meta.date_time_digitized.is_some()
+            || exif_meta.exposure_bias.is_some()
+            || exif_meta.focal_length.is_some()
+            || exif_meta.focal_length_35mm.is_some(),
         companion_status,
         wb_source: wb_source.to_string(),
     })

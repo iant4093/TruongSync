@@ -23,9 +23,10 @@ use truongsync_geo::gpx::{
 use truongsync_geo::matcher::{build_geotag_plan_cancellable, GeotagPlan, PhotoGpsMatch};
 use truongsync_ingest::template::{list_or_init_year_categories, sanitize_segment};
 use truongsync_ingest::transfer::{
-    build_import_plan_with_options, execute_import_plan_with_md5_map,
-    run_preflight_checks_for_plan, run_preflight_checks_no_probe, scan_media_source_cancellable,
-    CardScanResult, ImportExecutionResult, ImportPlanItem, PreflightReport, ShootAssignment,
+    build_import_plan_with_options, build_import_plan_with_options_and_map,
+    execute_import_plan_with_md5_map, run_preflight_checks_for_plan, run_preflight_checks_no_probe,
+    scan_media_source_cancellable, CardScanResult, ImportExecutionResult, ImportPlanItem,
+    PreflightReport, ShootAssignment,
 };
 use truongsync_ingest::volumes::{eject_volume, list_mounted_volumes, DetectedVolume};
 use truongsync_sync::cloud::{
@@ -2604,9 +2605,28 @@ pub async fn run_import_pipeline(
             },
         );
 
+        // Post-tag → pre-tag MD5 map loaded BEFORE planning so the planner's
+        // seeding recognizes already-geotagged landings as identical instead
+        // of displacing them with suffixes (executor reuses the same map).
+        let md5_post_to_pre: HashMap<String, String> = db
+            .list_intentional_updates()
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|u| {
+                        (
+                            u.post_md5.to_ascii_lowercase(),
+                            u.pre_md5.to_ascii_lowercase(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "pipeline: loading intentional updates failed");
+                HashMap::new()
+            });
         let prep: anyhow::Result<Vec<ImportPlanItem>> = (|| {
             let scan = scan_media_source_cancellable(Path::new(&req.source_root), &settings, &cancel)?;
-            let plan = build_import_plan_with_options(
+            let plan = build_import_plan_with_options_and_map(
                 &scan,
                 Path::new(&req.dest_root),
                 &req.folder_template,
@@ -2616,6 +2636,7 @@ pub async fn run_import_pipeline(
                 &req.video_folder,
                 &req.assignments,
                 req.convert_coolpix_raw_to_dng,
+                Some(&md5_post_to_pre),
             )?;
             if cancel.is_cancelled() {
                 anyhow::bail!("Import cancelled.");
@@ -2699,25 +2720,8 @@ pub async fn run_import_pipeline(
             },
         );
 
-        // Post-tag → pre-tag MD5 map: Copy-mode re-imports must recognize
-        // already-geotagged destinations as duplicates of unchanged sources
-        // instead of copying untagged duplicates every run.
-        let md5_post_to_pre: HashMap<String, String> = db
-            .list_intentional_updates()
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|u| {
-                        (
-                            u.post_md5.to_ascii_lowercase(),
-                            u.pre_md5.to_ascii_lowercase(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_else(|e| {
-                tracing::error!(error = %e, "pipeline: loading intentional updates for execution failed");
-                HashMap::new()
-            });
+        // (md5_post_to_pre loaded before planning above; executor reuses it
+        // so Copy-mode re-imports recognize geotagged destinations.)
         if cancel.is_cancelled() {
             for g in held_cloud_locks.values() {
                 g.suppress_followup_on_cancel();
