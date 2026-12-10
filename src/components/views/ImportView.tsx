@@ -67,6 +67,8 @@ const MONTHS_FULL = [
   'December',
 ];
 
+const DEFAULT_CATEGORY_OPTIONS = ['Events', 'Landscapes', 'Personal', 'Portraits', 'Travel', 'Wildlife'];
+
 function previewDateFormat(iso: string, fmt: string): string {
   const [y, m, d] = iso.split('-');
   if (!y || !m || !d) return iso;
@@ -131,6 +133,7 @@ export const ImportView: React.FC = () => {
   const pendingAutoImportPath = pendingAutoImportPaths[0] ?? null;
   const removePendingAutoImportPath = useSyncStore((s) => s.removePendingAutoImportPath);
   const volumesLoadedFlag = useSyncStore((s) => s.volumesLoadedFlag);
+  const profilesLoadedFlag = useSyncStore((s) => s.profilesLoadedFlag);
   const refreshVolumes = useSyncStore((s) => s.refreshVolumes);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
   const refreshJobs = useSyncStore((s) => s.refreshJobs);
@@ -139,6 +142,12 @@ export const ImportView: React.FC = () => {
 
   const hydratedPresetIdRef = useRef<string | null>(null);
   const prevPresetRef = useRef<ImportPreset | null>(null);
+  // Cloud/external auto-seeding is gated on profilesLoadedFlag through
+  // these per-preset seeded refs, separately from main form hydration:
+  // profile slices can fail at startup while settings/volumes load, and
+  // seeding from empty arrays latched empty selections forever.
+  const seededCloudPresetRef = useRef<string | null>(null);
+  const seededExtPresetRef = useRef<string | null>(null);
   const scanSeqRef = useRef(0);
   const sourceRootRef = useRef('');
   // Last SUCCESSFULLY scanned source: preserved rows (names/exclusions) are
@@ -175,20 +184,15 @@ export const ImportView: React.FC = () => {
   // preflight effect to rerun; without it preflightPending stays true forever.
   const [preflightNonce, setPreflightNonce] = useState(0);
   const [planPreview, setPlanPreview] = useState<ImportPlanItem[] | null>(null);
+  const [planPreviewPending, setPlanPreviewPending] = useState(false);
+  const [createCategoryPending, setCreateCategoryPending] = useState(false);
 
   // Single-shoot & Multi-day split state
   const [splitByDate, setSplitByDate] = useState(false);
   const [shootName, setShootName] = useState('');
   const [category, setCategory] = useState('Personal');
   const [folderDate, setFolderDate] = useState(todayIso());
-  const [categories, setCategories] = useState<string[]>([
-    'Events',
-    'Landscapes',
-    'Personal',
-    'Portraits',
-    'Travel',
-    'Wildlife',
-  ]);
+  const [categories, setCategories] = useState<string[]>([...DEFAULT_CATEGORY_OPTIONS]);
   const usesCategory = /\{\s*category\s*\}/i.test(folderTemplate);
   const [newCatOpen, setNewCatOpen] = useState(false);
   const [newCatInput, setNewCatInput] = useState('');
@@ -267,14 +271,10 @@ export const ImportView: React.FC = () => {
       setTransferMode(p.transfer_mode === 'copy' ? 'copy' : 'move');
       setGeotagEnabled(p.auto_geotag);
       setEjectAfter(p.eject_after);
-      setSelectedCloudIds(
-        p.auto_cloud_sync ? cloudProfiles.filter((c) => c.enabled).map((c) => c.id) : [],
-      );
-      setSelectedExternalIds(
-        p.auto_external_sync
-          ? externalProfiles.filter((e) => e.enabled && externalConnected(e)).map((e) => e.id)
-          : [],
-      );
+      // Cloud/external auto-seeding deferred to the seeded-ref effect
+      // below (gated on profilesLoadedFlag) — see seededCloudPresetRef.
+      seededCloudPresetRef.current = null;
+      seededExtPresetRef.current = null;
     } else if (prev && !running) {
       prevPresetRef.current = p;
       if (prev.root_path !== p.root_path) {
@@ -290,12 +290,16 @@ export const ImportView: React.FC = () => {
       }
       if (prev.auto_geotag !== p.auto_geotag) setGeotagEnabled(p.auto_geotag);
       if (prev.eject_after !== p.eject_after) setEjectAfter(p.eject_after);
-      if (prev.auto_cloud_sync !== p.auto_cloud_sync) {
+      if (prev.auto_cloud_sync !== p.auto_cloud_sync && profilesLoadedFlag) {
         setSelectedCloudIds(
           p.auto_cloud_sync ? cloudProfiles.filter((c) => c.enabled).map((c) => c.id) : [],
         );
       }
-      if (prev.auto_external_sync !== p.auto_external_sync) {
+      if (
+        prev.auto_external_sync !== p.auto_external_sync &&
+        profilesLoadedFlag &&
+        (!isTauri() || volumesLoadedFlag)
+      ) {
         setSelectedExternalIds(
           p.auto_external_sync
             ? externalProfiles.filter((e) => e.enabled && externalConnected(e)).map((e) => e.id)
@@ -308,6 +312,39 @@ export const ImportView: React.FC = () => {
     selectedPresetId,
     settings,
     running,
+    cloudProfiles,
+    externalProfiles,
+    volumes,
+    volumesLoadedFlag,
+    profilesLoadedFlag,
+  ]);
+
+  // Cloud/external auto-seeding, gated on profilesLoadedFlag via separate
+  // per-preset seeded refs: seeds exactly once per preset once the profile
+  // slices have actually loaded (external also waits for volumes), without
+  // re-seeding over later user toggles or background refreshes.
+  useEffect(() => {
+    const p = presets.find((x) => x.id === selectedPresetId) ?? presets[0];
+    if (!p || !profilesLoadedFlag) return;
+    if (seededCloudPresetRef.current !== p.id) {
+      seededCloudPresetRef.current = p.id;
+      setSelectedCloudIds(
+        p.auto_cloud_sync ? cloudProfiles.filter((c) => c.enabled).map((c) => c.id) : [],
+      );
+    }
+    if (seededExtPresetRef.current !== p.id) {
+      if (isTauri() && !volumesLoadedFlag) return;
+      seededExtPresetRef.current = p.id;
+      setSelectedExternalIds(
+        p.auto_external_sync
+          ? externalProfiles.filter((e) => e.enabled && externalConnected(e)).map((e) => e.id)
+          : [],
+      );
+    }
+  }, [
+    presets,
+    selectedPresetId,
+    profilesLoadedFlag,
     cloudProfiles,
     externalProfiles,
     volumes,
@@ -340,6 +377,10 @@ export const ImportView: React.FC = () => {
   // the same mount): invalidate scan/preflight/plan/GPX so a stale runnable
   // state can never import from the replacement card under old assignments.
   useEffect(() => {
+    // Defer while an import is running: invalidating mid-run would unmount
+    // progress/Cancel, wipe copy state, and reseed exclusions. The running
+    // dep re-runs this effect when the run finishes, catching up then.
+    if (running) return;
     const key = scannedVolumeKeyRef.current;
     if (!key) return;
     const stillThere = volumes.some(
@@ -365,13 +406,12 @@ export const ImportView: React.FC = () => {
     setGpxFiles([]);
     setGpxSuggestions([]);
     setDateAssignments({});
-  }, [volumes, setCardScanning]);
+  }, [volumes, setCardScanning, running]);
 
   // Load dynamic year categories whenever destRoot, folderDate, or default_categories changes
   useEffect(() => {
     if (!usesCategory) return;
     const applyCategories = (cats: string[]) => {
-      if (cats.length === 0) return;
       // Preserve explicit selections: categories referenced by the global
       // field or any split row (incl. locally created ones not yet on disk)
       // are kept and merged into the option list — never silently reset to
@@ -380,7 +420,18 @@ export const ImportView: React.FC = () => {
       for (const row of Object.values(dateAssignmentsRef.current)) {
         if (row.category) referenced.add(row.category);
       }
-      const merged = [...cats];
+      let base = cats;
+      if (base.length === 0) {
+        // Empty fetch: REPLACE with referenced+defaults (settings defaults
+        // or built-ins) instead of retaining the previous library's list,
+        // which belonged to a different root/year.
+        const defaults =
+          settings?.default_categories && settings.default_categories.length > 0
+            ? settings.default_categories
+            : DEFAULT_CATEGORY_OPTIONS;
+        base = [...defaults];
+      }
+      const merged = [...base];
       for (const r of referenced) {
         if (r && !merged.includes(r)) merged.push(r);
       }
@@ -388,26 +439,41 @@ export const ImportView: React.FC = () => {
     };
 
     if (!destRoot.trim()) {
-      if (settings?.default_categories && settings.default_categories.length > 0) {
-        applyCategories(settings.default_categories);
-      }
+      applyCategories([]);
       return;
     }
     let cancelled = false;
-    const year = Number(folderDate.slice(0, 4)) || new Date().getFullYear();
+    // Union across ALL relevant years: the global folderDate year, every
+    // scanned date-group year, and every split row's folder_date year
+    // (a multi-year card's rows must all find their categories here).
+    const yearOf = (iso: string) => Number(iso.slice(0, 4)) || new Date().getFullYear();
+    const years = new Set<number>([yearOf(folderDate)]);
+    for (const g of scan?.date_groups ?? []) years.add(yearOf(g.date));
+    for (const row of Object.values(dateAssignmentsRef.current)) {
+      if (row.folder_date) years.add(yearOf(row.folder_date));
+    }
+    const trimmedDestRoot = destRoot.trim();
     const timer = window.setTimeout(() => {
-      void api
-        .listYearCategories(destRoot, year, false)
-        .then((cats) => {
-          if (!cancelled) applyCategories(cats);
-        })
-        .catch(() => {});
+      void Promise.all(
+        [...years].map((y) =>
+          api.listYearCategories(trimmedDestRoot, y, false).catch(() => [] as string[]),
+        ),
+      ).then((lists) => {
+        if (cancelled) return;
+        const union = Array.from(new Set(lists.flat()));
+        // Empty/error fetch (union empty): applyCategories([]) replaces
+        // with referenced+defaults rather than keeping the stale list.
+        applyCategories(union);
+      });
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [destRoot, folderDate, settings?.default_categories, usesCategory]);
+    // scan/dateAssignments changes re-derive the year set; categories
+    // state itself is (intentionally) not a dep.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [destRoot, folderDate, settings?.default_categories, usesCategory, scan, dateAssignments]);
 
   // Re-run preflight automatically when scan, destRoot, or transferMode changes (debounced)
   useEffect(() => {
@@ -510,6 +576,13 @@ export const ImportView: React.FC = () => {
       scannedVolumeKeyRef.current = scannedVol
         ? { mount: scannedVol.mount_path, uuid: scannedVol.volume_uuid }
         : null;
+      if (res.date_groups.length === 0) {
+        // Zero-group success must not leak the PREVIOUS card's rows into
+        // this scan: clear rows + split mode (the merge below is skipped
+        // entirely on empty results, which previously kept stale rows).
+        setDateAssignments({});
+        setSplitByDate(false);
+      }
       if (res.date_groups.length > 0) {
         const firstDate = res.date_groups[0].date;
         if (!sameSource) {
@@ -590,6 +663,17 @@ export const ImportView: React.FC = () => {
       if (scanSeqRef.current === seq) {
         setScanning(false);
         setCardScanning(false);
+        // Deterministic preserveSummary expiry at scan settle: if the
+        // rescan changed no invalidation-effect deps, the flag was never
+        // consumed and would leak into the next genuine edit (keeping a
+        // stale summary banner alive). Expire on a macrotask so a
+        // legitimately-triggered effect (committed during this scan's
+        // awaits) consumes it first.
+        if (preserveSummaryRef.current) {
+          window.setTimeout(() => {
+            preserveSummaryRef.current = false;
+          }, 0);
+        }
       }
     }
   };
@@ -673,24 +757,47 @@ export const ImportView: React.FC = () => {
   };
 
   const formatPreviewPath = (dateStr: string, catStr: string, shootStr: string) => {
-    const [yPart, mPart, dPart] = dateStr.split('-');
+    // Backend first-scan-date fallback, applied consistently to ALL date
+    // tokens: an invalid/empty date uses the first scan date group (the
+    // backend plan builder falls back the same way, not "today").
+    const effectiveDate = /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())
+      ? dateStr.trim()
+      : (scan?.date_groups[0]?.date ?? dateStr);
+    const [yPart, mPart, dPart] = effectiveDate.split('-');
     const year = yPart || String(new Date().getFullYear());
     const mNum = Math.max(1, Math.min(12, Number(mPart) || new Date().getMonth() + 1));
     const dNum = Math.max(1, Math.min(31, Number(dPart) || new Date().getDate()));
-    const dStr = previewDateFormat(dateStr, dateFormat);
-    const rootClean = (destRoot || '<Destination Root>').replace(/[\\/]+$/, '');
+    const dStr = previewDateFormat(effectiveDate, dateFormat);
+    const rootClean = (destRoot.trim() || '/path/to/Photos').replace(/[\\/]+$/, '');
+    // Representative file for this date: its kind selects the {Type}
+    // folder and its camera model the {Camera} token (backend "Unknown
+    // Camera" fallback, not a bare "Camera").
+    const repFile =
+      scan?.files.find((f) => f.captured_date === effectiveDate) ?? scan?.files[0];
     const sampleCamera =
-      scan?.files.find((f) => f.camera_model?.trim())?.camera_model?.trim() || 'Camera';
+      repFile?.camera_model?.trim() ||
+      scan?.files.find((f) => f.camera_model?.trim())?.camera_model?.trim() ||
+      'Unknown Camera';
+    const repTypeFolder =
+      repFile?.kind === 'raw'
+        ? rawFolder
+        : repFile?.kind === 'jpeg'
+          ? jpegFolder
+          : repFile?.kind === 'video'
+            ? videoFolder
+            : `{${rawFolder}, ${jpegFolder}, ${videoFolder}}`;
     const tokens: Record<string, string> = {
       year,
       month: String(mNum).padStart(2, '0'),
       monthname: MONTHS_FULL[mNum - 1],
       monthshort: MONTHS_SHORT[mNum - 1],
       day: String(dNum).padStart(2, '0'),
-      category: catStr || 'Category',
-      shootname: shootStr.trim() || 'Weekend Shoot',
+      // Mirror buildAssignments fallbacks (what the backend receives):
+      // empty shoot → "Untitled Shoot", empty category → "Random".
+      category: catStr.trim() || 'Random',
+      shootname: shootStr.trim() || 'Untitled Shoot',
       date: dStr,
-      type: `{${rawFolder}, ${jpegFolder}, ${videoFolder}}`,
+      type: repTypeFolder,
       camera: sampleCamera,
     };
     // Mirror the backend segment pipeline (split/trim/skip-empty + per-segment
@@ -698,25 +805,87 @@ export const ImportView: React.FC = () => {
     // illegal chars → '_', leading dots stripped, trailing dots/spaces
     // trimmed, reserved device names prefixed, empty → 'Untitled'.
     const sanitizePreviewSegment = (seg: string): string => {
+      // Parity with backend sanitize_segment: NFC, illegal + Cc (incl.
+      // DEL/C1) → '_', leading-dot/trailing-dot-space loops, Windows
+      // reserved prefix, 255-BYTE cap by code point with re-trim +
+      // reserved recheck, and macOS junk rename rechecked after the cap.
+      const encoder = new TextEncoder();
+      const byteLen = (s: string) => encoder.encode(s).length;
+      const capBytes = (s: string, max: number): string => {
+        let out = '';
+        let bytes = 0;
+        for (const ch of s) {
+          const b = encoder.encode(ch).length;
+          if (bytes + b > max) break;
+          out += ch;
+          bytes += b;
+        }
+        return out;
+      };
+      const RESERVED = [
+        'CON', 'PRN', 'AUX', 'NUL', 'COM0', 'LPT0',
+        'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+        'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+        'COM\u00B9', 'COM\u00B2', 'COM\u00B3', 'LPT\u00B9', 'LPT\u00B2', 'LPT\u00B3',
+      ];
+      const isReserved = (s: string) =>
+        RESERVED.includes(s.split('.')[0].trimEnd().toUpperCase());
+      const dropTrailing = (s: string) => {
+        let r = s;
+        while (r.endsWith('.') || r.endsWith(' ')) r = r.slice(0, -1);
+        return r;
+      };
+      const isMacJunk = (s: string) => {
+        const lower = s.toLowerCase();
+        return (
+          lower === '__macosx' ||
+          lower === '.ds_store' ||
+          lower.startsWith('._') ||
+          lower.startsWith('.truongsync_probe_') ||
+          lower === '.trash' ||
+          lower.startsWith('.trash-') ||
+          lower === '.trashes' ||
+          lower === '.appledouble' ||
+          lower === 'recycler' ||
+          lower === '.thumbnails' ||
+          lower === 'ehthumbs.db' ||
+          lower === 'ehthumbs_vista.db' ||
+          lower === '.spotlight-v100' ||
+          lower === '.documentrevisions-v100' ||
+          lower === '.fseventsd' ||
+          lower === '.temporaryitems' ||
+          lower === '.volumeicon.icns' ||
+          lower === '$recycle.bin' ||
+          lower === 'system volume information' ||
+          lower === 'thumbs.db' ||
+          lower === 'desktop.ini'
+        );
+      };
       let s = seg
+        .normalize('NFC')
         .trim()
-        .replace(/[<>:"/\\|?*]/g, '_')
-        .replace(/[\u0000-\u001f]/g, '_');
-      while (s.endsWith('.') || s.endsWith(' ')) s = s.slice(0, -1);
+        .replace(/[<>:"/\\|?*\u0000-\u001f\u007f-\u009f]/g, '_');
+      s = dropTrailing(s);
       s = s.replace(/^[. ]+/, '').trim();
       while (s.startsWith('.')) s = s.replace(/^[. ]+/, '').trim();
-      while (s.endsWith('.') || s.endsWith(' ')) s = s.slice(0, -1);
+      s = dropTrailing(s);
       if (!s || s === '..') return 'Untitled';
-      const stem = s.split('.')[0].trimEnd().toUpperCase();
-      if (
-        ['CON', 'PRN', 'AUX', 'NUL', 'COM0', 'LPT0',
-          'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
-          'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
-          'COM\u00B9', 'COM\u00B2', 'COM\u00B3', 'LPT\u00B9', 'LPT\u00B2', 'LPT\u00B3',
-        ].includes(stem)
-      ) {
-        s = s.length >= 255 ? `${s.slice(0, 254)}` : s;
+      if (isReserved(s)) {
+        if (byteLen(s) >= 255) s = capBytes(s, byteLen(s) - 1);
         s = `_${s}`;
+      }
+      if (byteLen(s) > 255) {
+        s = dropTrailing(capBytes(s, 255).trimEnd());
+        if (!s) return 'Untitled';
+        if (isReserved(s)) {
+          if (byteLen(s) >= 255) s = capBytes(s, byteLen(s) - 1);
+          s = `_${s}`;
+        }
+      }
+      if (isMacJunk(s)) {
+        s = `Shoot_${s.replace(/^[._]+/, '')}`;
+        if (byteLen(s) > 255) s = dropTrailing(capBytes(s, 255).trimEnd());
+        if (!s) return 'Untitled';
       }
       return s;
     };
@@ -772,30 +941,56 @@ export const ImportView: React.FC = () => {
   ]);
 
   const handleCreateCategory = async () => {
+    if (createCategoryPending) return;
     const trimmed = newCatInput.trim();
     if (!trimmed) return;
-    if (destRoot.trim()) {
-      const year = Number(folderDate.slice(0, 4)) || new Date().getFullYear();
-      try {
-        const created = await api.createCategoryFolder(destRoot, year, trimmed);
+    setCreateCategoryPending(true);
+    try {
+      // Row-scoped in split mode: the created category applies to the
+      // included split rows (and uses the first included row's year for
+      // on-disk creation), not the unused global category field.
+      const isSplit = splitByDate && scan != null && scan.date_groups.length > 1;
+      const applyCreated = (created: string) => {
         setCategories((prev) => Array.from(new Set([...prev, created])).sort());
-        setCategory(created);
-        notifySuccess(`Created category "${created}"`);
-      } catch (err) {
-        notifyError(err, 'Failed to create category');
-        return;
+        if (isSplit) {
+          setDateAssignments((prev) => {
+            const next = { ...prev };
+            for (const [date, row] of Object.entries(next)) {
+              if (row.included) next[date] = { ...row, category: created };
+            }
+            return next;
+          });
+        } else {
+          setCategory(created);
+        }
+      };
+      if (destRoot.trim()) {
+        const yearSource = isSplit
+          ? Object.values(dateAssignments).find((r) => r.included)?.folder_date || folderDate
+          : folderDate;
+        const year = Number(yearSource.slice(0, 4)) || new Date().getFullYear();
+        try {
+          const created = await api.createCategoryFolder(destRoot.trim(), year, trimmed);
+          applyCreated(created);
+          notifySuccess(`Created category "${created}"`);
+        } catch (err) {
+          notifyError(err, 'Failed to create category');
+          return;
+        }
+      } else {
+        applyCreated(trimmed);
       }
-    } else {
-      setCategories((prev) => Array.from(new Set([...prev, trimmed])).sort());
-      setCategory(trimmed);
+      setNewCatInput('');
+      setNewCatOpen(false);
+    } finally {
+      setCreateCategoryPending(false);
     }
-    setNewCatInput('');
-    setNewCatOpen(false);
   };
 
   const handlePreviewPlan = async () => {
-    if (!scan) return;
+    if (!scan || planPreviewPending) return;
     const seq = ++planPreviewSeqRef.current;
+    setPlanPreviewPending(true);
     try {
       const items = await api.previewImportPlan({
         scan,
@@ -815,6 +1010,8 @@ export const ImportView: React.FC = () => {
       if (planPreviewSeqRef.current === seq) {
         notifyError(err, 'Preview failed');
       }
+    } finally {
+      setPlanPreviewPending(false);
     }
   };
 
@@ -987,6 +1184,12 @@ export const ImportView: React.FC = () => {
       setPlanPreview(null);
       setPreflight(null);
       setPreflightNonce((n) => n + 1);
+      // Mirror the success path: in move mode a failed run may have
+      // transferred some files before failing — rescan so the stale
+      // pre-import scan (files already gone from the card) is replaced.
+      if (transferMode === 'move') {
+        await handleScanSource(sourceRoot, { force: true, silentIfMissing: true });
+      }
     } finally {
       setRunning(false);
     }
@@ -1028,13 +1231,13 @@ export const ImportView: React.FC = () => {
         subtitle="Move or copy photos from your SD card into organized shoot folders, with optional GPS tagging and automatic backups."
         actions={
           <>
-            <button type="button" className="button" onClick={() => void refreshVolumes()}>
+            <button type="button" className="button" disabled={running} onClick={() => void refreshVolumes()}>
               <RefreshCw size={14} /> Refresh Drives
             </button>
             <button
               type="button"
               className="button"
-              disabled={running}
+              disabled={running || Boolean(ejectingPath)}
               onClick={async () => {
                 let picked: string | null;
                 try {
@@ -1072,7 +1275,7 @@ export const ImportView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
-              disabled={running}
+              disabled={running || Boolean(ejectingPath)}
               onClick={async () => {
                 let picked: string | null;
                 try {
@@ -1093,14 +1296,18 @@ export const ImportView: React.FC = () => {
           {volumes.map((v) => {
             const active = sourceRoot === v.mount_path;
             const isEjecting = ejectingPath === v.mount_path;
-            const cardDisabled = running || isEjecting;
+            // ANY volume ejecting disables every card (controls otherwise
+            // silently no-op'd via handleScanSource's ejectingPath guard).
+            const cardDisabled = running || Boolean(ejectingPath);
+            // Context attrs gated on ANY eject in flight: other cards'
+            // context menu would expose a scan bypassing the guard.
             return (
               <div
                 key={v.mount_path}
                 role="button"
                 tabIndex={cardDisabled ? -1 : 0}
                 aria-disabled={cardDisabled}
-                {...(!isEjecting
+                {...(!ejectingPath
                   ? {
                       'data-context-volume-path': v.mount_path,
                       'data-context-volume-label': v.label,
@@ -1116,6 +1323,12 @@ export const ImportView: React.FC = () => {
                   // bubble into card activation (click stopPropagation does
                   // not cover keydown).
                   if ((e.target as HTMLElement).closest('button')) return;
+                  // Held Enter/Space repeats must not restart scans: guard
+                  // repeats (preventDefault on Space repeats).
+                  if (e.repeat) {
+                    if (e.key === ' ') e.preventDefault();
+                    return;
+                  }
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     void handleScanSource(v.mount_path);
@@ -1474,8 +1687,8 @@ export const ImportView: React.FC = () => {
                       if (e.key === 'Enter') void handleCreateCategory();
                     }}
                   />
-                  <button type="button" className="button button-primary" onClick={() => void handleCreateCategory()}>
-                    Create
+                  <button type="button" className="button button-primary" disabled={createCategoryPending} onClick={() => void handleCreateCategory()}>
+                    {createCategoryPending ? 'Creating…' : 'Create'}
                   </button>
                   <button
                     type="button"
@@ -1684,12 +1897,19 @@ export const ImportView: React.FC = () => {
           {running && importProgress && (() => {
             const isIndeterminate =
               importProgress.files_total === 0 && importProgress.bytes_total === 0;
+            // Geotag stage presets bytes_done=bytes_total (pinned 100%):
+            // prefer the files ratio there whenever files_total is known.
             const pct =
-              importProgress.bytes_total > 0
-                ? Math.min(100, (importProgress.bytes_done / importProgress.bytes_total) * 100)
-                : importProgress.files_total > 0
-                  ? Math.min(100, (importProgress.files_done / importProgress.files_total) * 100)
-                  : 0;
+              importProgress.stage === 'geotag' && importProgress.files_total > 0
+                ? Math.min(
+                    100,
+                    (importProgress.files_done / importProgress.files_total) * 100,
+                  )
+                : importProgress.bytes_total > 0
+                  ? Math.min(100, (importProgress.bytes_done / importProgress.bytes_total) * 100)
+                  : importProgress.files_total > 0
+                    ? Math.min(100, (importProgress.files_done / importProgress.files_total) * 100)
+                    : 0;
             const stageLabel =
               importProgress.stage === 'import'
                 ? 'SD Import'
@@ -1759,13 +1979,13 @@ export const ImportView: React.FC = () => {
 
           {/* Action Bar */}
           <div className="row-between" style={{ marginTop: 18 }}>
-            <button type="button" className="button" disabled={running || totalCount === 0} onClick={() => void handlePreviewPlan()}>
-              Preview Destinations ({totalCount} files)
+            <button type="button" className="button" disabled={running || planPreviewPending || totalCount === 0} onClick={() => void handlePreviewPlan()}>
+              {planPreviewPending ? 'Previewing…' : `Preview Destinations (${totalCount} files)`}
             </button>
             <button
               type="button"
               className="button button-primary"
-              disabled={running || totalCount === 0 || hasBlockers}
+              disabled={running || Boolean(ejectingPath) || totalCount === 0 || hasBlockers}
               onClick={() => void handleRunPipeline()}
             >
               <HardDriveDownload size={14} />

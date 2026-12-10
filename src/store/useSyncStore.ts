@@ -34,6 +34,7 @@ interface SyncStore {
   activeProgress: JobProgressEvent | null;
   pendingAutoImportPaths: string[];
   profilesLoadedFlag: boolean;
+  cloudLoadedFlag: boolean;
   volumesLoadedFlag: boolean;
   cardScanning: boolean;
   inspectorJobId: string | null;
@@ -63,7 +64,10 @@ interface SyncStore {
   installUpdate: () => Promise<void>;
 }
 
-let liveAutoImportSeen = false;
+// Per-path live-seen set: a live auto-import event suppresses only ITS
+// bootstrap path; distinct bootstrap volumes still merge (blanket boolean
+// dropped whole simultaneous arrivals when any one arrived live).
+const liveAutoImportSeenPaths = new Set<string>();
 let initInFlight: Promise<void> | null = null;
 let volumesSeq = 0;
 let toolsSeq = 0;
@@ -109,6 +113,7 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
   activeProgress: null,
   pendingAutoImportPaths: [],
   profilesLoadedFlag: false,
+  cloudLoadedFlag: false,
   volumesLoadedFlag: false,
   cardScanning: false,
   inspectorJobId: null,
@@ -148,7 +153,12 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
 
   init: async () => {
     if (!isTauri()) {
-      set({ bootstrapped: true, toolsChecked: true });
+      set({
+        bootstrapped: true,
+        toolsChecked: true,
+        cloudLoadedFlag: true,
+        profilesLoadedFlag: true,
+      });
       return;
     }
     if (initInFlight) return initInFlight;
@@ -189,13 +199,13 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
             get().setActiveNav(ev.payload);
           }),
           () => listen<DetectedVolume>('auto-import-volume', (ev) => {
-            liveAutoImportSeen = true;
+            liveAutoImportSeenPaths.add(ev.payload.mount_path);
             get().setActiveNav('import');
             get().enqueuePendingAutoImportPath(ev.payload.mount_path);
             notifyInfo(`SD card detected: ${ev.payload.label}`);
           }),
           () => listen<string>('auto-import-volume-path', (ev) => {
-            liveAutoImportSeen = true;
+            liveAutoImportSeenPaths.add(ev.payload);
             get().setActiveNav('import');
             get().enqueuePendingAutoImportPath(ev.payload);
           }),
@@ -235,8 +245,14 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
             void get().refreshJobs();
           }),
           () => listen<boolean>('battery-changed', (ev) => {
-            pendingBattery = ev.payload;
-            pendingBatteryUnknown = false;
+            // Capture as pending ONLY before any bootstrap exists: once a
+            // bootstrap is in state this handler patches it directly, and a
+            // retained pending value would override fresher bootstrap data
+            // on an init retry merge.
+            if (!get().bootstrap) {
+              pendingBattery = ev.payload;
+              pendingBatteryUnknown = false;
+            }
             set((state) =>
               state.bootstrap
                 ? { bootstrap: { ...state.bootstrap, on_battery: ev.payload } }
@@ -244,8 +260,10 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
             );
           }),
           () => listen('battery-state-unknown', () => {
-            pendingBatteryUnknown = true;
-            pendingBattery = null;
+            if (!get().bootstrap) {
+              pendingBatteryUnknown = true;
+              pendingBattery = null;
+            }
             set((state) =>
               state.bootstrap
                 ? { bootstrap: { ...state.bootstrap, on_battery: null } }
@@ -259,19 +277,26 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
         if (listenerSlots.length !== listenerDefs.length) {
           listenerSlots = listenerDefs.map((_, i) => listenerSlots[i] ?? null);
         }
-        const missingIdx = listenerDefs.map((_, i) => i).filter((i) => !listenerSlots[i]);
-        if (missingIdx.length > 0) {
+        // Bounded in-init retries for still-missing slots: a transient
+        // attach failure must not strand listeners forever when every data
+        // slice loads (no later init() would be needed to retry them).
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const missingIdx = listenerDefs.map((_, i) => i).filter((i) => !listenerSlots[i]);
+          if (missingIdx.length === 0) break;
           const results = await Promise.allSettled(missingIdx.map((i) => listenerDefs[i]()));
           let failed = 0;
           results.forEach((r, k) => {
             if (r.status === 'fulfilled') listenerSlots[missingIdx[k]] = r.value;
             else failed += 1;
           });
-          if (failed > 0) {
+          if (failed === 0) break;
+          if (attempt >= 2) {
             notifyError(
               new Error(`${failed} background listener(s) failed to start; live updates may be missing`),
               'Startup listeners failed',
             );
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 250));
           }
         }
       }
@@ -341,10 +366,14 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       if (fastResults[0].status === 'fulfilled') {
         patch.bootstrap = fastResults[0].value;
         // Merge any battery event that arrived before bootstrap landed.
+        // On a retry (a bootstrap already in state), preserve the CURRENT
+        // on_battery (live events patch it directly) over the snapshot.
         if (pendingBatteryUnknown) {
           patch.bootstrap = { ...patch.bootstrap, on_battery: null };
         } else if (pendingBattery !== null) {
           patch.bootstrap = { ...patch.bootstrap, on_battery: pendingBattery };
+        } else if (get().bootstrap) {
+          patch.bootstrap = { ...patch.bootstrap, on_battery: get().bootstrap?.on_battery ?? null };
         }
         pendingBattery = null;
         pendingBatteryUnknown = false;
@@ -355,7 +384,10 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       }
       if (initProfilesSeq === profilesSeq) {
         if (fastResults[2].status === 'fulfilled') patch.presets = fastResults[2].value;
-        if (fastResults[3].status === 'fulfilled') patch.cloudProfiles = fastResults[3].value;
+        if (fastResults[3].status === 'fulfilled') {
+          patch.cloudProfiles = fastResults[3].value;
+          patch.cloudLoadedFlag = true;
+        }
         if (fastResults[4].status === 'fulfilled') patch.externalProfiles = fastResults[4].value;
         if (
           fastResults[2].status === 'fulfilled' &&
@@ -382,12 +414,13 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       set((state) => {
         const merged = [...state.pendingAutoImportPaths];
         const add = (p: string | null | undefined) => {
-          if (p && !merged.includes(p)) merged.push(p);
+          // Per-path merge: skip only paths already seen live (they were
+          // enqueued by the live handler); distinct bootstrap volumes
+          // arriving during frontend init must not be discarded wholesale.
+          if (p && !liveAutoImportSeenPaths.has(p) && !merged.includes(p)) merged.push(p);
         };
-        if (!liveAutoImportSeen) {
-          add(initialVol);
-          for (const p of bootstrapPending) add(p);
-        }
+        add(initialVol);
+        for (const p of bootstrapPending) add(p);
         return { ...patch, pendingAutoImportPaths: merged };
       });
 
@@ -432,28 +465,37 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       api.listImportPresets(),
     ]);
     if (seq !== profilesSeq) return null;
-    const allFailed =
-      cloudRes.status === 'rejected' &&
-      extRes.status === 'rejected' &&
-      presetRes.status === 'rejected';
-    if (allFailed) {
-      notifyError(new Error('Failed to load profiles'), 'Refresh failed');
-      return null;
-    }
-    // Per-slice failures must surface distinctly: a stale list after a
-    // save/delete (success already toasted) otherwise never self-heals.
+    // Per-slice failures must surface distinctly (with their real reasons):
+    // a stale list after a save/delete (success already toasted) otherwise
+    // never self-heals, and the all-failed path must not discard them
+    // behind one synthetic message.
     const sliceNames: Array<[string, PromiseSettledResult<unknown>]> = [
       ['cloud profiles', cloudRes],
       ['external profiles', extRes],
       ['presets', presetRes],
     ];
+    const allFailed =
+      cloudRes.status === 'rejected' &&
+      extRes.status === 'rejected' &&
+      presetRes.status === 'rejected';
+    if (allFailed) {
+      for (const [name, res] of sliceNames) {
+        if (res.status === 'rejected') {
+          notifyError(res.reason, `Failed to load ${name}`);
+        }
+      }
+      return null;
+    }
     for (const [name, res] of sliceNames) {
       if (res.status === 'rejected') {
         notifyError(res.reason, `Failed to load ${name}`);
       }
     }
     const patch: Partial<SyncStore> = {};
-    if (cloudRes.status === 'fulfilled') patch.cloudProfiles = cloudRes.value;
+    if (cloudRes.status === 'fulfilled') {
+      patch.cloudProfiles = cloudRes.value;
+      patch.cloudLoadedFlag = true;
+    }
     if (extRes.status === 'fulfilled') patch.externalProfiles = extRes.value;
     if (presetRes.status === 'fulfilled') patch.presets = presetRes.value;
     if (
@@ -494,8 +536,13 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
           orphanRunningIds = new Set(
             wide.filter((j) => j.status === 'running').map((j) => j.id),
           );
-          orphanWindowComplete = true;
+          // A 500-row wide window may itself be truncated: only a short
+          // window proves orphanhood.
+          orphanWindowComplete = wide.length < 500;
         } catch {
+          // A superseding refresh may have started while the wide fetch
+          // failed: never apply this stale response's effects.
+          if (seq !== jobsSeq) return false;
           // Keep the 100-row window; orphan pruning stays disabled this round.
         }
       }

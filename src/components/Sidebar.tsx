@@ -28,6 +28,7 @@ export const Sidebar: React.FC = () => {
   const activeNav = useSyncStore((s) => s.activeNav);
   const setActiveNav = useSyncStore((s) => s.setActiveNav);
   const volumes = useSyncStore((s) => s.volumes);
+  const volumesLoadedFlag = useSyncStore((s) => s.volumesLoadedFlag);
   const cloudProfiles = useSyncStore((s) => s.cloudProfiles);
   const hasActiveJob = useSyncStore((s) => s.activeProgress !== null);
   const tools = useSyncStore((s) => s.tools);
@@ -119,11 +120,13 @@ export const Sidebar: React.FC = () => {
           <div className="resource-row">
             <span>SD Cards</span>
             <span>
-              {sdReady > 0
-                ? `${sdReady} ready${sdCount > sdReady ? ` · ${sdCount - sdReady} read-only` : ''}`
-                : sdCount > 0
-                  ? `${sdCount} (read-only)`
-                  : 'None'}
+              {isTauri() && !volumesLoadedFlag
+                ? 'Checking…'
+                : sdReady > 0
+                  ? `${sdReady} ready${sdCount > sdReady ? ` · ${sdCount - sdReady} read-only` : ''}`
+                  : sdCount > 0
+                    ? `${sdCount} (read-only)`
+                    : 'None'}
             </span>
           </div>
           <div className="resource-row">

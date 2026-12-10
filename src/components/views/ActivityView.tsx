@@ -57,6 +57,14 @@ export const ActivityView: React.FC = () => {
 
   const [filter, setFilter] = useState<'all' | 'pipeline' | 'geotag' | 'cloud' | 'external'>('all');
   const [refreshing, setRefreshing] = useState(false);
+  // 60s tick so relative ages ("5m ago") advance in a long-lived session.
+  const [, setAgeTick] = useState(0);
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      if (!document.hidden) setAgeTick((n) => n + 1);
+    }, 60_000);
+    return () => window.clearInterval(t);
+  }, []);
   const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(new Set());
 
   const handleRefresh = async () => {
@@ -142,7 +150,7 @@ export const ActivityView: React.FC = () => {
               <div className="row-between">
                 <span className="muted tabular">
                   {isIndeterminate
-                    ? 'Checking differences…'
+                    ? 'Working…'
                     : `${prog.files_done} / ${prog.files_total} files${
                         prog.bytes_total > 0
                           ? ` · ${formatBytes(prog.bytes_done)} / ${formatBytes(prog.bytes_total)}`
@@ -201,8 +209,6 @@ export const ActivityView: React.FC = () => {
             return (
               <div
                 key={j.id}
-                role="button"
-                tabIndex={0}
                 data-context-job-id={j.id}
                 data-context-job-title={j.title}
                 className="folder-row"
@@ -211,15 +217,6 @@ export const ActivityView: React.FC = () => {
                   background: inspectorJobId === j.id ? '#2b2b2b' : undefined,
                 }}
                 onClick={() => setInspectorJobId(j.id)}
-                onKeyDown={(e) => {
-                  // Nested buttons (Cancel) handle their own keys: Enter/
-                  // Space on them must not bubble into "open details".
-                  if ((e.target as HTMLElement).closest('button')) return;
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    setInspectorJobId(j.id);
-                  }
-                }}
               >
                 <div className="stack" style={{ gap: 3 }}>
                   <div className="row-wrap">
@@ -254,7 +251,16 @@ export const ActivityView: React.FC = () => {
                     {cancellingIds.has(j.id) ? 'Cancelling…' : 'Cancel'}
                   </button>
                 )}
-                <span className="muted">Details →</span>
+                <button
+                  type="button"
+                  className="button button-quiet"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setInspectorJobId(j.id);
+                  }}
+                >
+                  Details →
+                </button>
               </div>
             );
           })}
@@ -273,10 +279,17 @@ function formatTimestamp(iso: string): string {
 export const JobInspectorDrawer: React.FC = () => {
   const activeNav = useSyncStore((s) => s.activeNav);
   const jobs = useSyncStore((s) => s.jobs);
+  const activeJobs = useSyncStore((s) => s.activeJobs);
   const inspectorJobId = useSyncStore((s) => s.inspectorJobId);
   const setInspectorJobId = useSyncStore((s) => s.setInspectorJobId);
   const [items, setItems] = useState<JobItemRecord[]>([]);
   const [itemsFor, setItemsFor] = useState<string | null>(null);
+  const itemsForRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    itemsForRef.current = itemsFor;
+  }, [itemsFor]);
+  const closeRef = React.useRef<HTMLButtonElement>(null);
+  const panelRef = React.useRef<HTMLDivElement>(null);
   const [itemsError, setItemsError] = useState<string | null>(null);
   const [itemsRetry, setItemsRetry] = useState(0);
   // Snapshot the job record when the inspector opens: the store keeps only
@@ -314,24 +327,40 @@ export const JobInspectorDrawer: React.FC = () => {
       return;
     }
     let cancelled = false;
+    let seq = 0;
+    let pending = false;
     const forId = inspectorJobId;
-    const load = () =>
-      api
+    const load = () => {
+      // Skip ticks while a previous poll is still in flight (overlapping
+      // loads could resolve out of order and resurrect stale rows).
+      if (pending) return;
+      pending = true;
+      const mySeq = ++seq;
+      void api
         .listJobItems(forId, 300)
         .then((res) => {
-          if (!cancelled) {
+          pending = false;
+          if (!cancelled && mySeq === seq) {
             setItems(res);
             setItemsFor(forId);
             setItemsError(null);
           }
         })
         .catch((err) => {
-          if (!cancelled) {
+          pending = false;
+          if (cancelled || mySeq !== seq) return;
+          if (itemsForRef.current === forId) {
+            // Retain last-good rows on a transient poll error (the log is
+            // still on screen); an error banner replaces them only when
+            // nothing ever loaded for this job.
+            setItemsError(null);
+          } else {
             setItems([]);
             setItemsFor(forId);
             setItemsError(err instanceof Error ? err.message : String(err));
           }
         });
+    };
     void load();
     // While running, intermediate stage-boundary failure items appear in the
     // DB before finish_job populates counts: poll-refresh the log.
@@ -341,6 +370,7 @@ export const JobInspectorDrawer: React.FC = () => {
     }
     return () => {
       cancelled = true;
+      seq += 1;
       if (interval !== undefined) window.clearInterval(interval);
     };
   }, [inspectorJobId, itemsRetry, selectedJob?.status, selectedJob?.files_done, selectedJob?.files_failed]);
@@ -357,20 +387,44 @@ export const JobInspectorDrawer: React.FC = () => {
     }
   }, [selectedJob?.summary_json]);
 
+  // Focus management mirroring ConfirmDialog: save the previously focused
+  // element, focus Close on open, trap Tab inside the drawer, restore on
+  // cleanup — aria-modal must never let focus escape behind the drawer.
   useEffect(() => {
     if (!isOpen) return;
+    const prevFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const layer = pushEscapeLayer();
+    closeRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
         event.stopPropagation();
         setInspectorJobId(null);
+      } else if (event.key === 'Tab') {
+        const panel = panelRef.current;
+        if (!panel) return;
+        const focusables = Array.from(
+          panel.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) return;
+        event.preventDefault();
+        const idx = focusables.indexOf(document.activeElement as HTMLElement);
+        const nextIdx = event.shiftKey
+          ? idx <= 0
+            ? focusables.length - 1
+            : idx - 1
+          : (idx + 1) % focusables.length;
+        focusables[nextIdx]?.focus();
       }
     };
     document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('keydown', onKey, true);
       popEscapeLayer(layer);
+      prevFocused?.focus();
     };
   }, [isOpen, setInspectorJobId]);
 
@@ -383,6 +437,7 @@ export const JobInspectorDrawer: React.FC = () => {
       onClick={() => setInspectorJobId(null)}
     >
       <div
+        ref={panelRef}
         className="panel run-details-modal"
         role="dialog"
         aria-modal="true"
@@ -392,6 +447,7 @@ export const JobInspectorDrawer: React.FC = () => {
         <div className="run-details-header">
           <span>Run Details</span>
           <button
+            ref={closeRef}
             type="button"
             className="icon-button"
             aria-label="Close run details"
@@ -423,13 +479,24 @@ export const JobInspectorDrawer: React.FC = () => {
             {selectedJob.finished_at && (
               <div>Finished: {formatTimestamp(selectedJob.finished_at)}</div>
             )}
-            <div>
-              Files: {selectedJob.files_done} done / {selectedJob.files_skipped} skipped /{' '}
-              {selectedJob.files_failed} failed
-            </div>
-            {selectedJob.bytes_done > 0 && (
-              <div>Transferred: {formatBytes(selectedJob.bytes_done)}</div>
-            )}
+            {(() => {
+              // While running, DB counts are finish-time only (zeros): merge
+              // live progress and suppress DB skipped/failed (not yet final).
+              const liveProg =
+                selectedJob.status === 'running' ? activeJobs[selectedJob.id] : undefined;
+              const dispDone = liveProg?.files_done ?? selectedJob.files_done;
+              const dispBytes = liveProg?.bytes_done ?? selectedJob.bytes_done;
+              return (
+                <>
+                  <div>
+                    {selectedJob.status === 'running'
+                      ? `Files: ${dispDone} done (in progress)`
+                      : `Files: ${selectedJob.files_done} done / ${selectedJob.files_skipped} skipped / ${selectedJob.files_failed} failed`}
+                  </div>
+                  {dispBytes > 0 && <div>Transferred: {formatBytes(dispBytes)}</div>}
+                </>
+              );
+            })()}
           </div>
           {selectedJob.error_message && (
             <div className="error-banner" style={{ marginBottom: 0 }}>

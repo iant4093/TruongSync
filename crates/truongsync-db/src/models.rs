@@ -15,16 +15,34 @@ pub enum RelSegKind {
     Parent,
 }
 
-pub fn classify_rel_segment(seg: &str) -> RelSegKind {
+/// Borrowed DOS segment classification: the `Normal` payload is a slice of
+/// the input (trailing dots/spaces trimmed), so hot paths normalize whole
+/// trees without allocating per segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelSegKindRef<'a> {
+    Normal(&'a str),
+    Current,
+    Parent,
+}
+
+pub fn classify_rel_segment_ref(seg: &str) -> RelSegKindRef<'_> {
     let t = seg.trim_end_matches(' ');
     if t == ".." {
-        return RelSegKind::Parent;
+        return RelSegKindRef::Parent;
     }
     let v = seg.trim_end_matches(['.', ' ']);
     if v.is_empty() {
-        RelSegKind::Current
+        RelSegKindRef::Current
     } else {
-        RelSegKind::Normal(v.to_string())
+        RelSegKindRef::Normal(v)
+    }
+}
+
+pub fn classify_rel_segment(seg: &str) -> RelSegKind {
+    match classify_rel_segment_ref(seg) {
+        RelSegKindRef::Parent => RelSegKind::Parent,
+        RelSegKindRef::Current => RelSegKind::Current,
+        RelSegKindRef::Normal(v) => RelSegKind::Normal(v.to_string()),
     }
 }
 
@@ -44,10 +62,10 @@ pub fn normalize_rel_path(path: &str) -> String {
     };
     joined
         .split('/')
-        .filter_map(|seg| match classify_rel_segment(seg) {
-            RelSegKind::Current => None,
-            RelSegKind::Parent => Some("..".to_string()),
-            RelSegKind::Normal(v) => Some(v),
+        .filter_map(|seg| match classify_rel_segment_ref(seg) {
+            RelSegKindRef::Current => None,
+            RelSegKindRef::Parent => Some(".."),
+            RelSegKindRef::Normal(v) => Some(v),
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -148,70 +166,180 @@ fn wildcard_match_lower(p: &[char], t: &[char]) -> bool {
     pi == p.len()
 }
 
-/// Returns `true` if `path` (normalized relative path OR single folder/file name) matches any
-/// user-configured backup exclusion pattern (case-insensitive glob on any segment or full path).
-pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
-    if patterns.is_empty() {
-        return false;
-    }
-    let norm = normalize_rel_path(path);
-    if norm.is_empty() {
-        return false;
-    }
-    // Slash matching runs on DOS-canonical forms (normalize_rel_path now
-    // canonicalizes trailing dots/spaces per segment on BOTH sides) with a
-    // raw fallback, so `2026/Private.` matches `2026/Private/x.jpg`
-    // wherever the tree was created. Lowercasing happens once per
-    // pattern/path; prefix probes reuse the lowered slices.
-    fn slash_matches(pat: &str, norm: &str) -> bool {
-        let pat_chars: Vec<char> = pat.to_lowercase().chars().collect();
-        let norm_chars: Vec<char> = norm.to_lowercase().chars().collect();
-        if wildcard_match_lower(&pat_chars, &norm_chars) {
-            return true;
+/// Segment-normalizes an exclusion pattern like a path, EXCEPT that DOS
+/// trailing dot/space stripping applies to literal segments only. A
+/// wildcard segment keeps its trailing run verbatim: `Exports/*.` must
+/// match dot-ending names only (raw fallback), never widen to `Exports/*`
+/// and exclude every file in the folder. Borrowed classification keeps
+/// this allocation-light.
+fn normalize_pattern_path(pat: &str) -> String {
+    let joined = pat.replace('\\', "/");
+    let joined = if joined.is_ascii() {
+        joined
+    } else {
+        joined.nfc().collect::<String>()
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        if seg.is_empty() {
+            continue;
         }
-        // Slash patterns also exclude everything under a matched ancestor
-        // dir (e.g. `2026/Private` excludes `2026/Private/IMG.jpg`).
-        let mut prefix: Vec<char> = Vec::new();
-        for seg in norm.split('/') {
-            if !prefix.is_empty() && wildcard_match_lower(&pat_chars, &prefix) {
+        if seg.contains('*') || seg.contains('?') {
+            parts.push(seg);
+            continue;
+        }
+        match classify_rel_segment_ref(seg) {
+            RelSegKindRef::Current => {}
+            RelSegKindRef::Parent => parts.push(".."),
+            RelSegKindRef::Normal(v) => parts.push(v),
+        }
+    }
+    parts.join("/")
+}
+
+/// One exclusion pattern lowered once: canonical (literal-DOS-normalized)
+/// form, raw form, and both pre-lowered char slices.
+#[derive(Debug, Clone)]
+struct CompiledExcludePattern {
+    pat: String,
+    pat_chars: Vec<char>,
+    pat_raw: String,
+    pat_raw_chars: Vec<char>,
+}
+
+/// Exclusion patterns compiled once per scan (normalization + lowering
+/// happen here, not per file). `matches_exclude_patterns` remains as the
+/// compile-per-call convenience wrapper for one-off checks.
+#[derive(Debug, Clone)]
+pub struct CompiledExcludePatterns {
+    patterns: Vec<CompiledExcludePattern>,
+}
+
+impl CompiledExcludePatterns {
+    pub fn new(patterns: &[String]) -> Self {
+        let mut compiled = Vec::new();
+        for raw in patterns {
+            let pat_raw: String = raw
+                .trim()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .nfc()
+                .collect();
+            // Segment-normalize like paths (drop empty/`.` segments) so
+            // `./2026/Private`, `2026//Private`, `2026/./Private` match —
+            // without DOS-stripping wildcard trailing runs (see helper).
+            let pat = normalize_pattern_path(&pat_raw);
+            if pat.is_empty() {
+                continue;
+            }
+            compiled.push(CompiledExcludePattern {
+                pat_chars: pat.to_lowercase().chars().collect(),
+                pat_raw_chars: pat_raw.to_lowercase().chars().collect(),
+                pat,
+                pat_raw,
+            });
+        }
+        Self { patterns: compiled }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    /// Returns `true` if `path` (normalized relative path OR single
+    /// folder/file name) matches any compiled pattern.
+    pub fn matches_path(&self, path: &str) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let norm = normalize_rel_path(path);
+        if norm.is_empty() {
+            return false;
+        }
+        // Lowercase the path once; segment ranges and ancestor-prefix ends
+        // are char-index slices into that single lowered buffer, reused by
+        // every pattern instead of re-lowering per probe.
+        struct LoweredPath {
+            chars: Vec<char>,
+            seg_ranges: Vec<(usize, usize)>,
+            prefix_ends: Vec<usize>,
+        }
+        fn lower_path(s: &str) -> LoweredPath {
+            let chars: Vec<char> = s.to_lowercase().chars().collect();
+            let mut seg_ranges = Vec::new();
+            let mut prefix_ends = Vec::new();
+            let mut start = 0usize;
+            for seg in s.split('/') {
+                let end = start + seg.to_lowercase().chars().count();
+                seg_ranges.push((start, end));
+                prefix_ends.push(end);
+                start = end + 1;
+            }
+            LoweredPath {
+                chars,
+                seg_ranges,
+                prefix_ends,
+            }
+        }
+        fn slash_matches(pat_chars: &[char], lowered: &LoweredPath) -> bool {
+            if wildcard_match_lower(pat_chars, &lowered.chars) {
                 return true;
             }
-            if !prefix.is_empty() {
-                prefix.push('/');
+            // Slash patterns also exclude everything under a matched
+            // ancestor dir (e.g. `2026/Private` excludes
+            // `2026/Private/IMG.jpg`); the full path was probed above.
+            let ancestors = lowered.prefix_ends.len().saturating_sub(1);
+            lowered.prefix_ends[..ancestors]
+                .iter()
+                .any(|&end| wildcard_match_lower(pat_chars, &lowered.chars[..end]))
+        }
+        let norm_lowered = lower_path(&norm);
+        let norm_raw = path.replace('\\', "/");
+        let mut raw_lowered: Option<LoweredPath> = None;
+        for compiled in &self.patterns {
+            let pat = compiled.pat.as_str();
+            if pat.contains('/') {
+                // Canonical match (`2026/Private.` matching
+                // `2026/Private/x.jpg` wherever the tree was created),
+                // with a raw fallback preserving trailing dots/spaces.
+                if slash_matches(&compiled.pat_chars, &norm_lowered) {
+                    return true;
+                }
+                if compiled.pat_raw.contains('/') && (compiled.pat_raw != pat || norm_raw != norm) {
+                    let lowered = raw_lowered.get_or_insert_with(|| lower_path(&norm_raw));
+                    if slash_matches(&compiled.pat_raw_chars, lowered) {
+                        return true;
+                    }
+                }
+            } else {
+                // Single-segment patterns match any segment. Normalized
+                // segments are already DOS-trimmed, so a second probe
+                // against a re-trimmed segment was redundant; the raw
+                // probe below only preserves literal trailing runs
+                // (e.g. `*.` matching `file.` but not `file`).
+                if norm_lowered.seg_ranges.iter().any(|&(s, e)| {
+                    wildcard_match_lower(&compiled.pat_chars, &norm_lowered.chars[s..e])
+                }) {
+                    return true;
+                }
+                if norm_raw != norm {
+                    let lowered = raw_lowered.get_or_insert_with(|| lower_path(&norm_raw));
+                    if lowered.seg_ranges.iter().any(|&(s, e)| {
+                        wildcard_match_lower(&compiled.pat_raw_chars, &lowered.chars[s..e])
+                    }) {
+                        return true;
+                    }
+                }
             }
-            prefix.extend(seg.to_lowercase().chars());
         }
         false
     }
-    let norm_raw = path.replace('\\', "/");
-    for raw in patterns {
-        let pat_owned = raw.trim().replace('\\', "/");
-        let pat_owned: String = pat_owned.trim_matches('/').nfc().collect();
-        let pat_raw = pat_owned.clone();
-        // Segment-normalize like paths (drop empty/`.` segments) so
-        // `./2026/Private`, `2026//Private`, `2026/./Private` match.
-        let pat_owned = normalize_rel_path(&pat_owned);
-        let pat = pat_owned.as_str();
-        if pat.is_empty() {
-            continue;
-        }
-        if pat.contains('/') {
-            if slash_matches(pat, &norm) {
-                return true;
-            }
-            if pat_raw.contains('/')
-                && (pat_raw != pat || norm_raw != norm)
-                && slash_matches(pat_raw.trim_matches('/'), &norm_raw)
-            {
-                return true;
-            }
-        } else if norm.split('/').any(|seg| {
-            wildcard_match_ci(pat, seg) || wildcard_match_ci(pat, seg.trim_end_matches(['.', ' ']))
-        }) {
-            return true;
-        }
-    }
-    false
+}
+
+/// Returns `true` if `path` (normalized relative path OR single folder/file name) matches any
+/// user-configured backup exclusion pattern (case-insensitive glob on any segment or full path).
+pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
+    CompiledExcludePatterns::new(patterns).matches_path(path)
 }
 
 /// Application storage locations (SQLite DB, managed rclone config, logs).
@@ -305,6 +433,37 @@ fn default_transfer_mode_copy() -> String {
     "copy".to_string()
 }
 
+/// True when a date pattern renders nothing but whitespace, mirroring the
+/// ingest renderer (`format_date_pattern`): matched `'...'` spans render
+/// their literal content (non-whitespace content counts), token letters
+/// render digits/month names, and an unmatched `'` falls through as a
+/// literal apostrophe followed by normally-rendered text — so any
+/// non-whitespace char outside a matched span (or inside one) makes the
+/// format non-blank. Only whitespace output (or no output) is empty.
+fn date_format_renders_empty(pattern: &str) -> bool {
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        if let Some(after_quote) = rest.strip_prefix('\'') {
+            if let Some(end) = after_quote.find('\'') {
+                if after_quote[..end].chars().any(|c| !c.is_whitespace()) {
+                    return false;
+                }
+                rest = &after_quote[end + 1..];
+                continue;
+            }
+            // Unmatched quote: the renderer emits the apostrophe itself
+            // (a non-whitespace char) and continues after it.
+            return false;
+        }
+        let ch = rest.chars().next().unwrap();
+        if !ch.is_whitespace() {
+            return false;
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    true
+}
+
 impl AppSettings {
     /// Normalizes values that must never fall through to unsafe behavior when
     /// settings JSON is corrupt, hand-edited, or version-skewed:
@@ -369,33 +528,19 @@ impl AppSettings {
             } else {
                 self.folder_template = self.folder_template.trim().to_string();
             }
-            let date_renders_empty = {
-                // Strip single-quoted literal spans; empty remainder = blank.
-                let mut rest = String::new();
-                let mut chars = self.date_format.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '\'' {
-                        for c2 in chars.by_ref() {
-                            if c2 == '\'' {
-                                break;
-                            }
-                        }
-                    } else {
-                        rest.push(c);
-                    }
-                }
-                rest.trim().is_empty()
-            };
+            let date_renders_empty = date_format_renders_empty(&self.date_format);
             if date_renders_empty {
                 self.date_format = defaults.date_format;
             } else {
                 self.date_format = self.date_format.trim().to_string();
             }
+            // Functional blank = every char is `.`/`/`\`/whitespace (such a
+            // name sanitizes away to nothing and co-mingles the type
+            // folders). A name with any other char — even one containing
+            // a separator like `R/AW` — is a real distinct folder name.
             let type_folder_blank = |v: &str| -> bool {
-                v.trim().is_empty()
-                    || v.contains('/')
-                    || v.contains('\\')
-                    || v.trim().trim_matches(['.', ' ', '/', '\\']).is_empty()
+                v.chars()
+                    .all(|c| c == '.' || c == '/' || c == '\\' || c.is_whitespace())
             };
             if type_folder_blank(&self.raw_folder_name) {
                 self.raw_folder_name = defaults.raw_folder_name;
@@ -669,36 +814,41 @@ pub fn relative_normalized(root: &Path, full_path: &Path) -> Option<String> {
     if root.as_os_str().is_empty() {
         return None;
     }
-    // A relative result escaping via `..` is NOT containment. Structural
-    // DOS segments are rejected too: parent forms (any dots/spaces-only
-    // spelling canonicalizing to `..`) and drive-prefixed segments
-    // ("C:...") can never be legitimate relative sync keys.
-    let checked = |rel: String| -> Option<String> {
-        for seg in rel.split('/') {
-            if seg.is_empty() {
+    // Validate the RAW segments BEFORE normalization in every branch:
+    // `normalize_rel_path` drops Current segments and DOS-trims trailing
+    // dots/spaces, so checking its output could never see (and silently
+    // flattened) a structural segment — `"..."`, `"  "`, or `".. ."`
+    // would collapse into a colliding key. Raw Parent forms and
+    // drive-prefixed segments ("C:...") are rejected, as are non-trivial
+    // Current forms (dots/spaces-only spellings other than plain `.`);
+    // empty segments and plain `.` are exempt (canonical no-ops). A
+    // relative result escaping via `..` is NOT containment.
+    let checked = |raw_rel: &str| -> Option<String> {
+        for seg in raw_rel.replace('\\', "/").split('/') {
+            if seg.is_empty() || seg == "." {
                 continue;
             }
-            match classify_rel_segment(seg) {
-                RelSegKind::Parent => return None,
-                RelSegKind::Current => return None,
-                RelSegKind::Normal(_) => {}
+            match classify_rel_segment_ref(seg) {
+                RelSegKindRef::Parent => return None,
+                RelSegKindRef::Current => return None,
+                RelSegKindRef::Normal(_) => {}
             }
             let b = seg.as_bytes();
             if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
                 return None;
             }
         }
-        Some(rel)
+        Some(normalize_rel_path(raw_rel))
     };
     if let Ok(rel) = full_path.strip_prefix(root) {
-        return checked(normalize_rel_path(&rel.to_string_lossy()));
+        return checked(&rel.to_string_lossy());
     }
     if let (Ok(c_root), Ok(c_full)) = (
         std::fs::canonicalize(root),
         std::fs::canonicalize(full_path),
     ) {
         if let Ok(rel) = c_full.strip_prefix(&c_root) {
-            return checked(normalize_rel_path(&rel.to_string_lossy()));
+            return checked(&rel.to_string_lossy());
         }
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -719,7 +869,7 @@ pub fn relative_normalized(root: &Path, full_path: &Path) -> Option<String> {
             && f.as_bytes().get(r_trim.len()) == Some(&b'/')
             && f.as_bytes()[..r_trim.len()].eq_ignore_ascii_case(r_trim.as_bytes())
         {
-            return checked(normalize_rel_path(&f[r_trim.len() + 1..]));
+            return checked(&f[r_trim.len() + 1..]);
         }
     }
     None
@@ -772,5 +922,163 @@ mod tests {
         assert!(matches_exclude_patterns("LR Catalogs/anything.db", &custom));
         assert!(matches_exclude_patterns("Exports/temp.tmp", &custom));
         assert!(!matches_exclude_patterns("Exports/final.jpg", &custom));
+    }
+
+    #[test]
+    fn exclude_pattern_wildcard_trailing_dots_not_over_widened() {
+        // `Exports/*.` must only match dot-ending names; DOS-stripping the
+        // wildcard segment would widen it to `Exports/*` (everything).
+        let dot = vec!["Exports/*.".to_string()];
+        assert!(!matches_exclude_patterns("Exports/final.jpg", &dot));
+        assert!(!matches_exclude_patterns("Exports/final", &dot));
+        assert!(matches_exclude_patterns("Exports/file.", &dot));
+        // Literal segments still DOS-canonicalize on both sides.
+        let lit = vec!["2026/Private.".to_string()];
+        assert!(matches_exclude_patterns("2026/Private/x.jpg", &lit));
+        let lit2 = vec!["2026/Private".to_string()];
+        assert!(matches_exclude_patterns("2026/Private./x.jpg", &lit2));
+        // Internal wildcard trailing space is preserved (raw match), and
+        // does not match the trimmed spelling.
+        let space = vec!["Exports/* /file.jpg".to_string()];
+        assert!(matches_exclude_patterns(
+            "Exports/anything /file.jpg",
+            &space
+        ));
+        assert!(!matches_exclude_patterns(
+            "Exports/anything/file.jpg",
+            &space
+        ));
+        // Single-segment wildcard trailing dot.
+        let single = vec!["*.".to_string()];
+        assert!(!matches_exclude_patterns("file", &single));
+        assert!(matches_exclude_patterns("file.", &single));
+        // Compiled-once API agrees with the wrapper.
+        let compiled = CompiledExcludePatterns::new(&dot);
+        assert!(!compiled.is_empty());
+        assert!(!compiled.matches_path("Exports/final.jpg"));
+        assert!(compiled.matches_path("Exports/file."));
+        assert!(CompiledExcludePatterns::new(&[]).is_empty());
+    }
+
+    #[test]
+    fn relative_normalized_rejects_raw_structural_segments() {
+        let root = Path::new("/root");
+        // Plain `.` and empty segments are exempt no-ops.
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/./a/b.jpg")).as_deref(),
+            Some("a/b.jpg")
+        );
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/a//b.jpg")).as_deref(),
+            Some("a/b.jpg")
+        );
+        // Non-trivial Current forms must NOT silently flatten away.
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/.../a.jpg")),
+            None
+        );
+        assert_eq!(relative_normalized(root, Path::new("/root/  /a.jpg")), None);
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/.. ./a.jpg")),
+            None
+        );
+        assert_eq!(relative_normalized(root, Path::new("/root/. /a.jpg")), None);
+        // Parent escapes rejected (raw, any spelling).
+        assert_eq!(relative_normalized(root, Path::new("/root/../a.jpg")), None);
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/a/../../a.jpg")),
+            None
+        );
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/.. /a.jpg")),
+            None
+        );
+        // Drive-prefixed segment rejected.
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/C:/evil.jpg")),
+            None
+        );
+        // DOS-trailing-dot Normal segments still canonicalize (by design),
+        // and dotfiles are ordinary names.
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/Photos./a.jpg")).as_deref(),
+            Some("Photos/a.jpg")
+        );
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/.hidden/a.jpg")).as_deref(),
+            Some(".hidden/a.jpg")
+        );
+        assert_eq!(
+            relative_normalized(root, Path::new("/root/..hidden/a.jpg")).as_deref(),
+            Some("..hidden/a.jpg")
+        );
+    }
+
+    #[test]
+    fn classify_borrowed_matches_allocating() {
+        assert_eq!(classify_rel_segment_ref(".."), RelSegKindRef::Parent);
+        assert_eq!(classify_rel_segment_ref(".. "), RelSegKindRef::Parent);
+        assert_eq!(classify_rel_segment_ref("..."), RelSegKindRef::Current);
+        assert_eq!(classify_rel_segment_ref(" . "), RelSegKindRef::Current);
+        assert_eq!(
+            classify_rel_segment_ref("Photos. "),
+            RelSegKindRef::Normal("Photos")
+        );
+        assert_eq!(
+            classify_rel_segment("Photos."),
+            RelSegKind::Normal("Photos".into())
+        );
+    }
+
+    #[test]
+    fn sanitized_date_format_mirrors_renderer_quoted_literals() {
+        let keep = |df: &str| {
+            AppSettings {
+                date_format: df.to_string(),
+                ..Default::default()
+            }
+            .sanitized()
+            .date_format
+        };
+        // Quoted non-whitespace literal renders content: not blank.
+        assert_eq!(keep("'Shoot'"), "'Shoot'");
+        assert_eq!(keep("'hello'"), "'hello'");
+        assert_eq!(keep(" 'a b' "), "'a b'");
+        // Unmatched quote renders the apostrophe + following text.
+        assert_eq!(keep("'hello"), "'hello");
+        assert_eq!(keep("'"), "'");
+        assert_eq!(keep("''M"), "''M");
+        assert_eq!(keep("M-dd"), "M-dd");
+        // Whitespace-only renders (quoted or not) restore the default.
+        let default = AppSettings::default().date_format;
+        assert_eq!(keep("' '"), default);
+        assert_eq!(keep("''"), default);
+        assert_eq!(keep("   "), default);
+        assert_eq!(keep("'  '  "), default);
+        assert_eq!(keep(""), default);
+    }
+
+    #[test]
+    fn sanitized_type_folder_functional_blank() {
+        let keep = |v: &str| {
+            AppSettings {
+                raw_folder_name: v.to_string(),
+                ..Default::default()
+            }
+            .sanitized()
+            .raw_folder_name
+        };
+        let default = AppSettings::default().raw_folder_name;
+        // Every char ./\ or whitespace (incl. empty) is functional blank.
+        assert_eq!(keep(""), default);
+        assert_eq!(keep("..."), default);
+        assert_eq!(keep("./."), default);
+        assert_eq!(keep(" . / \\ "), default);
+        assert_eq!(keep(".."), default);
+        // Any other char makes it a real name, separator included.
+        assert_eq!(keep("RAW"), "RAW");
+        assert_eq!(keep("R/AW"), "R/AW");
+        assert_eq!(keep("R\\AW"), "R\\AW");
+        assert_eq!(keep(" RAW "), "RAW");
     }
 }

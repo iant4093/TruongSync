@@ -341,42 +341,113 @@ fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
     trimmed.parse::<FixedOffset>().ok()
 }
 
+/// True when the first 12 bytes are an ISO-BMFF `ftyp` box whose major
+/// brand is `crx ` (Canon CR3 container), regardless of file extension.
+fn has_crx_ftyp_header(header: &[u8]) -> bool {
+    header.len() >= 12 && &header[4..8] == b"ftyp" && &header[8..12] == b"crx "
+}
+
+fn is_cr3_content(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    f.read_exact(&mut header).is_ok() && has_crx_ftyp_header(&header)
+}
+
+/// CR3 candidate gate: canonical extension OR `crx ` ftyp content sniff, so
+/// renamed (non-symlink) CR3 copies keep their CMT4 protection.
+fn is_cr3_candidate(path: &Path) -> bool {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
+        || is_cr3_content(path)
+}
+
+/// Bounded XMP probe cap (first 1 MiB): XMP GPS is invisible to the EXIF
+/// decoder, so `overwrite_existing = false` must still see it.
+const XMP_PROBE_MAX_BYTES: u64 = 1024 * 1024;
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// XMP-only GPS counts as existing only when BOTH pair members are present.
+fn xmp_gps_pair_present(bytes: &[u8]) -> bool {
+    contains_subslice(bytes, b"GPSLatitude") && contains_subslice(bytes, b"GPSLongitude")
+}
+
+fn xmp_has_gps(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if f.by_ref()
+        .take(XMP_PROBE_MAX_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    xmp_gps_pair_present(&buf)
+}
+
+/// GPS-presence fallback when EXIF decoding found none: CR3 CMT4 box (for
+/// CR3 candidates) or a bounded XMP GPS pair probe.
+fn gps_fallback(path: &Path, is_cr3_candidate: bool) -> bool {
+    (is_cr3_candidate && cr3_has_gps_box(path)) || xmp_has_gps(path)
+}
+
+/// DMS→degrees for GPS components: ≥2 components (seconds optional/absent
+/// in some writers), absolute values (sign lives in the Ref tag; SRATIONAL
+/// writers may store signed components regardless).
+fn dms_to_degrees(parts: &[f64]) -> Option<f64> {
+    if parts.len() < 2 {
+        return None;
+    }
+    let d = parts[0].abs();
+    let m = parts[1].abs();
+    let s = parts.get(2).copied().unwrap_or(0.0).abs();
+    let total = d + m / 60.0 + s / 3600.0;
+    total.is_finite().then_some(total)
+}
+
 fn read_photo_exif_time_and_gps(
     path: &Path,
     parser: &mut MediaParser,
 ) -> (Option<DateTime<Utc>>, bool) {
     // Gate on the CANONICAL path's extension (falling back to the given
-    // path): symlinked/renamed CR3 content under a .jpg name must keep its
-    // already-tagged CMT4 protection, mirroring the write path's
-    // canonicalization.
-    let is_cr3 = {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        canon
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
-    };
+    // path) plus `crx ` content sniff: symlinked/renamed CR3 content under
+    // a .jpg name must keep its already-tagged CMT4 protection, mirroring
+    // the write path's canonicalization.
+    let is_cr3_candidate = is_cr3_candidate(path);
 
     let Ok(ms) = MediaSource::open(path) else {
-        return (None, is_cr3 && cr3_has_gps_box(path));
+        return (None, gps_fallback(path, is_cr3_candidate));
     };
     let Ok(iter) = parser.parse_exif(ms) else {
-        return (None, is_cr3 && cr3_has_gps_box(path));
+        return (None, gps_fallback(path, is_cr3_candidate));
     };
     let exif: Exif = iter.into();
 
     // Presence alone is not a fix: nom-exif yields placeholder/default
     // entries for missing tags. Decode rationals + validate refs/ranges.
     let decode_coord = |tag: ExifTag| -> Option<f64> {
-        match exif.get(tag) {
-            Some(EntryValue::URationalArray(parts)) if parts.len() >= 3 => {
-                let d = parts[0].to_f64()?;
-                let m = parts[1].to_f64()?;
-                let s = parts[2].to_f64()?;
-                let total = d + m / 60.0 + s / 3600.0;
-                total.is_finite().then_some(total)
+        // Accept SRATIONAL (signed) arrays as well as URATIONAL, and
+        // 2-component arrays (degrees + fractional minutes, no seconds).
+        // Components decode positionally: a zero denominator anywhere
+        // rejects the coord instead of shifting the rest.
+        let parts: Option<Vec<f64>> = match exif.get(tag) {
+            Some(EntryValue::URationalArray(parts)) if parts.len() >= 2 => {
+                parts.iter().map(|r| r.to_f64()).collect()
+            }
+            Some(EntryValue::IRationalArray(parts)) if parts.len() >= 2 => {
+                parts.iter().map(|r| r.to_f64()).collect()
             }
             _ => None,
-        }
+        };
+        parts.and_then(|p| dms_to_degrees(&p))
     };
     let ref_char = |tag: ExifTag| -> Option<char> {
         match exif.get(tag) {
@@ -395,8 +466,8 @@ fn read_photo_exif_time_and_gps(
         // Both-zero is the no-fix placeholder, not a Gulf-of-Guinea fix.
         lat_ok && lon_ok && !(lat == Some(0.0) && lon == Some(0.0))
     };
-    if !has_gps && is_cr3 {
-        has_gps = cr3_has_gps_box(path);
+    if !has_gps {
+        has_gps = gps_fallback(path, is_cr3_candidate);
     }
 
     // Per-tag offsets ONLY (never borrow a sibling tag's offset, which would
@@ -527,13 +598,24 @@ pub fn build_geotag_plan_cancellable(
     let mut warnings: Vec<String> = Vec::new();
     let mut unclassified_count: usize = 0;
     let mut symlink_skip_count: usize = 0;
+    let mut unresolved_count: usize = 0;
+    let mut mac_junk_explicit_count: usize = 0;
     let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut files: Vec<(PathBuf, MediaKind)> = Vec::new();
-    let mut push_unique = |path: PathBuf, kind: MediaKind| {
-        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen_canon.insert(key) {
-            files.push((path, kind));
-        }
+    // Classify + dedup on the CANONICAL path: a symlink's link extension
+    // must never decide kind (video/photo flips, omitted targets) and
+    // first-kind-wins must be deterministic. Canonicalize failure fails
+    // closed (warn + skip), never raw-path keys.
+    let mut push_unique = |path: PathBuf| match std::fs::canonicalize(&path) {
+        Ok(canon) => match classify_extension(&canon, settings) {
+            Some(kind) => {
+                if seen_canon.insert(canon) {
+                    files.push((path, kind));
+                }
+            }
+            None => unclassified_count += 1,
+        },
+        Err(_) => unresolved_count += 1,
     };
     for raw in target_paths {
         if cancel.is_cancelled() {
@@ -541,11 +623,17 @@ pub fn build_geotag_plan_cancellable(
         }
         let p = Path::new(raw);
         if p.is_file() {
-            if !is_mac_metadata_path(raw) {
-                match classify_extension(p, settings) {
-                    Some(k) => push_unique(p.to_path_buf(), k),
-                    None => unclassified_count += 1,
-                }
+            // Explicit files: junk-check the FILE-NAME segment only (a junk
+            // parent segment must not silently drop an explicitly chosen
+            // file), and count/warn the drops instead of swallowing them.
+            let file_name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if is_mac_metadata_path(&file_name) {
+                mac_junk_explicit_count += 1;
+            } else {
+                push_unique(p.to_path_buf());
             }
         } else if p.is_dir() {
             let mut walk_count: u64 = 0;
@@ -566,11 +654,16 @@ pub fn build_geotag_plan_cancellable(
                 {
                     // Nested symlinked FOLDERS (and broken media links) are
                     // never descended with follow_links(false): count them
-                    // so the folder does not look fully scanned.
+                    // so the folder does not look fully scanned. A broken
+                    // link with a non-media LINK name still counts when its
+                    // read_link target names a media extension.
+                    let target_is_media = std::fs::read_link(entry.path())
+                        .is_ok_and(|t| classify_extension(&t, settings).is_some());
                     if entry.depth() > 0
                         && entry.path_is_symlink()
                         && (entry.path().is_dir()
-                            || classify_extension(entry.path(), settings).is_some())
+                            || classify_extension(entry.path(), settings).is_some()
+                            || target_is_media)
                     {
                         symlink_skip_count += 1;
                     }
@@ -581,10 +674,7 @@ pub fn build_geotag_plan_cancellable(
                 if is_mac_metadata_path(&rel) {
                     continue;
                 }
-                match classify_extension(fp, settings) {
-                    Some(k) => push_unique(fp.to_path_buf(), k),
-                    None => unclassified_count += 1,
-                }
+                push_unique(fp.to_path_buf());
             }
         } else {
             warnings.push(format!("target not found or not a file/folder: {raw}"));
@@ -598,6 +688,16 @@ pub fn build_geotag_plan_cancellable(
     if symlink_skip_count > 0 {
         warnings.push(format!(
             "{symlink_skip_count} symlinked folder(s)/file(s) skipped — scan the linked folder directly to include them"
+        ));
+    }
+    if unresolved_count > 0 {
+        warnings.push(format!(
+            "{unresolved_count} file(s) skipped (path could not be resolved for classification)"
+        ));
+    }
+    if mac_junk_explicit_count > 0 {
+        warnings.push(format!(
+            "{mac_junk_explicit_count} explicitly selected file(s) skipped (macOS metadata junk)"
         ));
     }
     if cancel.is_cancelled() {
@@ -858,5 +958,36 @@ mod tests {
             );
             assert!(tiff_ifd_has_lat_lon(&make_tiff(le, false)));
         }
+    }
+
+    #[test]
+    fn dms_accepts_two_components_and_signed_components() {
+        // 2-component (deg + fractional minutes), as SRATIONAL writers emit.
+        assert_eq!(dms_to_degrees(&[45.0, 30.0]), Some(45.5));
+        // Signed components: magnitude only (hemisphere lives in the Ref).
+        assert_eq!(dms_to_degrees(&[-45.0, -30.0, -1800.0]), Some(46.0));
+        assert_eq!(
+            dms_to_degrees(&[51.0, 29.0, 30.0]),
+            Some(51.0 + 29.0 / 60.0 + 30.0 / 3600.0)
+        );
+        // A single component is not a coordinate.
+        assert_eq!(dms_to_degrees(&[45.0]), None);
+        assert_eq!(dms_to_degrees(&[]), None);
+    }
+
+    #[test]
+    fn crx_ftyp_header_detected_and_xmp_pair_requires_both() {
+        assert!(has_crx_ftyp_header(
+            b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x00"
+        ));
+        assert!(!has_crx_ftyp_header(
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00"
+        ));
+        assert!(!has_crx_ftyp_header(b"\xff\xd8\xff\xe1"));
+        assert!(xmp_gps_pair_present(
+            b"<rdf:Description exif:GPSLatitude=\"51,29.1N\" exif:GPSLongitude=\"0,7.4W\"/>"
+        ));
+        assert!(!xmp_gps_pair_present(b"<x exif:GPSLatitude=\"51,29.1N\"/>"));
+        assert!(!xmp_gps_pair_present(b"no gps here"));
     }
 }

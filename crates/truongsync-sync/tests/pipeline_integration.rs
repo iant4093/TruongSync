@@ -53,6 +53,42 @@ fn probe_exiftool_with_retry(override_path: Option<&str>) -> ToolAvailability {
     et
 }
 
+/// Direct ExifTool invocation with `-config ""` isolation (the user's
+/// ~/.exiftool_config must never leak into tests) and a bounded ~30s
+/// wait (spawn/poll/kill) so a wedged tool fails the test instead of
+/// hanging the suite.
+fn run_exiftool_bounded(
+    bin: &str,
+    args: &[&str],
+    target: &std::path::Path,
+) -> std::process::Output {
+    let mut child = std::process::Command::new(bin)
+        .arg("-config")
+        .arg("")
+        .args(args)
+        .arg(target)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn exiftool");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("exiftool exceeded its 30s budget for {target:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => panic!("exiftool poll failed for {target:?}: {e}"),
+        }
+    }
+    child.wait_with_output().expect("collect exiftool output")
+}
+
 fn require_exiftool() -> ToolAvailability {
     // A locally STAGED sidecar is authoritative whenever present (CI or not):
     // resolvers never look in src-tauri/resources, so without this the
@@ -125,16 +161,16 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
         eprintln!("SKIP exiftool-dependent assertions in end_to_end test: ExifTool not available on this host (local run only; CI requires the staged sidecar)");
     }
     if et.available {
-        let status = std::process::Command::new(et.path.as_ref().unwrap())
-            .args([
+        let out = run_exiftool_bounded(
+            et.path.as_ref().unwrap(),
+            &[
                 "-overwrite_original",
                 "-DateTimeOriginal=2026:11:01 10:05:00+00:00",
                 "-OffsetTimeOriginal=+00:00",
-            ])
-            .arg(&jpg_path)
-            .status()
-            .unwrap();
-        assert!(status.success());
+            ],
+            &jpg_path,
+        );
+        assert!(out.status.success());
     }
 
     let scan = scan_media_source(&dir.path().join("SD_CARD"), &settings).unwrap();
@@ -363,11 +399,11 @@ fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
     );
 
     // Read back raw numeric GPSAltitudeRef to prove Below Sea Level (= 1) was written
-    let out = std::process::Command::new(et.path.as_ref().unwrap())
-        .args(["-n", "-s3", "-GPSAltitudeRef", "-GPSAltitude"])
-        .arg(&jpg_path)
-        .output()
-        .unwrap();
+    let out = run_exiftool_bounded(
+        et.path.as_ref().unwrap(),
+        &["-n", "-s3", "-GPSAltitudeRef", "-GPSAltitude"],
+        &jpg_path,
+    );
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout
@@ -480,6 +516,22 @@ fn round2_utf8_paths_corrupt_cr3_gpx_entities_and_remote_validation() {
     assert_eq!(segs.len(), 1);
     assert_eq!(segs[0].points.len(), 2);
     assert_eq!(segs[0].points[0].ele, Some(-85.5));
+    // Exact-instant asserts: fractional-compact offset form and the
+    // unqualified (assumed-UTC) form must both land on the right instant.
+    assert_eq!(
+        segs[0].points[0].time_utc,
+        chrono::DateTime::parse_from_rfc3339("2026-11-01T22:00:00.500+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        "fractional compact-offset timestamp must keep its exact instant"
+    );
+    assert_eq!(
+        segs[0].points[1].time_utc,
+        chrono::DateTime::parse_from_rfc3339("2026-11-01T22:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        "unqualified timestamp must be read as UTC at the exact instant"
+    );
 
     // 4. rclone remote name validation blocks flag injection
     assert!(validate_rclone_remote_name("--config").is_err());
@@ -661,7 +713,19 @@ fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
             let app_bin = std::path::PathBuf::from(
                 "/Applications/TruongSync.app/Contents/Resources/rclone/rclone",
             );
-            app_bin.is_file().then_some(app_bin)
+            // Probe-gated (never is_file-only): a stale/broken app-bundle
+            // binary must skip, not satisfy, the test.
+            if !app_bin.is_file() {
+                return None;
+            }
+            let avail = probe_rclone_retry(&app_bin);
+            avail.available.then(|| {
+                std::path::PathBuf::from(
+                    avail
+                        .path
+                        .unwrap_or_else(|| app_bin.to_string_lossy().into_owned()),
+                )
+            })
         });
         let Some(bin) = found else {
             eprintln!("SKIP rclone cross-path duplicate integration test: rclone not available probed on this host (local run only; CI requires the staged sidecar)");
@@ -809,4 +873,76 @@ fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
         .join("2026/Hikes/New Shoot 12-01/RAW/IMG_0003.CR3")
         .exists());
     assert!(remote_root.join("empty_local.txt").exists());
+}
+
+/// Regression (R5-27#1): files >= 4MiB carried the pass-1 mount-cadence
+/// counter into pass 2, underflowing `read2 - last_mount_check` (panic in
+/// debug / wrong cadence in release). A >4MiB push must copy cleanly with
+/// byte-identical contents.
+#[test]
+fn external_sync_handles_file_over_4mib_without_pass2_underflow() {
+    use truongsync_sync::external::sync_external_roots;
+
+    let dir = tempdir().unwrap();
+    let db = DbHandle::open(&dir.path().join("state.db")).unwrap();
+    let settings = AppSettings::default();
+    let cancel = CancellationToken::new();
+
+    let local_root = dir.path().join("local_lib");
+    let ext_root = dir.path().join("ext_drive/Backup");
+    std::fs::create_dir_all(&local_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+
+    let profile_id = db
+        .upsert_external_profile(&ExternalProfile {
+            id: "".into(),
+            name: "Test SSD".into(),
+            local_root: local_root.to_string_lossy().to_string(),
+            volume_uuid: "UUID-TEST".into(),
+            volume_label: "Test SSD".into(),
+            relative_dest_path: "Backup".into(),
+            direction: "two_way_additive".into(),
+            enabled: true,
+            schedule_mode: "manual".into(),
+            schedule_value: "".into(),
+            schedule_action: "sync".into(),
+            write_marker_file: false,
+            last_sync_at: None,
+            last_verify_at: None,
+            last_status: "never".into(),
+            last_error: None,
+            pending_push_count: 0,
+            pending_pull_count: 0,
+            pending_bytes: 0,
+            stale_after_days: 14,
+        })
+        .unwrap();
+    let profile = db.get_external_profile(&profile_id).unwrap().unwrap();
+
+    // Non-uniform payload just over the 4MiB cadence threshold.
+    let payload: Vec<u8> = (0..(5 * 1024 * 1024 + 123u32))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    std::fs::write(local_root.join("big.raw"), &payload).unwrap();
+
+    let res = sync_external_roots(
+        &profile,
+        &local_root,
+        &ext_root,
+        true,
+        Some(1024 * 1024 * 1024),
+        &db,
+        &settings,
+        false,
+        &cancel,
+        |_, _, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(res.pushed_count, 1);
+    assert_eq!(res.failed_count, 0);
+    assert_eq!(
+        std::fs::read(ext_root.join("big.raw")).unwrap(),
+        payload,
+        "over-4MiB push must land byte-identical"
+    );
 }

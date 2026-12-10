@@ -95,18 +95,24 @@ impl SleepGuard {
                     SimpleReasonString: PWSTR(reason_w.as_mut_ptr()),
                 },
             };
-            let handle = unsafe { PowerCreateRequest(&ctx) }.ok().and_then(|h| {
-                if unsafe { PowerSetRequest(h, PowerRequestSystemRequired) }.is_ok() {
-                    Some(h.0 as isize)
-                } else {
-                    tracing::warn!("PowerSetRequest failed; sleep prevention unavailable");
-                    let _ = unsafe { CloseHandle(h) };
+            // Log exactly once, at the call that actually failed (the old
+            // outer blanket warning misattributed PowerSetRequest failures
+            // as PowerCreateRequest failures).
+            let handle = match unsafe { PowerCreateRequest(&ctx) } {
+                Ok(h) => {
+                    if unsafe { PowerSetRequest(h, PowerRequestSystemRequired) }.is_ok() {
+                        Some(h.0 as isize)
+                    } else {
+                        tracing::warn!("PowerSetRequest failed; sleep prevention unavailable");
+                        let _ = unsafe { CloseHandle(h) };
+                        None
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "PowerCreateRequest failed; sleep prevention unavailable");
                     None
                 }
-            });
-            if handle.is_none() {
-                tracing::warn!("PowerCreateRequest failed; sleep prevention unavailable");
-            }
+            };
             Self { handle }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]

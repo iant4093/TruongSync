@@ -165,7 +165,11 @@ async fn seed_on_connect_deferred(app: &AppHandle, vols: &[DetectedVolume]) -> b
             .iter()
             .filter(|p| p.enabled && p.schedule_mode == "on_connect")
         {
-            if external_profile_match(p, &vols_owned).is_some() {
+            // Candidates NON-EMPTY (not exactly-one): an ambiguous arrival
+            // (≥2 candidates, e.g. real drive + clone stick) must still
+            // seed the deferral — the exactly-one check happens at run
+            // time, and removing the clone later must not lose the run.
+            if !external_profile_candidates(p, &vols_owned).is_empty() {
                 def.insert(p.id.clone());
             }
         }
@@ -255,6 +259,7 @@ pub fn start_volume_watcher(app: AppHandle) {
                 if cur_snap == last_dir_snap
                     && last_full_poll.elapsed() < Duration::from_secs(30)
                     && pending_map.is_none()
+                    && !reseed_pending
                     && !has_recent_unconfirmed
                 {
                     continue;
@@ -278,6 +283,7 @@ pub fn start_volume_watcher(app: AppHandle) {
                 if cur_snap == last_letter_snap
                     && last_full_poll_win.elapsed() < Duration::from_secs(30)
                     && pending_map.is_none()
+                    && !reseed_pending
                 {
                     continue;
                 }
@@ -350,7 +356,7 @@ pub fn start_volume_watcher(app: AppHandle) {
                     })
                     .cloned()
                     .collect();
-                let dcim_newly: Vec<DetectedVolume> = current
+                let mut dcim_newly: Vec<DetectedVolume> = current
                     .iter()
                     .filter(|v| {
                         // Same physical card (label+size unchanged) whose
@@ -415,7 +421,46 @@ pub fn start_volume_watcher(app: AppHandle) {
                     }
                 }
 
+                // Ambiguous arrival (≥2 candidates incl. an arrived volume):
+                // seed the deferral even though no spawn is safe yet —
+                // removing the clone later must still fire the promised run.
+                for vol in &newly_arrived {
+                    let vk = volume_key(vol);
+                    for profile in ext_profiles.iter().filter(|p| {
+                        p.enabled
+                            && p.schedule_mode == "on_connect"
+                            && external_profile_candidates(p, &current).len() >= 2
+                            && external_profile_candidates(p, &current)
+                                .iter()
+                                .any(|c| volume_key(c) == vk)
+                    }) {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            st.deferred_on_connect.lock().insert(profile.id.clone());
+                        }
+                    }
+                }
+
                 for vol in newly_arrived {
+                    // Quiesce recheck PER ARRIVAL (not only at commit): an
+                    // update drain beginning mid-loop must suppress SD
+                    // auto-open/prompt actions for remaining volumes, while
+                    // still seeding deferred on-connect entries.
+                    if app
+                        .try_state::<AppState>()
+                        .is_some_and(|st| st.is_quiescing())
+                    {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            let mut def = st.deferred_on_connect.lock();
+                            for profile in ext_profiles.iter().filter(|p| {
+                                p.enabled
+                                    && p.schedule_mode == "on_connect"
+                                    && external_profile_matches_volume(p, &vol, &current)
+                            }) {
+                                def.insert(profile.id.clone());
+                            }
+                        }
+                        continue;
+                    }
                     // 1. Camera SD card arrived -> auto-open Import tab!
                     if vol.has_dcim && settings.auto_open_on_sd_insert {
                         show_main_window(&app);
@@ -457,6 +502,14 @@ pub fn start_volume_watcher(app: AppHandle) {
                             } else {
                                 let app_clone = app.clone();
                                 let pid = profile.id.clone();
+                                // Insert the deferred entry BEFORE spawning:
+                                // the runner's success path removes it, and
+                                // a post-hoc insert after a busy outcome
+                                // could resurrect it after a satisfying run
+                                // already completed and cleared it.
+                                if let Some(st) = app.try_state::<AppState>() {
+                                    st.deferred_on_connect.lock().insert(pid.clone());
+                                }
                                 let do_sync = profile.schedule_action == "sync";
                                 tauri::async_runtime::spawn(async move {
                                     let (ok, cancelled, disconnected, not_started) =
@@ -486,17 +539,27 @@ pub fn start_volume_watcher(app: AppHandle) {
                                         // resurrects an entry nothing reconciles
                                         // (perpetual due polls). A later arrival
                                         // event covers the reconnect.
-                                        let still_connected = app_clone
-                                            .try_state::<AppState>()
-                                            .and_then(|st| {
-                                                st.db.get_external_profile(&pid).ok().flatten()
+                                        // Fresh, blocking-thread recheck: still
+                                        // enabled + still on_connect + drive
+                                        // resolves now (enumeration/DB on the
+                                        // async runtime would stall it).
+                                        let pid_check = pid.clone();
+                                        let app_check = app_clone.clone();
+                                        let still_connected =
+                                            tokio::task::spawn_blocking(move || {
+                                                app_check
+                                                    .try_state::<AppState>()
+                                                    .and_then(|st| {
+                                                        st.db.get_external_profile(&pid_check).ok().flatten()
+                                                    })
+                                                    .is_some_and(|p| {
+                                                        p.enabled
+                                                            && p.schedule_mode == "on_connect"
+                                                            && truongsync_sync::external::resolve_external_target(&p).is_some()
+                                                    })
                                             })
-                                            .is_some_and(|p| {
-                                                truongsync_sync::external::resolve_external_target(
-                                                    &p,
-                                                )
-                                                .is_some()
-                                            });
+                                            .await
+                                            .unwrap_or(false);
                                         if still_connected {
                                             if let Some(st) = app_clone.try_state::<AppState>() {
                                                 st.deferred_on_connect.lock().insert(pid);
@@ -511,6 +574,13 @@ pub fn start_volume_watcher(app: AppHandle) {
 
                 // DCIM appeared on an already-seen volume (mount-in-progress race
                 // at first enumeration): auto-open only, no backup re-trigger.
+                // Quiesce recheck: never auto-open during an update drain.
+                if app
+                    .try_state::<AppState>()
+                    .is_some_and(|st| st.is_quiescing())
+                {
+                    dcim_newly.clear();
+                }
                 for vol in dcim_newly {
                     if settings.auto_open_on_sd_insert {
                         show_main_window(&app);
@@ -574,6 +644,17 @@ pub fn start_background_scheduler(app: AppHandle) {
             Arc::new(Mutex::new(HashMap::new()));
         let last_failure: Arc<Mutex<HashMap<String, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        // Scheduler start instant: a startup obligation is ALSO fulfilled
+        // when the persisted relevant timestamp advanced past this point
+        // by ANY path (manual/tray/guard-Drop follow-up) — the in-memory
+        // set alone missed those and re-ran a duplicate startup pass.
+        let scheduler_start: DateTime<Utc> = Utc::now();
+        // User-cancelled interval attempts, keyed by profile key -> the
+        // latest_ref observed at cancel time (None = no timestamp yet).
+        // While the persisted latest_ref is unchanged the interval is
+        // NOT due again (a cancel must not relaunch every tick).
+        let cancelled_attempts: Arc<Mutex<HashMap<String, Option<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let mut last_battery: Option<bool> = None;
         let mut battery_unknown_surfaced = false;
 
@@ -629,24 +710,43 @@ pub fn start_background_scheduler(app: AppHandle) {
                     let mut shared_mounts: Option<Vec<DetectedVolume>> = None;
                     if let Some(st) = app.try_state::<AppState>() {
                         for (pid, spec) in st.drain_queued_followups(LockKind::Cloud) {
+                            let key_d = format!("cloud:{pid}");
+                            if recently_attempted(&last_failure.lock(), &key_d, 15) {
+                                // Drain cooldown gating: a spec whose last
+                                // drained attempt failed recently waits —
+                                // requeue it instead of retrying every tick.
+                                st.queue_followup_pub(LockKind::Cloud, &pid, spec);
+                                continue;
+                            }
                             drained_cloud.insert(pid.clone());
                             let app_d = app.clone();
                             let s_done = Arc::clone(&startup_done);
                             let fail_map_d = Arc::clone(&last_failure);
                             tauri::async_runtime::spawn(async move {
-                                let key_d = format!("cloud:{pid}");
-                                let ok = run_followup_spec(
+                                let outcome = run_followup_spec(
                                     app_d.clone(),
                                     pid.clone(),
                                     LockKind::Cloud,
                                     spec,
                                 )
                                 .await;
-                                if ok {
-                                    // A drained success fulfills the startup
-                                    // obligation (else it re-runs ~15m later).
+                                let quiescing_now = app_d
+                                    .try_state::<AppState>()
+                                    .is_some_and(|st| st.is_quiescing());
+                                if outcome.normal_succeeded {
+                                    // Only a clean NORMAL leg fulfills the
+                                    // startup obligation — a restore-only
+                                    // spec must never mark it (restore does
+                                    // not advance last_sync_at).
                                     s_done.lock().insert(key_d.clone());
                                     fail_map_d.lock().remove(&key_d);
+                                } else if outcome.cancelled && spec.normal_sync && !quiescing_now {
+                                    // User said no: obligation fulfilled
+                                    // (mirrors the due-spawn convention).
+                                    s_done.lock().insert(key_d.clone());
+                                    fail_map_d.lock().remove(&key_d);
+                                } else if !outcome.not_started && !outcome.disconnected {
+                                    fail_map_d.lock().insert(key_d.clone(), Instant::now());
                                 }
                                 let _ = app_d;
                             });
@@ -669,11 +769,53 @@ pub fn start_background_scheduler(app: AppHandle) {
                                         external_profile_candidates(p, mounts).len() == 1
                                     })
                             });
-                            if connected {
+                            if connected
+                                && recently_attempted(
+                                    &last_failure.lock(),
+                                    &format!("external:{pid}"),
+                                    15,
+                                )
+                            {
+                                // Drain cooldown gating (cloud parity).
+                                st.queue_followup_pub(LockKind::External, &pid, spec);
+                            } else if connected {
                                 drained_ext.insert(pid.clone());
                                 let app_d = app.clone();
+                                let fail_map_d = Arc::clone(&last_failure);
+                                let d_done_d = Arc::clone(&last_daily_key);
                                 tauri::async_runtime::spawn(async move {
-                                    run_followup_spec(app_d, pid, LockKind::External, spec).await;
+                                    let key_d = format!("external:{pid}");
+                                    let outcome = run_followup_spec(
+                                        app_d.clone(),
+                                        pid.clone(),
+                                        LockKind::External,
+                                        spec,
+                                    )
+                                    .await;
+                                    let quiescing_now = app_d
+                                        .try_state::<AppState>()
+                                        .is_some_and(|st| st.is_quiescing());
+                                    let fulfilled = outcome.normal_succeeded
+                                        || (outcome.cancelled
+                                            && spec.normal_sync
+                                            && !quiescing_now);
+                                    if fulfilled {
+                                        fail_map_d.lock().remove(&key_d);
+                                        // Daily fulfilment mirrors the due
+                                        // closure (fresh mode read).
+                                        let fresh_mode = app_d
+                                            .try_state::<AppState>()
+                                            .and_then(|st| {
+                                                st.db.get_external_profile(&pid).ok().flatten()
+                                            })
+                                            .map(|p| p.schedule_mode);
+                                        if fresh_mode.as_deref() == Some("daily") {
+                                            let today = Local::now().format("%Y-%m-%d").to_string();
+                                            d_done_d.lock().insert(key_d.clone(), today);
+                                        }
+                                    } else if !outcome.not_started && !outcome.disconnected {
+                                        fail_map_d.lock().insert(key_d.clone(), Instant::now());
+                                    }
                                 });
                             } else if fresh.as_ref().is_some_and(|p| p.enabled) {
                                 // Still exists+enabled but disconnected:
@@ -686,7 +828,45 @@ pub fn start_background_scheduler(app: AppHandle) {
                     let now_local = Local::now();
                     let today_str = now_local.format("%Y-%m-%d").to_string();
 
-                    for p in cloud_profiles.into_iter().filter(|p| p.enabled) {
+                    // FRESH re-read before the cloud due loop (parity with
+                    // the external path below): the drain enumeration above
+                    // can take seconds, during which a manual run may
+                    // finish (stale last_sync_at -> duplicate pass), the
+                    // user may flip schedule_action sync->check (stale
+                    // do_sync would sync anyway), or battery may flip.
+                    let fresh_cloud: std::collections::HashMap<
+                        String,
+                        truongsync_db::models::CloudProfile,
+                    > = app
+                        .try_state::<AppState>()
+                        .map(|st| {
+                            st.db
+                                .list_cloud_profiles()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|p| (p.id.clone(), p))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let batt_now_cloud = tokio::task::spawn_blocking(on_battery)
+                        .await
+                        .unwrap_or(None);
+                    let cloud_fresh_blocked = (!settings.sync_on_battery
+                        && batt_now_cloud != Some(false))
+                        || app
+                            .try_state::<AppState>()
+                            .is_some_and(|st| st.is_quiescing());
+
+                    for p_snap in cloud_profiles.into_iter() {
+                        if cloud_fresh_blocked {
+                            break;
+                        }
+                        let Some(p) = fresh_cloud.get(&p_snap.id) else {
+                            continue;
+                        };
+                        if !p.enabled {
+                            continue;
+                        }
                         // Drained this tick: its follow-up runner owns the pass.
                         if drained_cloud.contains(&p.id) {
                             continue;
@@ -708,7 +888,19 @@ pub fn start_background_scheduler(app: AppHandle) {
                         );
                         let daily_mem = last_daily_key.lock().get(&key).cloned();
                         let due = match p.schedule_mode.as_str() {
-                            "startup" => !startup_done.lock().contains(&key),
+                            // Startup due = not fulfilled in-memory AND the
+                            // persisted relevant timestamp predates scheduler
+                            // start (any path may have fulfilled it: due
+                            // spawn, drain, guard-Drop follow-up, manual).
+                            "startup" => {
+                                !startup_done.lock().contains(&key)
+                                    && match latest_ref
+                                        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                                    {
+                                        Some(ts) => ts.with_timezone(&Utc) < scheduler_start,
+                                        None => true,
+                                    }
+                            }
                             "interval" => {
                                 let hours: i64 = p
                                     .schedule_value
@@ -716,7 +908,13 @@ pub fn start_background_scheduler(app: AppHandle) {
                                     .parse::<i64>()
                                     .unwrap_or(6)
                                     .clamp(1, 168);
-                                is_interval_due(latest_ref, now_utc, hours)
+                                // A user-cancelled attempt at this exact
+                                // latest_ref fulfils until the ref advances.
+                                let cancelled_here = cancelled_attempts
+                                    .lock()
+                                    .get(&key)
+                                    .is_some_and(|v| v.as_deref() == latest_ref);
+                                !cancelled_here && is_interval_due(latest_ref, now_utc, hours)
                             }
                             "daily" => is_daily_due(
                                 &p.schedule_value,
@@ -735,6 +933,8 @@ pub fn start_background_scheduler(app: AppHandle) {
                             let s_done = Arc::clone(&startup_done);
                             let d_done = Arc::clone(&last_daily_key);
                             let fail_map = Arc::clone(&last_failure);
+                            let c_attempts = Arc::clone(&cancelled_attempts);
+                            let latest_owned: Option<String> = latest_ref.map(|s| s.to_string());
                             let today_c = today_str.clone();
                             tauri::async_runtime::spawn(async move {
                                 // Inner runner distinguishes user-cancel (obligation
@@ -750,6 +950,9 @@ pub fn start_background_scheduler(app: AppHandle) {
                                     .is_some_and(|st| st.is_quiescing());
                                 if ok || (cancelled && !quiescing_now && !not_started) {
                                     fail_map.lock().remove(&key);
+                                    if cancelled && mode == "interval" {
+                                        c_attempts.lock().insert(key.clone(), latest_owned);
+                                    }
                                     if mode == "startup" {
                                         s_done.lock().insert(key);
                                     } else if mode == "daily" {
@@ -769,15 +972,14 @@ pub fn start_background_scheduler(app: AppHandle) {
                         .filter(|p| p.enabled && !drained_ext.contains(&p.id))
                         .filter_map(|p| {
                             let key = format!("external:{}", p.id);
-                            let mut was_deferred = app
+                            // Compute-only here: the stale-mode deferred
+                            // cleanup must NOT mutate the set from this
+                            // tick-start snapshot (an edit landing during
+                            // the poll window would lose its seed). The
+                            // fresh loop below owns the cleanup.
+                            let was_deferred = app
                                 .try_state::<AppState>()
                                 .is_some_and(|st| st.deferred_on_connect.lock().contains(&p.id));
-                            if was_deferred && p.schedule_mode != "on_connect" {
-                                if let Some(st) = app.try_state::<AppState>() {
-                                    st.deferred_on_connect.lock().remove(&p.id);
-                                }
-                                was_deferred = false;
-                            }
                             let locked = app
                                 .try_state::<AppState>()
                                 .is_some_and(|st| st.is_external_locked(&p.id));
@@ -799,7 +1001,12 @@ pub fn start_background_scheduler(app: AppHandle) {
                                             .parse::<i64>()
                                             .unwrap_or(12)
                                             .clamp(1, 168);
-                                        is_interval_due(latest_ref, now_utc, hours)
+                                        let cancelled_here = cancelled_attempts
+                                            .lock()
+                                            .get(&key)
+                                            .is_some_and(|v| v.as_deref() == latest_ref);
+                                        !cancelled_here
+                                            && is_interval_due(latest_ref, now_utc, hours)
                                     }
                                     "daily" => is_daily_due(
                                         &p.schedule_value,
@@ -890,9 +1097,23 @@ pub fn start_background_scheduler(app: AppHandle) {
                             if recently_attempted(&last_failure.lock(), &key, 15) {
                                 continue;
                             }
-                            let was_deferred = app
-                                .try_state::<AppState>()
-                                .is_some_and(|st| st.deferred_on_connect.lock().contains(&p.id));
+                            // Fresh-mode deferred cleanup: only now (fresh
+                            // re-read) may a stale on_connect deferral be
+                            // dropped; an edit during the poll window that
+                            // KEPT on_connect retains its seed.
+                            let was_deferred = {
+                                let raw = app.try_state::<AppState>().is_some_and(|st| {
+                                    st.deferred_on_connect.lock().contains(&p.id)
+                                });
+                                if raw && p.schedule_mode != "on_connect" {
+                                    if let Some(st) = app.try_state::<AppState>() {
+                                        st.deferred_on_connect.lock().remove(&p.id);
+                                    }
+                                    false
+                                } else {
+                                    raw
+                                }
+                            };
                             let due = match p.schedule_mode.as_str() {
                                 "on_connect" => was_deferred,
                                 "interval" => {
@@ -907,7 +1128,11 @@ pub fn start_background_scheduler(app: AppHandle) {
                                         p.last_verify_at.as_deref(),
                                         p.schedule_action == "check",
                                     );
-                                    is_interval_due(latest_ref, now_utc, hours)
+                                    let cancelled_here = cancelled_attempts
+                                        .lock()
+                                        .get(&key)
+                                        .is_some_and(|v| v.as_deref() == latest_ref);
+                                    !cancelled_here && is_interval_due(latest_ref, now_utc, hours)
                                 }
                                 "daily" => {
                                     let daily_mem = last_daily_key.lock().get(&key).cloned();
@@ -943,6 +1168,13 @@ pub fn start_background_scheduler(app: AppHandle) {
                                 let mode = p.schedule_mode.clone();
                                 let d_done = Arc::clone(&last_daily_key);
                                 let fail_map = Arc::clone(&last_failure);
+                                let c_attempts = Arc::clone(&cancelled_attempts);
+                                let latest_owned: Option<String> = latest_timestamp(
+                                    p.last_sync_at.as_deref(),
+                                    p.last_verify_at.as_deref(),
+                                    p.schedule_action == "check",
+                                )
+                                .map(|s| s.to_string());
                                 let today_c = today_str.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let (ok, cancelled, disconnected, not_started) =
@@ -955,6 +1187,9 @@ pub fn start_background_scheduler(app: AppHandle) {
                                         .is_some_and(|st| st.is_quiescing());
                                     if ok || (cancelled && !quiescing_now && !not_started) {
                                         fail_map.lock().remove(&key);
+                                        if cancelled && mode == "interval" {
+                                            c_attempts.lock().insert(key.clone(), latest_owned);
+                                        }
                                         if was_deferred {
                                             if let Some(st) = app_c.try_state::<AppState>() {
                                                 st.deferred_on_connect.lock().remove(&pid);
@@ -962,6 +1197,14 @@ pub fn start_background_scheduler(app: AppHandle) {
                                         }
                                         if mode == "daily" {
                                             d_done.lock().insert(key, today_c);
+                                        }
+                                    } else if cancelled && quiescing_now && was_deferred {
+                                        // Update-quiesce abort of an on-connect
+                                        // run: restore the deferral (no
+                                        // cooldown) so it re-fires after the
+                                        // quiesce clears instead of being lost.
+                                        if let Some(st) = app_c.try_state::<AppState>() {
+                                            st.deferred_on_connect.lock().insert(pid);
                                         }
                                     } else if !not_started && !disconnected {
                                         fail_map.lock().insert(key, Instant::now());

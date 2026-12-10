@@ -30,14 +30,36 @@ fn is_macos_real_volume_mount(vol_mount: &Path) -> bool {
 }
 
 /// macOS mount guard for `/Volumes/<name>` paths: absolutize, lexically
-/// resolve `.`/`..` FAILING CLOSED when a `..` would pop a nonexistent or
-/// symlinked segment (kernel resolution differs there), then require the
-/// CANONICAL target to be a real mount under /Volumes — a symlink alias to
-/// a stale placeholder dir (same dev as /Volumes) is not mounted. The only
-/// symlink exemption is the firmlink resolving exactly to `/`.
+/// resolve `.`/`..` FAILING CLOSED when a `..` would pop a segment that
+/// is not a real directory (regular files, nonexistent, or symlink
+/// segments resolve differently in the kernel), then canonicalize the
+/// DEEPEST EXISTING ANCESTOR and validate the canonical `/Volumes`
+/// result — symlink aliases/escapes anywhere in the path are judged by
+/// where they actually land, not by the first lexical segment. A
+/// canonical result of exactly `/Volumes` with an unresolved tail is an
+/// unmounted placeholder. The only symlink exemption is a firmlink
+/// resolving exactly to `/`. Segments stay OsString (byte-preserving)
+/// with a byte-wise `/Volumes` compare.
 #[cfg(target_os = "macos")]
 fn macos_volumes_guard(path: &Path) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
+
+    fn is_volumes_seg(seg: &OsStr) -> bool {
+        seg.as_bytes().eq_ignore_ascii_case(b"Volumes")
+    }
+    fn normal_segs(p: &Path) -> Vec<std::ffi::OsString> {
+        let mut out = Vec::new();
+        for comp in p.components() {
+            if let Component::Normal(s) = comp {
+                out.push(s.to_os_string());
+            }
+        }
+        out
+    }
+    let not_mounted = || anyhow!("Destination volume '{}' is not mounted.", path.display());
+
     let abs: PathBuf = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -45,49 +67,65 @@ fn macos_volumes_guard(path: &Path) -> Result<()> {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    let mut segs: Vec<String> = Vec::new();
+    // Lexical resolution into a PathBuf of OsString segments.
+    let mut lex = PathBuf::from("/");
     for comp in abs.components() {
         match comp {
-            Component::RootDir => segs.push("/".into()),
-            Component::CurDir => {}
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
             Component::ParentDir => {
-                if segs.len() > 1 {
-                    // Pop only a REAL directory segment: nonexistent or
-                    // symlink segments resolve differently in the kernel.
-                    let cur: PathBuf = segs.iter().collect();
-                    match std::fs::symlink_metadata(&cur) {
-                        Ok(m) if !m.file_type().is_symlink() => {
-                            segs.pop();
-                        }
-                        _ => {
-                            return Err(anyhow!(
-                                "Destination volume '{}' is not mounted.",
-                                path.display()
-                            ));
-                        }
+                if lex == Path::new("/") {
+                    // Clamp at the root.
+                    continue;
+                }
+                // Pop only a REAL directory segment: regular files,
+                // nonexistent, or symlink segments fail closed.
+                match std::fs::symlink_metadata(&lex) {
+                    Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                        lex.pop();
                     }
+                    _ => return Err(not_mounted()),
                 }
             }
-            Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
-            Component::Prefix(_) => {}
+            Component::Normal(s) => lex.push(s),
         }
     }
-    if segs.first().map(String::as_str) == Some("/")
-        && segs
-            .get(1)
-            .is_some_and(|s| s.eq_ignore_ascii_case("Volumes"))
-    {
-        if let Some(first) = segs.get(2) {
-            let vol_mount = Path::new("/Volumes").join(first);
-            return match std::fs::canonicalize(&vol_mount) {
-                Ok(c) if c == Path::new("/") => Ok(()),
-                Ok(c) if is_macos_real_volume_mount(&c) => Ok(()),
-                _ => Err(anyhow!(
-                    "Destination volume '{}' is not mounted.",
-                    vol_mount.display()
-                )),
-            };
+
+    // Deepest existing ancestor (canonicalize succeeds), remainder is tail.
+    let mut ancestor = lex.clone();
+    while std::fs::canonicalize(&ancestor).is_err() {
+        match ancestor.parent() {
+            Some(p) if p != ancestor && !p.as_os_str().is_empty() => {
+                ancestor = p.to_path_buf();
+            }
+            _ => break,
         }
+    }
+    let has_tail = ancestor != lex;
+    let canon = std::fs::canonicalize(&ancestor).unwrap_or_else(|_| ancestor.clone());
+    let canon_segs = normal_segs(&canon);
+    let lex_segs = normal_segs(&lex);
+
+    // Firmlink exemption: canonical target is exactly the root volume.
+    if canon_segs.is_empty() {
+        return Ok(());
+    }
+    // Canonical /Volumes itself: mounted only with no unresolved tail.
+    if canon_segs.len() == 1 && is_volumes_seg(&canon_segs[0]) {
+        return if has_tail { Err(not_mounted()) } else { Ok(()) };
+    }
+    // Canonical result under /Volumes/<vol>: require a real mount there.
+    if canon_segs.len() >= 2 && is_volumes_seg(&canon_segs[0]) {
+        let vol_mount = Path::new("/Volumes").join(&canon_segs[1]);
+        return if is_macos_real_volume_mount(&vol_mount) {
+            Ok(())
+        } else {
+            Err(not_mounted())
+        };
+    }
+    // Canonical result escaped /Volumes: a lexical /Volumes claim fails
+    // closed; paths that never claimed /Volumes are not this guard's concern.
+    if !lex_segs.is_empty() && is_volumes_seg(&lex_segs[0]) {
+        return Err(not_mounted());
     }
     Ok(())
 }
@@ -650,6 +688,85 @@ fn is_windows_volume_pnp_removable(handle: windows::Win32::Foundation::HANDLE) -
     false
 }
 
+/// Shared `IOCTL_STORAGE_QUERY_PROPERTY` descriptor query returning
+/// `(RemovableMedia, raw BusType)` with the >512-byte retry: variable-
+/// length descriptor strings can exceed the fixed 512-byte buffer. On
+/// insufficient buffer the REQUIRED size lives in the descriptor
+/// header's `Size` field — the SECOND u32 at offset 4 (the first u32 is
+/// `Version`); reading the low word made the retry dead code. Returns
+/// None when no usable descriptor was obtained.
+#[cfg(target_os = "windows")]
+fn query_storage_device_descriptor(
+    handle: windows::Win32::Foundation::HANDLE,
+) -> Option<(bool, i32)> {
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+        STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut desc_buf = [0u64; 64];
+    let mut desc_bytes = 0u32;
+    let mut ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(desc_buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&desc_buf) as u32,
+            Some(&mut desc_bytes),
+            None,
+        )
+    }
+    .is_ok()
+        && (desc_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
+
+    // Size at offset 4 (high u32 of the first LE u64).
+    let header_required = (desc_buf[0] >> 32) as u32;
+    let required_total = desc_bytes.max(header_required);
+    let mut desc_storage: Vec<u64> = Vec::new();
+    if required_total > std::mem::size_of_val(&desc_buf) as u32 && required_total <= 64 * 1024 {
+        desc_storage = vec![0u64; (required_total as usize).div_ceil(8)];
+        let mut retry_bytes = 0u32;
+        ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(desc_storage.as_mut_ptr().cast()),
+                required_total,
+                Some(&mut retry_bytes),
+                None,
+            )
+        }
+        .is_ok()
+            && (retry_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
+    }
+    if !ok {
+        return None;
+    }
+    let desc_ptr = if desc_storage.is_empty() {
+        desc_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()
+    } else {
+        desc_storage.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()
+    };
+    let removable_media = unsafe {
+        std::ptr::addr_of!((*desc_ptr).RemovableMedia)
+            .cast::<u8>()
+            .read_unaligned()
+            != 0
+    };
+    let bus_type = unsafe { std::ptr::addr_of!((*desc_ptr).BusType).read_unaligned() };
+    Some((removable_media, bus_type.0))
+}
+
 /// Queries the Windows storage bus type for `drive_colon` (e.g. `"G:"`) so internal SATA/NVMe
 /// drives are excluded while USB SSDs, SD/MMC cards, and Thunderbolt/USB4 enclosures are shown
 /// with accurate bus labels.
@@ -662,11 +779,6 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
         BusType1394, BusTypeMmc, BusTypeNvme, BusTypeSata, BusTypeSd, BusTypeUsb, CreateFileW,
         FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows::Win32::System::Ioctl::{
-        PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
-        STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    };
-    use windows::Win32::System::IO::DeviceIoControl;
 
     const DRIVE_REMOVABLE: u32 = 2;
 
@@ -701,80 +813,19 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
     };
     let _guard = HandleGuard(handle);
 
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    let mut desc_buf = [0u64; 64];
-    let mut desc_bytes = 0u32;
-    let mut ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
-            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            Some(desc_buf.as_mut_ptr().cast()),
-            std::mem::size_of_val(&desc_buf) as u32,
-            Some(&mut desc_bytes),
-            None,
-        )
-    }
-    .is_ok()
-        && (desc_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
-
-    // Variable-length descriptor strings can exceed the fixed 512-byte buf.
-    // On ERROR_INSUFFICIENT_BUFFER, lpBytesReturned is only the bytes
-    // COPIED (≤512) — the REQUIRED size lives in the descriptor header's
-    // Size field (first u32). Read that and retry once (capped).
-    let header_required = (desc_buf[0] & 0xFFFF_FFFF) as u32;
-    let required_total = desc_bytes.max(header_required);
-    let mut desc_storage: Vec<u64> = Vec::new();
-    if required_total > std::mem::size_of_val(&desc_buf) as u32 && required_total <= 64 * 1024 {
-        desc_storage = vec![0u64; (required_total as usize).div_ceil(8)];
-        let mut retry_bytes = 0u32;
-        ok = unsafe {
-            DeviceIoControl(
-                handle,
-                IOCTL_STORAGE_QUERY_PROPERTY,
-                Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
-                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-                Some(desc_storage.as_mut_ptr().cast()),
-                required_total,
-                Some(&mut retry_bytes),
-                None,
-            )
-        }
-        .is_ok()
-            && (retry_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>();
-    }
-
-    if !ok {
+    let Some((removable_media, bus_type)) = query_storage_device_descriptor(handle) else {
         return if dtype == DRIVE_REMOVABLE {
             (true, "Removable")
         } else {
             (false, "Internal")
         };
-    }
-
-    let desc_ptr = if desc_storage.is_empty() {
-        desc_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()
-    } else {
-        desc_storage.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()
     };
-    let removable_media = unsafe {
-        std::ptr::addr_of!((*desc_ptr).RemovableMedia)
-            .cast::<u8>()
-            .read_unaligned()
-            != 0
-    };
-    let bus_type = unsafe { std::ptr::addr_of!((*desc_ptr).BusType).read_unaligned() };
 
-    if bus_type == BusTypeUsb {
+    if bus_type == BusTypeUsb.0 {
         (true, "USB")
-    } else if bus_type == BusTypeSd {
+    } else if bus_type == BusTypeSd.0 {
         (true, "SD")
-    } else if bus_type == BusTypeMmc {
+    } else if bus_type == BusTypeMmc.0 {
         // Built-in eMMC also reports BusTypeMmc (fixed media): require
         // positive removability evidence before calling it removable.
         if dtype == DRIVE_REMOVABLE || removable_media || is_windows_volume_pnp_removable(handle) {
@@ -782,15 +833,15 @@ fn inspect_windows_drive_bus(drive_colon: &str, dtype: u32) -> (bool, &'static s
         } else {
             (false, "Internal")
         }
-    } else if bus_type == BusType1394 {
+    } else if bus_type == BusType1394.0 {
         (true, "FireWire")
-    } else if bus_type == BusTypeNvme {
+    } else if bus_type == BusTypeNvme.0 {
         if dtype == DRIVE_REMOVABLE || removable_media || is_windows_volume_pnp_removable(handle) {
             (true, "Thunderbolt / USB4")
         } else {
             (false, "NVMe")
         }
-    } else if bus_type == BusTypeSata {
+    } else if bus_type == BusTypeSata.0 {
         // eSATA behind a SATA/RAID bridge reports fixed media: PnP
         // removability capability is the discriminator.
         if dtype == DRIVE_REMOVABLE || removable_media || is_windows_volume_pnp_removable(handle) {
@@ -837,14 +888,13 @@ fn list_windows_volumes() -> Vec<DetectedVolume> {
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
-    // Normalize via the strict validator ("C:", "C:\", "\\?\C:\" all map
-    // to the bare root) so the system-drive skip cannot be bypassed by
-    // env spelling; fall back to C: for listing purposes only.
-    let sys_drive = std::env::var("SystemDrive")
-        .ok()
-        .and_then(|v| validate_windows_drive_root(v.trim()))
-        .unwrap_or_else(|| "C:".to_string())
-        + "\\";
+    // Authoritative system drive via GetWindowsDirectoryW — the
+    // inherited SystemDrive env var is spoofable. Fail closed (offer no
+    // volumes) when it cannot be determined.
+    let Some(sys_root) = windows_system_drive() else {
+        return Vec::new();
+    };
+    let sys_drive = format!("{sys_root}\\");
 
     let mut buf = vec![0u16; 512];
     let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
@@ -867,9 +917,14 @@ fn list_windows_volumes() -> Vec<DetectedVolume> {
         if dtype != DRIVE_REMOVABLE && dtype != DRIVE_FIXED {
             continue;
         }
+        // DCIM rescue BEFORE the external gate (mirrors macOS): an
+        // internal fixed drive carrying camera media must not be
+        // skipped just because its bus is not removable.
+        let mount = PathBuf::from(&drive_str);
+        let has_dcim = has_dcim_dir(&mount);
         let (is_external, bus_protocol) =
             inspect_windows_drive_bus(drive_str.trim_end_matches('\\'), dtype);
-        if !is_external {
+        if !is_external && !has_dcim {
             continue;
         }
 
@@ -930,8 +985,6 @@ fn list_windows_volumes() -> Vec<DetectedVolume> {
             )
         };
 
-        let mount = PathBuf::from(&drive_str);
-        let has_dcim = has_dcim_dir(&mount);
         const FILE_READ_ONLY_VOLUME: u32 = 0x00080000;
         out.push(DetectedVolume {
             mount_path: drive_str.clone(),
@@ -1029,6 +1082,107 @@ pub(crate) fn validate_windows_drive_root(raw: &str) -> Option<String> {
     }
 }
 
+/// Authoritative Windows system-drive letter from
+/// `GetWindowsDirectoryW` (the inherited `SystemDrive` env var is
+/// spoofable and must never guard the system drive). None = unknown.
+#[cfg(target_os = "windows")]
+fn windows_system_drive() -> Option<String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    let mut buf = vec![0u16; 260];
+    let mut len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return None;
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+    }
+    let dir = std::ffi::OsString::from_wide(&buf[..len])
+        .to_string_lossy()
+        .into_owned();
+    validate_windows_drive_root(&dir)
+}
+
+/// True for a verbatim LOCAL disk path (`\\?\C:\...`, already lowercased):
+/// checked BEFORE any UNC strip, which otherwise leaves `?c:` and
+/// misclassifies a local disk as remote.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_windows_verbatim_local_disk(lower: &str) -> bool {
+    lower.strip_prefix(r"\\?\").is_some_and(|rest| {
+        let b = rest.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    })
+}
+
+/// This machine's NetBIOS name (`GetComputerNameW`), for localhost
+/// admin-share recognition under the host's own name.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn own_windows_netbios_name() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::WindowsProgramming::GetComputerNameW;
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        if unsafe { GetComputerNameW(Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len) }
+            .is_err()
+        {
+            return None;
+        }
+        if len == 0 || len as usize > buf.len() {
+            return None;
+        }
+        Some(
+            std::ffi::OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Central localhost host normalization: trailing dots, case,
+/// `127.0.0.1`, IPv6 loopback (`::1` / `[::1]`), and this machine's own
+/// NetBIOS name all count as local.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn windows_host_is_local(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1" || h == "[::1]" {
+        return true;
+    }
+    own_windows_netbios_name().is_some_and(|n| n.eq_ignore_ascii_case(h))
+}
+
+/// Drive letter of a localhost admin share (`\\localhost\C$`,
+/// `\\?\UNC\127.0.0.1\D$\...`, own-NetBIOS-name spellings, ...), else
+/// None. Single central implementation for every localhost site.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn localhost_admin_share_drive(raw: &str) -> Option<char> {
+    let s = raw.replace('/', "\\");
+    let lower = s.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix(r"\\?\unc\")
+        .or_else(|| lower.strip_prefix(r"\\"))?;
+    let host = rest.split('\\').next()?;
+    if !windows_host_is_local(host) {
+        return None;
+    }
+    let share = rest[host.len()..]
+        .trim_start_matches('\\')
+        .split('\\')
+        .next()?;
+    let b = share.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b'$')
+        .then(|| share.chars().next().unwrap())
+}
+
 #[cfg(target_os = "macos")]
 fn validate_macos_ejectable_mount(mount_path: &Path) -> Result<PathBuf> {
     use std::path::Component;
@@ -1122,23 +1276,21 @@ pub fn eject_volume(mount_path: &Path) -> Result<()> {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
         use windows::core::PCWSTR;
         use windows::Win32::Devices::DeviceAndDriverInstallation::{
-            CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent, CM_Request_Device_EjectW,
-            PNP_VetoOutstandingOpen, PNP_VetoTypeUnknown, PNP_VetoWindowsApp,
-            PNP_VetoWindowsService, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
-            SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, CM_DEVCAP_REMOVABLE,
-            CM_DRP_CAPABILITIES, CM_DRP_SERVICE, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-            HDEVINFO, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+            CM_Get_Child, CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent, CM_Get_Sibling,
+            CM_Request_Device_EjectW, PNP_VetoOutstandingOpen, PNP_VetoTypeUnknown,
+            PNP_VetoWindowsApp, PNP_VetoWindowsService, SetupDiDestroyDeviceInfoList,
+            SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+            CM_DEVCAP_REMOVABLE, CM_DRP_CAPABILITIES, CM_DRP_SERVICE, CR_SUCCESS,
+            DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+            SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
         };
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::Storage::FileSystem::{
-            BusType1394, BusTypeMmc, BusTypeNvme, BusTypeSd, BusTypeUsb, CreateFileW,
-            GetDriveTypeW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            OPEN_EXISTING,
+            BusType1394, BusTypeMmc, BusTypeSd, BusTypeUsb, CreateFileW, GetDriveTypeW,
+            FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         };
         use windows::Win32::System::Ioctl::{
-            PropertyStandardQuery, StorageDeviceProperty, GUID_DEVINTERFACE_DISK,
-            IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
-            STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+            GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
         };
         use windows::Win32::System::IO::DeviceIoControl;
 
@@ -1162,12 +1314,11 @@ pub fn eject_volume(mount_path: &Path) -> Result<()> {
                     mount_path.display()
                 )
             })?;
-        // System-drive guard, fail-closed: normalize via the strict drive
-        // validator (handles "C:", "C:\", missing var) — if the system
-        // drive cannot be determined, refuse rather than guess.
-        let sys_drive = std::env::var("SystemDrive")
-            .ok()
-            .and_then(|v| validate_windows_drive_root(v.trim()));
+        // System-drive guard, fail-closed and authoritative
+        // (GetWindowsDirectoryW — the inherited SystemDrive env var is
+        // spoofable). If the system drive cannot be determined, refuse
+        // rather than guess.
+        let sys_drive = windows_system_drive();
         match sys_drive {
             Some(sys) if sys.eq_ignore_ascii_case(&drive) => {
                 return Err(anyhow!("Refusing to eject Windows system drive {drive}."));
@@ -1215,51 +1366,24 @@ pub fn eject_volume(mount_path: &Path) -> Result<()> {
             .map_err(|e| anyhow!("Could not open volume {drive} for safe eject: {e}"))?;
             let _h_guard = HandleGuard(handle);
 
-            // Verify the underlying bus is removable or external (USB / SD / MMC / 1394, or
-            // Thunderbolt/USB4 external NVMe verified later via CM_DEVCAP_REMOVABLE) while
-            // reading fields via raw pointers to avoid UB if a driver writes a non-0/1 BOOLEAN.
+            // Bus gate via the shared descriptor query (with >512B
+            // Size retry): listed removable buses pass directly; NVMe
+            // and every OTHER parsed bus (SATA/eSATA, SCSI, virtual...)
+            // defer to the PnP walk below — the same discriminator the
+            // listing classifier uses — instead of hard-refusing here.
+            // Only a missing descriptor on a fixed drive refuses early.
             let mut is_external_bus = drive_type == DRIVE_REMOVABLE;
-            let mut is_nvme_bus = false;
-            let query = STORAGE_PROPERTY_QUERY {
-                PropertyId: StorageDeviceProperty,
-                QueryType: PropertyStandardQuery,
-                AdditionalParameters: [0],
-            };
-            let mut desc_buf = [0u64; 64];
-            let mut desc_bytes = 0u32;
-            if unsafe {
-                DeviceIoControl(
-                    handle,
-                    IOCTL_STORAGE_QUERY_PROPERTY,
-                    Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
-                    std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-                    Some(desc_buf.as_mut_ptr().cast()),
-                    std::mem::size_of_val(&desc_buf) as u32,
-                    Some(&mut desc_bytes),
-                    None,
-                )
-            }
-            .is_ok()
-                && (desc_bytes as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>()
-            {
-                let desc_ptr = desc_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>();
-                let removable_media = unsafe {
-                    std::ptr::addr_of!((*desc_ptr).RemovableMedia)
-                        .cast::<u8>()
-                        .read_unaligned()
-                        != 0
-                };
-                let bus_type = unsafe { std::ptr::addr_of!((*desc_ptr).BusType).read_unaligned() };
-                if bus_type == BusTypeNvme {
-                    is_nvme_bus = true;
-                }
+            let mut defer_to_pnp = false;
+            if let Some((removable_media, bus_type)) = query_storage_device_descriptor(handle) {
                 if removable_media
-                    || [BusTypeUsb, BusTypeSd, BusTypeMmc, BusType1394].contains(&bus_type)
+                    || [BusTypeUsb.0, BusTypeSd.0, BusTypeMmc.0, BusType1394.0].contains(&bus_type)
                 {
                     is_external_bus = true;
+                } else {
+                    defer_to_pnp = true;
                 }
             }
-            if !is_external_bus && !is_nvme_bus {
+            if !is_external_bus && !defer_to_pnp {
                 return Err(anyhow!(
                     "Refusing to eject internal fixed Windows volume {drive}."
                 ));
@@ -1462,17 +1586,43 @@ pub fn eject_volume(mount_path: &Path) -> Result<()> {
             )
         };
 
-        // Walk up from `dev_inst` to find the nearest PnP-removable node (`CM_DEVCAP_REMOVABLE`),
-        // stopping BEFORE any USB Hub or PCIe/ACPI bridge so we never eject a USB-C dock/hub
-        // and disconnect sibling SSDs or peripherals.
+        // True when `node` has at most one child in the device tree (no
+        // siblings below the candidate): ejecting such a bridge/router
+        // ancestor cannot disconnect anything but our own chain.
+        let has_single_child = |node: u32| -> bool {
+            let mut child = 0u32;
+            if unsafe { CM_Get_Child(&mut child, node, 0) } != CR_SUCCESS || child == 0 {
+                return true;
+            }
+            let mut sibling = 0u32;
+            let cr = unsafe { CM_Get_Sibling(&mut sibling, child, 0) };
+            cr != CR_SUCCESS || sibling == 0
+        };
+
+        // Walk up from `dev_inst` mirroring the listing classifier:
+        // capabilities checked BEFORE any hub/bridge break, up to 10
+        // nodes (disk -> bridge -> PCI -> USB4 router -> ...). A
+        // removable bridge/router ancestor is selected ONLY on a
+        // single-child chain (no siblings below it); a multi-child
+        // bridge refuses (ejecting it would drop sibling devices), and
+        // a non-removable hub/bridge stops the walk so we never eject a
+        // USB-C dock/hub above our device.
         let mut target_node: Option<u32> = None;
         let mut cur = dev_inst;
-        for _ in 0..4 {
-            if is_hub_or_bridge(cur) {
+        for _ in 0..10 {
+            let removable = is_node_removable(cur);
+            let hub = is_hub_or_bridge(cur);
+            if removable && !hub {
+                target_node = Some(cur);
                 break;
             }
-            if is_node_removable(cur) {
-                target_node = Some(cur);
+            if removable && hub {
+                if has_single_child(cur) {
+                    target_node = Some(cur);
+                }
+                break;
+            }
+            if hub {
                 break;
             }
             let mut parent = 0u32;
@@ -1622,13 +1772,26 @@ fn macos_physical_whole_disks(mount_point: &Path) -> Vec<String> {
     queue.push_back(mount_point.to_string_lossy().into_owned());
     let mut complete = true;
     while let Some(target) = queue.pop_front() {
-        if !visited.insert(target.clone()) || visited.len() > 64 {
+        if visited.contains(&target) {
+            continue;
+        }
+        visited.insert(target.clone());
+        if visited.len() > 64 {
+            // Cap trip: resolution is INCOMPLETE — the partial disk set
+            // must never be returned as a complete physical identity.
+            complete = false;
             continue;
         }
         let Some(dict) = macos_diskutil_info_dict(&target) else {
             complete = false;
             continue;
         };
+        // Snapshot BEFORE the explicit-field pushes so every newly
+        // discovered disk (explicit stores, ParentWholeDisk, and the
+        // generic collect below) is enqueued for BFS expansion — the
+        // old snapshot-after-explicit silently dropped explicit
+        // virtual disks from the walk.
+        let before = disks.len();
         // Explicit physical fields first.
         if let Some(stores) = dict.get("APFSPhysicalStores").and_then(|v| v.as_array()) {
             for item in stores {
@@ -1650,7 +1813,6 @@ fn macos_physical_whole_disks(mount_point: &Path) -> Vec<String> {
                 disks.push(whole);
             }
         }
-        let before = disks.len();
         collect_disk_ids(&plist::Value::Dictionary(dict), &mut disks);
         for id in &disks[before..] {
             if !visited.contains(id) {
@@ -1701,6 +1863,10 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
             }
             return false;
         }
+        // Metadata failure (either side): fail closed — assume same
+        // disk so auto-eject never unmounts the destination's device.
+        // (The lexical fallback below is only for non-unix/non-windows.)
+        return true;
     }
     #[cfg(target_os = "windows")]
     {
@@ -1723,44 +1889,32 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
         let dst_canon = std::fs::canonicalize(&dst_anc).unwrap_or_else(|_| dst_anc.clone());
 
         let vol_guid = |p: &Path| -> Option<String> {
-            // Localhost admin-share UNC (all spellings) maps to its drive's
-            // GUID directly: GetVolumePathNameW returns the UNC itself and
-            // the GUID query fails on it, which previously made this dead.
+            // Localhost admin-share UNC (all spellings, via the central
+            // normalizer) maps to its drive's GUID directly:
+            // GetVolumePathNameW returns the UNC itself and the GUID
+            // query fails on it, which previously made this dead.
             {
                 let raw = p.to_string_lossy().replace('/', "\\");
-                let lower = raw.to_ascii_lowercase();
-                for prefix in [
-                    r"\\?\unc\localhost\",
-                    r"\\?\unc\127.0.0.1\",
-                    r"\\localhost\",
-                    r"\\127.0.0.1\",
-                ] {
-                    if lower.starts_with(prefix) {
-                        let rest = &raw[prefix.len()..];
-                        let b = rest.as_bytes();
-                        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b'$' {
-                            let root = format!("{}:\\", rest.chars().next().unwrap());
-                            let w: Vec<u16> =
-                                root.encode_utf16().chain(std::iter::once(0)).collect();
-                            let mut guid_buf = [0u16; 128];
-                            if unsafe {
-                                GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut guid_buf)
-                            }
-                            .is_ok()
-                            {
-                                let end = guid_buf
-                                    .iter()
-                                    .position(|&c| c == 0)
-                                    .unwrap_or(guid_buf.len());
-                                return Some(
-                                    OsString::from_wide(&guid_buf[..end])
-                                        .to_string_lossy()
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        return None;
+                if let Some(letter) = localhost_admin_share_drive(&raw) {
+                    let root = format!("{letter}:\\");
+                    let w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+                    let mut guid_buf = [0u16; 128];
+                    if unsafe {
+                        GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut guid_buf)
                     }
+                    .is_ok()
+                    {
+                        let end = guid_buf
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(guid_buf.len());
+                        return Some(
+                            OsString::from_wide(&guid_buf[..end])
+                                .to_string_lossy()
+                                .to_string(),
+                        );
+                    }
+                    return None;
                 }
             }
             let wide: Vec<u16> = p
@@ -1794,29 +1948,11 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
         };
         let disk_number = |guid_or_root: &str| -> Option<(u32, u32)> {
             let trimmed = guid_or_root.trim_end_matches('\\');
-            // Localhost admin-share UNC (all spellings) maps to its letter.
-            // Checked BEFORE the `\\?\` passthrough, which would otherwise
-            // swallow `\\?\UNC\localhost\...` as a fabricated device path.
-            let localhost_drive = {
-                let lower = trimmed.to_ascii_lowercase();
-                let mut found = None;
-                for prefix in [
-                    r"\\?\unc\localhost\",
-                    r"\\?\unc\127.0.0.1\",
-                    r"\\localhost\",
-                    r"\\127.0.0.1\",
-                ] {
-                    if lower.starts_with(prefix) {
-                        let rest = &trimmed[prefix.len()..];
-                        let b = rest.as_bytes();
-                        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b'$' {
-                            found = Some(format!("{}:", rest.chars().next().unwrap()));
-                        }
-                        break;
-                    }
-                }
-                found
-            };
+            // Localhost admin-share UNC (central normalizer) maps to its
+            // letter. Checked BEFORE the `\\?\` passthrough, which would
+            // otherwise swallow `\\?\UNC\localhost\...` as a fabricated
+            // device path.
+            let localhost_drive = localhost_admin_share_drive(trimmed).map(|c| format!("{c}:"));
             let dev_path = if let Some(drive) = localhost_drive {
                 format!(r"\\.\{drive}")
             } else if trimmed.starts_with(r"\\?\") {
@@ -1892,12 +2028,18 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
                 let is_remote = |p: &Path| -> bool {
                     let s = p.to_string_lossy().replace('/', "\\");
                     let lower = s.to_ascii_lowercase();
+                    // Verbatim LOCAL disk (`\\?\C:\...`) is local — check
+                    // before any UNC strip, which would leave `?c:` and
+                    // misclassify it as a remote host (fail-open eject).
+                    if is_windows_verbatim_local_disk(&lower) {
+                        return false;
+                    }
                     let host_part = lower
                         .strip_prefix(r"\\?\unc\")
                         .or_else(|| lower.strip_prefix(r"\\"));
                     if let Some(rest) = host_part {
                         let host = rest.split('\\').next().unwrap_or("");
-                        return !matches!(host, "localhost" | "127.0.0.1" | "localhost.");
+                        return !windows_host_is_local(host);
                     }
                     if let Some(root) = validate_windows_drive_root(&s) {
                         let root_w: Vec<u16> = format!("{root}\\")
@@ -1937,7 +2079,30 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         return match (std::fs::metadata(&aa), std::fs::metadata(&bb)) {
-            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+            (Ok(ma), Ok(mb)) => {
+                if ma.dev() == mb.dev() {
+                    true
+                } else {
+                    // APFS volumes in one container share a free-space
+                    // pool despite differing st_dev: a positive physical
+                    // disk intersection proves same filesystem.
+                    // Positive-only — unknown identity stays false.
+                    #[cfg(target_os = "macos")]
+                    {
+                        let cs = std::fs::canonicalize(&aa).unwrap_or_else(|_| aa.clone());
+                        let cd = std::fs::canonicalize(&bb).unwrap_or_else(|_| bb.clone());
+                        let ms = macos_top_level_volume_mount(&cs).unwrap_or(cs);
+                        let md = macos_top_level_volume_mount(&cd).unwrap_or(cd);
+                        let ds = macos_physical_whole_disks(&ms);
+                        let dd = macos_physical_whole_disks(&md);
+                        ds.iter().any(|d| dd.contains(d))
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        false
+                    }
+                }
+            }
             _ => false,
         };
     }
@@ -1951,36 +2116,23 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
         let guid_of = |p: &Path| -> Option<String> {
             let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
             let raw = canon.to_string_lossy().replace('/', "\\");
-            let lower = raw.to_ascii_lowercase();
-            // Localhost admin shares resolve to their drive's GUID.
-            for prefix in [
-                r"\\?\unc\localhost\",
-                r"\\?\unc\127.0.0.1\",
-                r"\\localhost\",
-                r"\\127.0.0.1\",
-            ] {
-                if lower.starts_with(prefix) {
-                    let rest = &raw[prefix.len()..];
-                    let rb = rest.as_bytes();
-                    if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b'$' {
-                        let root = format!("{}:\\", rest.chars().next().unwrap());
-                        let w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
-                        let mut buf = [0u16; 128];
-                        if unsafe {
-                            GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut buf)
-                        }
-                        .is_ok()
-                        {
-                            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                            return Some(
-                                std::ffi::OsString::from_wide(&buf[..end])
-                                    .to_string_lossy()
-                                    .to_string(),
-                            );
-                        }
-                    }
-                    return None;
+            // Localhost admin shares (central normalizer) resolve to
+            // their drive's GUID.
+            if let Some(letter) = localhost_admin_share_drive(&raw) {
+                let root = format!("{letter}:\\");
+                let w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut buf = [0u16; 128];
+                if unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut buf) }
+                    .is_ok()
+                {
+                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    return Some(
+                        std::ffi::OsString::from_wide(&buf[..end])
+                            .to_string_lossy()
+                            .to_string(),
+                    );
                 }
+                return None;
             }
             let wide: Vec<u16> = canon
                 .as_os_str()
@@ -2024,5 +2176,57 @@ mod tests {
         assert_eq!(validate_windows_drive_root("g:"), Some("G:".into()));
         assert_eq!(validate_windows_drive_root("H:'; calc.exe; '"), None);
         assert_eq!(validate_windows_drive_root("H:\\DCIM"), None);
+    }
+
+    #[test]
+    fn verbatim_local_disk_is_not_remote() {
+        assert!(is_windows_verbatim_local_disk(r"\\?\c:\dcim\img.jpg"));
+        assert!(is_windows_verbatim_local_disk(r"\\?\d:"));
+        // UNC verbatim forms are NOT local disks (second char is 'n').
+        assert!(!is_windows_verbatim_local_disk(
+            r"\\?\unc\localhost\c$\dcim"
+        ));
+        assert!(!is_windows_verbatim_local_disk(r"\\?\volume{1234}\dcim"));
+        assert!(!is_windows_verbatim_local_disk(r"\\server\share"));
+    }
+
+    #[test]
+    fn localhost_normalization_covers_dots_ipv6_and_own_name() {
+        assert!(windows_host_is_local("localhost"));
+        assert!(windows_host_is_local("LOCALHOST."));
+        assert!(windows_host_is_local("127.0.0.1"));
+        assert!(windows_host_is_local("127.0.0.1."));
+        assert!(windows_host_is_local("::1"));
+        assert!(windows_host_is_local("[::1]"));
+        assert!(!windows_host_is_local("nas.local"));
+        assert!(!windows_host_is_local("192.168.1.50"));
+        if let Some(own) = own_windows_netbios_name() {
+            assert!(windows_host_is_local(&own));
+            assert!(windows_host_is_local(&format!("{own}.")));
+        }
+    }
+
+    #[test]
+    fn localhost_admin_share_drive_spellings() {
+        // Letters come back lowercased (helper matches on the lowered path).
+        assert_eq!(
+            localhost_admin_share_drive(r"\\localhost\C$\DCIM"),
+            Some('c')
+        );
+        assert_eq!(
+            localhost_admin_share_drive(r"\\?\UNC\localhost\c$"),
+            Some('c')
+        );
+        assert_eq!(
+            localhost_admin_share_drive(r"\\127.0.0.1\D$\img"),
+            Some('d')
+        );
+        assert_eq!(
+            localhost_admin_share_drive(r"\\LOCALHOST.\E$\img"),
+            Some('e')
+        );
+        assert_eq!(localhost_admin_share_drive(r"\\nas\share"), None);
+        assert_eq!(localhost_admin_share_drive(r"\\localhost\share"), None);
+        assert_eq!(localhost_admin_share_drive(r"C:\DCIM"), None);
     }
 }

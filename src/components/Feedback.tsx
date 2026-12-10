@@ -6,6 +6,20 @@ import { useFeedback, type Toast } from '../store/feedback';
 // Expiry/pause is owned by the feedback store (single authority shared by
 // the toast stack and the status banner): components only report
 // hover/focus transitions, balanced on unmount.
+
+// Dismissing the FOCUSED close button unmounts it and drops focus to
+// <body>: move focus to the next Dismiss button in DOM order (or the
+// previous one) BEFORE dismissing so keyboard/AT users keep their place.
+function focusDismissSuccessor(current: HTMLButtonElement) {
+  if (document.activeElement !== current) return;
+  const all = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('.toast-close, .status-banner-close'),
+  );
+  const idx = all.indexOf(current);
+  if (idx < 0) return;
+  const target = all[idx + 1] ?? all[idx - 1];
+  target?.focus();
+}
 const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
   const dismiss = useFeedback((s) => s.dismiss);
   const setToastPaused = useFeedback((s) => s.setToastPaused);
@@ -43,8 +57,11 @@ const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
       <button
         type="button"
         className="icon-button toast-close"
-        aria-label="Dismiss"
-        onClick={() => dismiss(toast.id)}
+        aria-label={`Dismiss: ${toast.message}`}
+        onClick={(e) => {
+          focusDismissSuccessor(e.currentTarget);
+          dismiss(toast.id);
+        }}
       >
         <X size={14} />
       </button>
@@ -178,8 +195,11 @@ const BannerItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = 
       <button
         type="button"
         className="status-banner-close"
-        aria-label="Dismiss"
-        onClick={() => onDismiss(toast.id)}
+        aria-label={`Dismiss: ${toast.message}`}
+        onClick={(e) => {
+          focusDismissSuccessor(e.currentTarget);
+          onDismiss(toast.id);
+        }}
       >
         <X size={12} />
       </button>

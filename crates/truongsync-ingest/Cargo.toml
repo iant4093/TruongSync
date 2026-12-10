@@ -27,7 +27,10 @@ zune-jpeg.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = [
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

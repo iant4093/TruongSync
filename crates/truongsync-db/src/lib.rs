@@ -4,15 +4,42 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use models::*;
 use parking_lot::Mutex;
+use rusqlite::types::Value;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Target-segment classification: on Windows the DOS rule (shared with
+/// sync keys — trailing dots/spaces stripped, dots-only is Current,
+/// exactly `..` after space-trim is Parent); elsewhere only the exact
+/// `.`/`..` spellings are structural and every other name is verbatim.
+fn classify_target_segment(seg: &str) -> RelSegKindRef<'_> {
+    #[cfg(windows)]
+    {
+        classify_rel_segment_ref(seg)
+    }
+    #[cfg(not(windows))]
+    {
+        if seg == ".." {
+            RelSegKindRef::Parent
+        } else if seg == "." {
+            RelSegKindRef::Current
+        } else {
+            RelSegKindRef::Normal(seg)
+        }
+    }
+}
+
 /// Normalizes a stored target path for comparison/storage: trim, unify separators,
 /// collapse duplicate separators (preserving a leading UNC `//`), strip trailing
-/// separators (except a filesystem root like `C:\` or `/`).
+/// separators (except a filesystem root like `C:\` or `/`), and lexically
+/// resolve `..` segments (pop the previous segment; clamp at a filesystem
+/// root / drive / UNC share, preserve unpoppable leading `..` on relative
+/// paths). Parent segments must never be flattened away — notably the
+/// Windows DOS trim turns `..` into an empty segment, which previously
+/// dropped it and rewrote `/a/b/../c` to `/a/b/c`.
 fn normalize_target_path(p: &str) -> String {
     // Strip Windows verbatim prefixes (\\?\UNC\ -> \\, \\?\ -> "") before
     // separator unification, mirroring models::normalize_abs_for_prefix:
@@ -47,23 +74,47 @@ fn normalize_target_path(p: &str) -> String {
         }
         out
     };
-    // Drop `.` segments so `/Photos/./` compares equal to `/Photos`
-    // (`..` preserved: it is a real traversal signal, not noise).
+    // Drop `.` segments so `/Photos/./` compares equal to `/Photos`, and
+    // resolve `..` segments lexically: pop the previous segment, clamping
+    // at an absolute root / drive / UNC share (unpoppable leading `..` on
+    // a relative path is preserved). Classification happens BEFORE any
+    // DOS trim can erase a parent segment.
     let collapsed: String = {
         let leading_slash = collapsed.starts_with('/');
+        let is_unc = collapsed.starts_with("//");
+        let is_drive_anchor = |s: &str| {
+            let b = s.as_bytes();
+            b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic()
+        };
         let mut parts: Vec<&str> = Vec::new();
         for seg in collapsed.split('/') {
-            // Win32 strips trailing dots/spaces per segment ("Photos." ≡
-            // "Photos"); normalize so such spellings compare equal.
-            #[cfg(windows)]
-            let seg = seg.trim_end_matches(['.', ' ']);
-            if seg.is_empty() || seg == "." {
+            if seg.is_empty() {
                 continue;
             }
-            parts.push(seg);
+            match classify_target_segment(seg) {
+                RelSegKindRef::Current => {}
+                RelSegKindRef::Parent => {
+                    // The first two UNC segments (server/share) and a
+                    // leading drive segment are anchors: `..` at the
+                    // anchor depth clamps instead of popping them.
+                    let anchor_len = if is_unc {
+                        2
+                    } else if parts.first().is_some_and(|f| is_drive_anchor(f)) {
+                        1
+                    } else {
+                        0
+                    };
+                    if parts.len() > anchor_len && parts.last() != Some(&"..") {
+                        parts.pop();
+                    } else if !leading_slash && anchor_len == 0 {
+                        parts.push("..");
+                    }
+                }
+                RelSegKindRef::Normal(v) => parts.push(v),
+            }
         }
         let joined = parts.join("/");
-        if collapsed.starts_with("//") && !joined.is_empty() {
+        if is_unc && !joined.is_empty() {
             format!("//{joined}")
         } else if leading_slash && !joined.is_empty() {
             format!("/{joined}")
@@ -117,6 +168,38 @@ fn target_paths_equal(a: &str, b: &str) -> bool {
     }
 }
 
+/// Outcome of reading the `app_settings` blob as a SQLite VALUE (never
+/// via CAST-then-String, which propagates a raw conversion error for
+/// invalid-UTF8 BLOBs and NULLs and bypasses each call site's corrupt
+/// handling): absent row, decodable text, or present-but-corrupt data
+/// (NULL, non-UTF8 blob, or non-text storage in a TEXT column).
+enum SettingsBlob {
+    Missing,
+    Text(String),
+    Corrupt,
+}
+
+fn read_app_settings_blob(conn: &Connection) -> Result<SettingsBlob> {
+    let stored: Option<Value> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get::<_, Value>(0),
+        )
+        .optional()?;
+    Ok(match stored {
+        None => SettingsBlob::Missing,
+        Some(Value::Text(s)) => SettingsBlob::Text(s),
+        Some(Value::Blob(b)) => match String::from_utf8(b) {
+            Ok(s) => SettingsBlob::Text(s),
+            Err(_) => SettingsBlob::Corrupt,
+        },
+        // A present row holding NULL/a number is corrupt data, not an
+        // absent row: callers must not silently manufacture defaults.
+        Some(_) => SettingsBlob::Corrupt,
+    })
+}
+
 /// Sync-direction style normalization for preset `transfer_mode`: only an
 /// explicit "move" stays move; everything else is the safe default "copy".
 /// (Consumers treat anything != "copy" as move, so garbage must never be
@@ -143,31 +226,75 @@ fn normalize_direction(raw: &str) -> Result<&'static str> {
     }
 }
 
-/// True when `abs_path` is under `root`. Canonical-aware first (sync
-/// consumers match via `relative_normalized`, resolving symlink/junction/
-/// subst aliases and `/var`→`/private/var`); lexical normalized comparison
-/// is the fallback for deleted paths. The root prefix is built correctly
-/// for filesystem roots (`/` and `C:/` already end in `/`).
-fn path_under_root(abs_path: &str, root: &str) -> bool {
-    if !root.trim().is_empty() {
-        if let Some(rel) = relative_normalized(Path::new(root), Path::new(abs_path)) {
-            let _ = rel;
-            return true;
+/// Canonicalizes the deepest EXISTING ancestor of `p` and re-appends the
+/// missing tail lexically, so a deleted file under a symlinked root
+/// (`/var`→`/private/var`, junction/subst aliases) still resolves to its
+/// true location. Returns `None` when no ancestor exists at all (e.g. an
+/// absent Windows drive) — containment is then undecidable, not false.
+fn canonicalize_existing_ancestor(p: &Path) -> Option<std::path::PathBuf> {
+    // Clean `..`/`.` spellings first (a trailing `..` has no file_name to
+    // walk from); an empty cleaned form means the current directory.
+    let cleaned = normalize_target_path(&p.to_string_lossy());
+    let effective = if cleaned.is_empty() {
+        ".".to_string()
+    } else {
+        cleaned
+    };
+    let effective_path = Path::new(&effective);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur: Option<&Path> = Some(effective_path);
+    while let Some(c) = cur {
+        // A relative path's ancestor walk bottoms out at "" — that is `.`.
+        let attempt = if c.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            c
+        };
+        if let Ok(canon) = std::fs::canonicalize(attempt) {
+            let mut out = canon;
+            for seg in tail.iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
         }
-        // Canonical mismatch is decisive ONLY when both paths exist (the
-        // file/root still there): fall through to lexical solely for
-        // missing paths, where canonicalize cannot answer.
-        if Path::new(root).exists() && Path::new(abs_path).exists() {
-            return false;
-        }
+        tail.push(c.file_name()?.to_os_string());
+        cur = c.parent();
     }
-    let a = normalize_target_path(abs_path);
-    let r = normalize_target_path(root);
-    if r.is_empty() {
-        return false;
+    None
+}
+
+/// Tri-state containment: `Some(true)` under, `Some(false)` definitely
+/// outside, `None` undecidable (no existing ancestor on some side).
+/// Canonical-aware first (sync consumers match via `relative_normalized`,
+/// resolving symlink/junction/subst aliases and `/var`→`/private/var`);
+/// for missing paths the existing-ancestor reconstruction decides — a
+/// mismatch there is definite because the missing tails contain no
+/// symlinks to resolve. The root prefix is built correctly for
+/// filesystem roots (`/` and `C:/` already end in `/`).
+fn path_containment(abs_path: &str, root: &str) -> Option<bool> {
+    if root.trim().is_empty() || abs_path.trim().is_empty() {
+        // An empty root contains nothing; an empty path is under nothing.
+        return Some(false);
     }
+    if let Some(_rel) = relative_normalized(Path::new(root), Path::new(abs_path)) {
+        return Some(true);
+    }
+    // Canonical mismatch is decisive ONLY when both paths exist (the
+    // file/root still there): fall through to reconstruction solely for
+    // missing paths, where canonicalize cannot answer directly.
+    if Path::new(root).exists() && Path::new(abs_path).exists() {
+        return Some(false);
+    }
+    let canon_root = canonicalize_existing_ancestor(Path::new(root));
+    let canon_abs = canonicalize_existing_ancestor(Path::new(abs_path));
+    let (canon_root, canon_abs) = (canon_root?, canon_abs?);
+    if canon_abs.strip_prefix(&canon_root).is_ok() {
+        return Some(true);
+    }
+    let r = normalize_target_path(&canon_root.to_string_lossy());
+    let a = normalize_target_path(&canon_abs.to_string_lossy());
     if a == r {
-        return true;
+        return Some(true);
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -179,7 +306,7 @@ fn path_under_root(abs_path: &str, root: &str) -> bool {
         } else {
             format!("{r}/")
         };
-        a.starts_with(&prefix)
+        Some(a.starts_with(&prefix))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -188,30 +315,76 @@ fn path_under_root(abs_path: &str, root: &str) -> bool {
         } else {
             format!("{r}/")
         };
-        a.starts_with(&prefix)
+        Some(a.starts_with(&prefix))
     }
 }
 
-/// Canonical-aware target equality: lexical `target_paths_equal`, or both
-/// paths exist and canonicalize to the same location (alias spellings of
-/// the same folder must not wipe sync state).
+/// True when `abs_path` is under `root`. FAIL-CLOSED: undecidable
+/// containment (`path_containment` = `None`, e.g. an unmounted drive)
+/// counts as under, so intentional-update pruning can never delete a
+/// row merely because its root could not be examined.
+fn path_under_root(abs_path: &str, root: &str) -> bool {
+    path_containment(abs_path, root).unwrap_or(true)
+}
+
+/// Canonical-aware target equality. CANONICAL IS DECISIVE when both
+/// paths exist: lexical equality must not short-circuit it, because
+/// spellings that normalize equal can still point at different folders
+/// through a symlinked intermediate (`/link/../y` vs `/y`, case-folded
+/// names on a case-sensitive volume) — and alias spellings of the same
+/// folder must not wipe sync state either. Lexical `target_paths_equal`
+/// is only the fallback when at least one side cannot be canonicalized
+/// (missing/unmounted path).
 fn same_target_path(a: &str, b: &str) -> bool {
-    if target_paths_equal(a, b) {
-        return true;
-    }
     if let (Ok(ca), Ok(cb)) = (
         std::fs::canonicalize(a.trim()),
         std::fs::canonicalize(b.trim()),
     ) {
         return ca == cb;
     }
-    false
+    target_paths_equal(a, b)
 }
 
-/// Cloud remote path: one canonicalization for store AND compare. Separators
-/// unify BEFORE trimming so a leading backslash cannot survive as `/`.
+/// Dedicated CLOUD REMOTE path normalizer for store: trim, unify
+/// separators (before trimming, so a leading backslash cannot survive
+/// as `/`), strip leading/trailing separators, drop empty/`.` segments,
+/// and resolve `..` lexically (pop; unpoppable leading `..` preserved —
+/// it escapes the remote root, a different folder than the clamped
+/// one). Deliberately NOT the local-target normalizer: a remote is not a
+/// Windows filesystem, so no verbatim-prefix stripping, no drive-root
+/// invention (`C:` stays a literal folder name), and no DOS
+/// trailing-dot/space stripping (`Photos.` is a real remote folder).
+/// Case and Unicode form are preserved for storage; comparison folds
+/// NFC via `remote_paths_equal`.
 fn normalize_remote_path(p: &str) -> String {
-    normalize_target_path(p.trim().replace('\\', "/").trim_matches('/'))
+    let unified = p.trim().replace('\\', "/");
+    let trimmed = unified.trim_matches('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last() == Some(&"..") || parts.is_empty() {
+                    parts.push("..");
+                } else {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Remote-path equality: dedicated normalization on both sides plus an
+/// NFC fold, so a legacy NFD-stored path re-saved in NFC (or vice versa)
+/// is not a target change. Storage keeps uploading the caller's form;
+/// only the comparison folds.
+fn remote_paths_equal(a: &str, b: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization as _;
+    let na: String = normalize_remote_path(a).nfc().collect();
+    let nb: String = normalize_remote_path(b).nfc().collect();
+    na == nb
 }
 
 /// External relative dest compare: exact after normalization + NFC fold
@@ -228,33 +401,122 @@ fn dest_paths_equal(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// A volume id is a REAL identifier only when non-empty and not one of the
-/// synthetic fallbacks (`label:<name>`, `serial:<hex>`).
-fn is_real_volume_id(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let lower = t.to_ascii_lowercase();
-    !(lower.starts_with("label:") || lower.starts_with("serial:"))
+/// Kind of a stored volume identifier: a REAL id (GUID/UUID), one of the
+/// synthetic fallbacks (`label:<name>`, `serial:<hex>`), or empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeIdKind {
+    Real,
+    Label,
+    Serial,
+    Empty,
 }
 
-/// Canonical stored form for intentional-update abs paths: shared by
-/// record + migration cleanup so legacy spellings dedupe against new rows.
-/// `normalize_target_path` (segment collapse, verbatim strip) + NFC +
-/// case-fold on case-insensitive hosts.
-fn canonical_intentional_path(p: &str) -> String {
+fn volume_id_kind(s: &str) -> VolumeIdKind {
+    let t = s.trim();
+    if t.is_empty() {
+        VolumeIdKind::Empty
+    } else if t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("label:")) {
+        VolumeIdKind::Label
+    } else if t
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("serial:"))
+    {
+        VolumeIdKind::Serial
+    } else {
+        VolumeIdKind::Real
+    }
+}
+
+/// Same-kind volume-id equality: real/serial ids compare ASCII-case-
+/// insensitively; `label:` ids compare their name suffixes with the
+/// label fold (trim + NFC + Unicode lowercase).
+fn volume_ids_equal_same_kind(kind: VolumeIdKind, a: &str, b: &str) -> bool {
+    match kind {
+        VolumeIdKind::Real | VolumeIdKind::Serial => a.trim().eq_ignore_ascii_case(b.trim()),
+        VolumeIdKind::Label => {
+            fn label_suffix(s: &str) -> &str {
+                match s.trim().split_once(':') {
+                    Some((_, rest)) => rest,
+                    None => "",
+                }
+            }
+            let (sa, sb) = (label_suffix(a), label_suffix(b));
+            if sa.trim().is_empty() && sb.trim().is_empty() {
+                return true;
+            }
+            volume_labels_equal(sa, sb)
+        }
+        VolumeIdKind::Empty => a.trim().is_empty() && b.trim().is_empty(),
+    }
+}
+
+/// Kind-aware volume identity for external-profile target changes.
+///
+/// Same kind (Real/Label/Serial) decides by ID equality alone. Equal ids
+/// prove the same drive regardless of the label fields (an identical
+/// serial with a renamed/empty label must not wipe every save), and
+/// different ids prove a drive swap even when the label is unchanged
+/// (a same-label replacement must not carry manifest/applied/freshness
+/// onto new media).
+///
+/// Cross-kind (e.g. a synthetic serial adopting a real GUID for the same
+/// drive) and either-side-empty fall back to label identity; empty labels
+/// prove nothing, so that path fails safe as changed.
+fn volume_identity_changed(
+    stored_id: &str,
+    stored_label: &str,
+    new_id: &str,
+    new_label: &str,
+) -> bool {
+    let (sk, nk) = (volume_id_kind(stored_id), volume_id_kind(new_id));
+    if sk == nk && sk != VolumeIdKind::Empty {
+        return !volume_ids_equal_same_kind(sk, stored_id, new_id);
+    }
+    !volume_labels_equal(stored_label, new_label)
+}
+
+/// Stored form for intentional-update abs paths: `normalize_target_path`
+/// (segment collapse + `..` resolution, verbatim strip) + NFC, with CASE
+/// PRESERVED — consumers match the stored path against real files, so
+/// folding it destroyed the very spelling they need. Shared by record +
+/// migration cleanup.
+fn stored_intentional_path(p: &str) -> String {
     use unicode_normalization::UnicodeNormalization as _;
-    let normalized = normalize_target_path(p);
-    let nfc: String = normalized.nfc().collect();
+    normalize_target_path(p).nfc().collect()
+}
+
+/// Folded DEDUPE KEY for intentional-update abs paths (never stored):
+/// the stored form plus case-fold on case-insensitive hosts, so legacy
+/// spellings dedupe against new rows without mutating the keeper's path.
+fn intentional_dedupe_key(p: &str) -> String {
+    let stored = stored_intentional_path(p);
     #[cfg(any(windows, target_os = "macos"))]
     {
-        nfc.to_lowercase()
+        stored.to_lowercase()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        nfc
+        stored
     }
+}
+
+/// True when a stored intentional path is empty or a filesystem root
+/// (`/`, `C:/`, a bare UNC share). Such a row can never name a hashed
+/// file: it would strand forever (no consumer can derive a relative
+/// path from it, so it can never be marked applied or pruned).
+fn intentional_path_is_empty_or_root(stored: &str) -> bool {
+    if stored.is_empty() || stored == "/" {
+        return true;
+    }
+    let b = stored.as_bytes();
+    if b.len() == 3 && b[1] == b':' && b[2] == b'/' && b[0].is_ascii_alphabetic() {
+        return true;
+    }
+    if let Some(rest) = stored.strip_prefix("//") {
+        // Bare UNC host/share (`//server`, `//server/share`) is a root.
+        return rest.split('/').filter(|s| !s.is_empty()).count() <= 2;
+    }
+    false
 }
 
 /// Label identity: trim + NFC + Unicode lowercase; both must be non-empty
@@ -332,6 +594,9 @@ fn prune_intentional_updates_in_tx(tx: &rusqlite::Transaction) -> Result<()> {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (uid, abs_path) in &updates {
+        // Fail-closed: `path_under_root` only returns false on DEFINITE
+        // outside evidence; undecidable containment (unmounted drive, no
+        // existing ancestor) retains the row instead of pruning it.
         let deletable = profiles.iter().all(|(kind, pid, root)| {
             applied.contains(&(uid.clone(), kind.clone(), pid.clone()))
                 || !path_under_root(abs_path, root)
@@ -554,6 +819,19 @@ impl DbHandle {
                 );
             }
         }
+        // Snapshot whether migration 0003 was recorded BEFORE this migrate
+        // runs. The loop below inserts the v3 row itself, so re-querying
+        // later would always see it — a pre-0003 drift column (nullable
+        // `direction` with NULLs) would then fail the recorded-v3 checks
+        // forever instead of being repaired. Drift verdicts below must
+        // use this snapshot, never a post-loop re-read.
+        let v3_recorded_before: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 3",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
         for (ver, sql) in migrations {
             let applied: Option<i64> = tx
                 .query_row(
@@ -642,15 +920,9 @@ impl DbHandle {
                         // have opted out of downloads (push_only): inventing
                         // 'two_way_additive' would silently re-enable them.
                         // Fail closed; repair only for pre-0003 drift where
-                        // no direction was ever recorded.
-                        let v3_recorded: Option<i64> = tx
-                            .query_row(
-                                "SELECT version FROM schema_migrations WHERE version = 3",
-                                [],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        if v3_recorded.is_some() {
+                        // no direction was ever recorded (snapshot taken
+                        // before this migrate inserted the v3 row).
+                        if v3_recorded_before.is_some() {
                             anyhow::bail!(
                                 "database is missing cloud_profiles.direction although migration 0003 is recorded (partially restored state.db); refusing to open rather than guessing sync directions"
                             );
@@ -714,6 +986,7 @@ impl DbHandle {
                 "intentional_updates",
                 "intentional_update_applied",
                 "jobs",
+                "job_items",
                 "cloud_profiles",
             ];
             let mut missing: Vec<&str> = Vec::new();
@@ -745,14 +1018,10 @@ impl DbHandle {
                 |r| r.get(0),
             )?;
             if null_dirs > 0 {
-                let v3_recorded: Option<i64> = tx
-                    .query_row(
-                        "SELECT version FROM schema_migrations WHERE version = 3",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if v3_recorded.is_some() {
+                // Pre-migrate snapshot (see above): this same tx inserted
+                // the v3 row, so a re-read here would always fail closed
+                // and brick a repairable pre-0003 drift column forever.
+                if v3_recorded_before.is_some() {
                     anyhow::bail!(
                         "database has NULL cloud_profiles.direction although migration 0003 is recorded; refusing to open rather than guessing sync directions"
                     );
@@ -765,8 +1034,9 @@ impl DbHandle {
         }
         // Normalize pre-existing intentional-update rows (verbatim/unnormalized
         // legacy triples can never dedupe again and strand chains forever):
-        // canonical path + trimmed/lowered MD5s, collapse duplicates keeping
-        // the earliest row (remapping applied rows), drop no-op/empty rows.
+        // case-preserved stored path (folded dedupe key) + trimmed/lowered
+        // MD5s, collapse duplicates keeping the earliest row (remapping
+        // applied rows), drop no-op/empty/root rows.
         {
             let rows: Vec<(String, String, String, String)> = {
                 let mut stmt = tx.prepare(
@@ -787,15 +1057,18 @@ impl DbHandle {
             for (id, abs_path, pre_md5, post_md5) in rows {
                 let pre = pre_md5.trim().to_ascii_lowercase();
                 let post = post_md5.trim().to_ascii_lowercase();
-                if pre.is_empty() || post.is_empty() || pre == post {
+                // Stored form preserves case; the folded form is only the
+                // dedupe key. Empty/root paths can never name a file.
+                let stored = stored_intentional_path(&abs_path);
+                if pre.is_empty()
+                    || post.is_empty()
+                    || pre == post
+                    || intentional_path_is_empty_or_root(&stored)
+                {
                     tx.execute("DELETE FROM intentional_updates WHERE id = ?1", params![id])?;
                     continue;
                 }
-                let key = (
-                    canonical_intentional_path(&abs_path),
-                    pre.clone(),
-                    post.clone(),
-                );
+                let key = (intentional_dedupe_key(&stored), pre.clone(), post.clone());
                 if let Some(keeper) = keepers.get(&key) {
                     // Remap applied rows without PK collisions (keeper may
                     // already have the same profile applied).
@@ -814,7 +1087,7 @@ impl DbHandle {
                 } else {
                     tx.execute(
                         "UPDATE intentional_updates SET abs_path = ?1, pre_md5 = ?2, post_md5 = ?3 WHERE id = ?4",
-                        params![key.0, pre, post, id],
+                        params![stored, pre, post, id],
                     )?;
                     keepers.insert(key, id);
                 }
@@ -830,8 +1103,11 @@ impl DbHandle {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let preset_ids: Vec<(String, i64)> = {
-            let mut stmt =
-                tx.prepare("SELECT id, is_default FROM import_presets ORDER BY name ASC")?;
+            // CAST id/name so BLOB-stored text (valid UTF-8) reads instead
+            // of aborting startup on a conversion error.
+            let mut stmt = tx.prepare(
+                "SELECT CAST(id AS TEXT), is_default FROM import_presets ORDER BY CAST(name AS TEXT) ASC",
+            )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -840,22 +1116,19 @@ impl DbHandle {
             // Seed from settings when readable; a corrupt settings blob must not
             // block startup here, but it is also never persisted back over itself.
             let defaults: AppSettings = {
-                let raw_opt: Option<String> = tx
-                    .query_row(
-                        "SELECT CAST(value_json AS TEXT) FROM settings WHERE key = 'app_settings'",
-                        [],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?;
-                match raw_opt {
-                    None => AppSettings::default(),
-                    Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
+                match read_app_settings_blob(&tx)? {
+                    SettingsBlob::Missing => AppSettings::default(),
+                    SettingsBlob::Text(raw) => match serde_json::from_str::<AppSettings>(&raw) {
                         Ok(s) => s.sanitized(),
                         Err(err) => {
                             tracing::error!(error = %err, "settings unreadable during default preset seeding; using defaults in memory only");
                             AppSettings::default()
                         }
                     },
+                    SettingsBlob::Corrupt => {
+                        tracing::error!("settings blob is not valid UTF-8 text during default preset seeding; using defaults in memory only");
+                        AppSettings::default()
+                    }
                 }
             };
             // Seeded built-in is THE default only when no default exists yet.
@@ -884,21 +1157,22 @@ impl DbHandle {
         }
         // Enforce exactly-one-default (repairs legacy/hand-edited DBs).
         let defaults_now: Vec<String> = {
-            let mut stmt = tx
-                .prepare("SELECT id FROM import_presets WHERE is_default != 0 ORDER BY name ASC")?;
+            let mut stmt = tx.prepare(
+                "SELECT CAST(id AS TEXT) FROM import_presets WHERE is_default != 0 ORDER BY CAST(name AS TEXT) ASC",
+            )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         if defaults_now.is_empty() {
             // Promote built-in if present, else first by name.
             let promoted = tx.execute(
-                "UPDATE import_presets SET is_default = 1 WHERE id = 'default-photo-dump'",
+                "UPDATE import_presets SET is_default = 1 WHERE CAST(id AS TEXT) = 'default-photo-dump'",
                 [],
             )?;
             if promoted == 0 {
                 tx.execute(
-                    "UPDATE import_presets SET is_default = 1 WHERE id = (
-                        SELECT id FROM import_presets ORDER BY name ASC LIMIT 1
+                    "UPDATE import_presets SET is_default = 1 WHERE CAST(id AS TEXT) = (
+                        SELECT CAST(id AS TEXT) FROM import_presets ORDER BY CAST(name AS TEXT) ASC LIMIT 1
                     )",
                     [],
                 )?;
@@ -911,7 +1185,7 @@ impl DbHandle {
                 defaults_now[0].clone()
             };
             tx.execute(
-                "UPDATE import_presets SET is_default = 0 WHERE id != ?1",
+                "UPDATE import_presets SET is_default = 0 WHERE CAST(id AS TEXT) != ?1",
                 params![keep],
             )?;
         }
@@ -923,27 +1197,24 @@ impl DbHandle {
 
     pub fn load_settings(&self) -> Result<AppSettings> {
         let conn = self.conn.lock();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT CAST(value_json AS TEXT) FROM settings WHERE key = 'app_settings'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(s) => match serde_json::from_str::<AppSettings>(&s) {
+        // Present-but-corrupt must NOT silently become factory defaults:
+        // callers load-modify-save the whole document, which would
+        // irreversibly destroy the stored settings (and preset). The
+        // Value read routes invalid-UTF8/NULL blobs into that same
+        // corrupt policy instead of leaking a conversion error.
+        match read_app_settings_blob(&conn)? {
+            SettingsBlob::Text(s) => match serde_json::from_str::<AppSettings>(&s) {
                 Ok(parsed) => Ok(parsed.sanitized()),
-                Err(err) => {
-                    // Present-but-corrupt must NOT silently become factory defaults:
-                    // callers load-modify-save the whole document, which would
-                    // irreversibly destroy the stored settings (and preset).
-                    Err(err).context(
-                        "stored app_settings are corrupt or from an incompatible version; \
-                         refusing to replace them with defaults",
-                    )
-                }
+                Err(err) => Err(err).context(
+                    "stored app_settings are corrupt or from an incompatible version; \
+                     refusing to replace them with defaults",
+                ),
             },
-            None => Ok(AppSettings::default().sanitized()),
+            SettingsBlob::Corrupt => anyhow::bail!(
+                "stored app_settings are corrupt or from an incompatible version; \
+                 refusing to replace them with defaults"
+            ),
+            SettingsBlob::Missing => Ok(AppSettings::default().sanitized()),
         }
     }
 
@@ -971,7 +1242,7 @@ impl DbHandle {
                 transfer_mode = ?8,
                 eject_after = ?9,
                 updated_at = ?10
-             WHERE id = 'default-photo-dump'",
+             WHERE CAST(id AS TEXT) = 'default-photo-dump'",
             params![
                 settings.default_import_root,
                 settings.folder_template,
@@ -1026,11 +1297,16 @@ impl DbHandle {
 
     pub fn list_import_presets(&self) -> Result<Vec<ImportPreset>> {
         let conn = self.conn.lock();
+        // CAST every TEXT column so BLOB-stored text (valid UTF-8) reads
+        // instead of aborting the whole list; `transfer_mode` is the one
+        // exception, read as a raw Value below because CAST retains
+        // invalid-UTF8 bytes that a String read would reject.
         let mut stmt = conn.prepare(
-            "SELECT id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder, video_folder,
-                    default_categories_json, COALESCE(CAST(transfer_mode AS TEXT), 'copy'), auto_geotag, auto_cloud_sync, auto_external_sync,
+            "SELECT CAST(id AS TEXT), CAST(name AS TEXT), CAST(root_path AS TEXT), CAST(folder_template AS TEXT),
+                    CAST(date_format AS TEXT), CAST(raw_folder AS TEXT), CAST(jpeg_folder AS TEXT), CAST(video_folder AS TEXT),
+                    CAST(default_categories_json AS TEXT), transfer_mode, auto_geotag, auto_cloud_sync, auto_external_sync,
                     eject_after, is_default
-             FROM import_presets ORDER BY is_default DESC, name ASC",
+             FROM import_presets ORDER BY is_default DESC, CAST(name AS TEXT) ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let cats_raw: String = r.get(8)?;
@@ -1053,10 +1329,15 @@ impl DbHandle {
                 default_categories,
                 // Normalize legacy rows on read: anything but explicit
                 // "move" is the safe "copy" (never a destructive surprise).
-                // COALESCE: a NULL/BLOB row must not abort the whole list.
-                transfer_mode: normalize_transfer_mode(
-                    &r.get::<_, Option<String>>(9)?.unwrap_or_default(),
-                ),
+                // Read as a VALUE: a NULL/invalid-UTF8 BLOB row must not
+                // abort the whole list — BLOB bytes decode lossily (the
+                // replacement chars are garbage != "move" -> "copy"),
+                // NULL/other types fall back to "" -> "copy".
+                transfer_mode: normalize_transfer_mode(&match r.get::<_, Value>(9)? {
+                    Value::Text(s) => s,
+                    Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+                    _ => String::new(),
+                }),
                 auto_geotag: r.get::<_, i64>(10)? != 0,
                 auto_cloud_sync: r.get::<_, i64>(11)? != 0,
                 auto_external_sync: r.get::<_, i64>(12)? != 0,
@@ -1081,7 +1362,7 @@ impl DbHandle {
         // is being promoted by this same call).
         let existing_is_default: Option<i64> = tx
             .query_row(
-                "SELECT is_default FROM import_presets WHERE id = ?1",
+                "SELECT is_default FROM import_presets WHERE CAST(id AS TEXT) = ?1",
                 params![id],
                 |r| r.get(0),
             )
@@ -1091,6 +1372,14 @@ impl DbHandle {
             tx.execute("UPDATE import_presets SET is_default = 0", [])?;
         }
         let now = Utc::now().to_rfc3339();
+        // A BLOB-stored id is storage-class-distinct from the TEXT id we
+        // are about to insert, so ON CONFLICT(id) would miss it and
+        // duplicate the logical row. Replace any blob-stored twin first
+        // (normal TEXT rows take the ON CONFLICT update path below).
+        tx.execute(
+            "DELETE FROM import_presets WHERE CAST(id AS TEXT) = ?1 AND typeof(id) = 'blob'",
+            params![id],
+        )?;
         tx.execute(
             "INSERT INTO import_presets (
                 id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder, video_folder,
@@ -1126,25 +1415,24 @@ impl DbHandle {
         // Keep `app_settings` aligned when the built-in default preset is edited directly
         // so subsequent `save_settings` / auto-launch toggles never revert preset edits.
         if id == "default-photo-dump" {
-            let raw_opt: Option<String> = tx
-                .query_row(
-                    "SELECT CAST(value_json AS TEXT) FROM settings WHERE key = 'app_settings'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?;
             // Corrupt stored settings: fail the sync (not the preset upsert) by
             // skipping the overwrite, preserving the blob for recovery instead
-            // of replacing it with defaults derived from this preset.
-            let mut settings_opt: Option<AppSettings> = match raw_opt {
-                None => Some(AppSettings::default()),
-                Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
+            // of replacing it with defaults derived from this preset. The
+            // Value read routes invalid-UTF8/NULL blobs into this same skip
+            // policy instead of rolling back the preset upsert.
+            let mut settings_opt: Option<AppSettings> = match read_app_settings_blob(&tx)? {
+                SettingsBlob::Missing => Some(AppSettings::default()),
+                SettingsBlob::Text(raw) => match serde_json::from_str::<AppSettings>(&raw) {
                     Ok(s) => Some(s),
                     Err(err) => {
                         tracing::error!(error = %err, "stored app_settings corrupt; skipping preset->settings sync to preserve it");
                         None
                     }
                 },
+                SettingsBlob::Corrupt => {
+                    tracing::error!("stored app_settings blob is not valid UTF-8 text; skipping preset->settings sync to preserve it");
+                    None
+                }
             };
             if let Some(settings) = settings_opt.as_mut() {
                 settings.default_import_root = preset.root_path.clone();
@@ -1177,7 +1465,7 @@ impl DbHandle {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let was_default: Option<i64> = tx
             .query_row(
-                "SELECT is_default FROM import_presets WHERE id = ?1",
+                "SELECT is_default FROM import_presets WHERE CAST(id AS TEXT) = ?1",
                 params![id],
                 |r| r.get(0),
             )
@@ -1187,33 +1475,33 @@ impl DbHandle {
             // clearing every other default so exactly one remains.
             let promoted = tx.execute(
                 "UPDATE import_presets SET is_default = 1
-                 WHERE id = 'default-photo-dump'",
+                 WHERE CAST(id AS TEXT) = 'default-photo-dump'",
                 [],
             )?;
             if promoted > 0 {
                 tx.execute(
-                    "UPDATE import_presets SET is_default = 0 WHERE id != 'default-photo-dump'",
+                    "UPDATE import_presets SET is_default = 0 WHERE CAST(id AS TEXT) != 'default-photo-dump'",
                     [],
                 )?;
             }
             if promoted == 0 {
                 let successor: Option<String> = tx
                     .query_row(
-                        "SELECT id FROM import_presets WHERE id != ?1 ORDER BY name ASC LIMIT 1",
+                        "SELECT CAST(id AS TEXT) FROM import_presets WHERE CAST(id AS TEXT) != ?1 ORDER BY CAST(name AS TEXT) ASC LIMIT 1",
                         params![id],
                         |r| r.get(0),
                     )
                     .optional()?;
                 let promoted_existing = match &successor {
                     Some(sid) => tx.execute(
-                        "UPDATE import_presets SET is_default = 1 WHERE id = ?1",
+                        "UPDATE import_presets SET is_default = 1 WHERE CAST(id AS TEXT) = ?1",
                         params![sid],
                     )?,
                     None => 0,
                 };
                 if let Some(sid) = &successor {
                     tx.execute(
-                        "UPDATE import_presets SET is_default = 0 WHERE id != ?1",
+                        "UPDATE import_presets SET is_default = 0 WHERE CAST(id AS TEXT) != ?1",
                         params![sid],
                     )?;
                 }
@@ -1223,22 +1511,25 @@ impl DbHandle {
                     // so a default always exists instead of leaving the DB
                     // preset-less until reopen.
                     let seed_settings: AppSettings = {
-                        let raw_opt: Option<String> = tx
-                            .query_row(
-                                "SELECT CAST(value_json AS TEXT) FROM settings WHERE key = 'app_settings'",
-                                [],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .optional()?;
-                        match raw_opt {
-                            None => AppSettings::default(),
-                            Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
-                                Ok(s) => s,
-                                Err(err) => {
-                                    tracing::error!(error = %err, "settings corrupt during sole-default preset seeding; seeding factory defaults (blob preserved)");
-                                    AppSettings::default()
+                        // Value read: an invalid-UTF8/NULL blob takes the
+                        // same factory-defaults seeding path as a parse
+                        // failure (blob preserved) instead of rolling
+                        // back the whole delete.
+                        match read_app_settings_blob(&tx)? {
+                            SettingsBlob::Missing => AppSettings::default(),
+                            SettingsBlob::Text(raw) => {
+                                match serde_json::from_str::<AppSettings>(&raw) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        tracing::error!(error = %err, "settings corrupt during sole-default preset seeding; seeding factory defaults (blob preserved)");
+                                        AppSettings::default()
+                                    }
                                 }
-                            },
+                            }
+                            SettingsBlob::Corrupt => {
+                                tracing::error!("settings blob is not valid UTF-8 text during sole-default preset seeding; seeding factory defaults (blob preserved)");
+                                AppSettings::default()
+                            }
                         }
                     };
                     let seed_settings = seed_settings.sanitized();
@@ -1266,7 +1557,10 @@ impl DbHandle {
                 }
             }
         }
-        tx.execute("DELETE FROM import_presets WHERE id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM import_presets WHERE CAST(id AS TEXT) = ?1",
+            params![id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1365,7 +1659,7 @@ impl DbHandle {
         let target_changed = existing_target.as_ref().is_some_and(|(lr, rn, rp, _)| {
             !same_target_path(lr, &local_root_n)
                 || rn.trim().trim_end_matches(':') != remote_name_n
-                || normalize_remote_path(rp) != remote_path_n
+                || !remote_paths_equal(rp, &remote_path_n)
         });
         // Normalize the STORED side too: legacy "Push_Only"/"push_only "
         // re-saved with the same semantics is not a direction change.
@@ -1610,18 +1904,13 @@ impl DbHandle {
             )
             .optional()?;
         let target_changed = existing_target.as_ref().is_some_and(|(lr, vu, vl, rd, _)| {
-            // Real UUIDs decide only when BOTH sides have one (synthetic
-            // `label:`/`serial:` ids are unstable and must not pose as
-            // UUIDs — adoption of a real GUID for the same drive is not a
-            // change); otherwise the label decides, and empty labels prove
-            // nothing (treated as changed, fail-safe wipe).
-            let both_real = is_real_volume_id(vu) && is_real_volume_id(&volume_uuid_n);
-            let identity_changed = if both_real {
-                !vu.trim().eq_ignore_ascii_case(volume_uuid_n.trim())
-                    && vu.trim() != volume_uuid_n.trim()
-            } else {
-                !volume_labels_equal(vl, &volume_label_n)
-            };
+            // Kind-aware identity (see `volume_identity_changed`): same-kind
+            // ids decide alone — a same-label drive swap captured by a
+            // differing serial/GUID/label-id IS a change, while an
+            // identical serial with a renamed/empty label is not. Only
+            // cross-kind/empty sides fall back to the label; empty labels
+            // prove nothing (treated as changed, fail-safe wipe).
+            let identity_changed = volume_identity_changed(vu, vl, &volume_uuid_n, &volume_label_n);
             // Dest path lives on the VOLUME: exact normalized compare (no
             // host-OS case folding — a case-only edit on a case-sensitive
             // volume is a different folder and must wipe).
@@ -1907,12 +2196,20 @@ impl DbHandle {
             return Ok(());
         }
         let conn = self.conn.lock();
-        // One shared canonicalizer for store AND dedupe (segment collapse,
-        // verbatim strip, NFC, case-fold): `//`, `/./`, and `\\?\` spellings
-        // of the same file must not insert duplicate rows (duplicates
-        // strand the consumer's backward chain-walk forever).
-        let abs_path_n = canonical_intentional_path(abs_path);
-        // Dedupe against canonical forms of EXISTING rows too (legacy rows
+        // Split stored form from dedupe key: the STORED path preserves
+        // case (consumers match it against real files), while the folded
+        // key (segment collapse, verbatim strip, NFC, case-fold on
+        // case-insensitive hosts) decides duplication — `//`, `/./`, and
+        // `\\?\` spellings of the same file must not insert duplicate
+        // rows (duplicates strand the consumer's backward chain-walk
+        // forever). Empty/root paths can never name a hashed file and
+        // are rejected like the empty-MD5 no-ops above.
+        let stored = stored_intentional_path(abs_path);
+        if intentional_path_is_empty_or_root(&stored) {
+            return Ok(());
+        }
+        let dedupe_key = intentional_dedupe_key(&stored);
+        // Dedupe against folded keys of EXISTING rows too (legacy rows
         // written before this normalization may be spelled differently).
         let duplicate = {
             let mut stmt =
@@ -1927,7 +2224,7 @@ impl DbHandle {
             let mut found = false;
             for row in rows {
                 let (ep, epre, epost) = row?;
-                if canonical_intentional_path(&ep) == abs_path_n
+                if intentional_dedupe_key(&ep) == dedupe_key
                     && epre.trim().to_ascii_lowercase() == pre
                     && epost.trim().to_ascii_lowercase() == post
                 {
@@ -1945,7 +2242,7 @@ impl DbHandle {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 Uuid::new_v4().to_string(),
-                abs_path_n,
+                stored,
                 pre,
                 post,
                 reason,
@@ -2339,7 +2636,9 @@ mod tests {
         db.add_job_item(&job, "import", "a.jpg", None, "done", 100, None)
             .unwrap();
         db.update_job_totals(&job, 5, 500).unwrap();
-        db.finish_job(&job, "succeeded", 5, 0, 0, 500, Some("{}"), None)
+        // Distinct values per count column so a swapped/misread column
+        // cannot pass by coincidence.
+        db.finish_job(&job, "succeeded", 5, 2, 1, 500, Some("{}"), None)
             .unwrap();
 
         // Double-finish bails; totals/items after finish bail; invalid
@@ -2370,32 +2669,56 @@ mod tests {
             .unwrap();
         let jobs = db.list_jobs(10).unwrap();
         let j2 = jobs.iter().find(|j| j.id == job2).unwrap();
+        assert_eq!(j2.kind, "cloud");
+        assert_eq!(j2.title, "Sync");
+        assert_eq!(j2.status, "failed");
+        assert!(!j2.started_at.is_empty());
+        assert!(j2
+            .started_at
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .is_ok());
         assert_eq!(j2.files_done, 0);
+        assert_eq!(j2.files_skipped, 0);
         assert_eq!(j2.bytes_done, 0);
         assert_eq!(j2.files_failed, 3);
-        // Happy-path readback: totals/counts/summary round-trip distinctly.
+        assert_eq!(j2.error_message.as_deref(), Some("err"));
+        assert_eq!(j2.summary_json, None);
+        // Happy-path readback: every field round-trips distinctly.
         let j1 = jobs.iter().find(|j| j.id == job).unwrap();
+        assert_eq!(j1.kind, "pipeline");
+        assert_eq!(j1.title, "Import");
         assert_eq!(j1.status, "succeeded");
+        assert!(!j1.started_at.is_empty());
+        assert!(j1
+            .started_at
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .is_ok());
         assert_eq!(j1.files_total, 5);
         assert_eq!(j1.bytes_total, 500);
         assert_eq!(j1.files_done, 5);
-        assert_eq!(j1.files_failed, 0);
+        assert_eq!(j1.files_skipped, 2);
+        assert_eq!(j1.files_failed, 1);
         assert_eq!(j1.bytes_done, 500);
         assert_eq!(j1.summary_json.as_deref(), Some("{}"));
+        assert_eq!(j1.error_message, None);
         assert!(j1.finished_at.is_some());
+        // list_jobs ordering (started_at DESC, rowid DESC tiebreak):
+        // job2 was created after job, at most two jobs exist so far.
+        let ordered_ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(ordered_ids, vec![job2.as_str(), job.as_str()]);
+        assert!(jobs[0].started_at >= jobs[1].started_at);
+        // list_jobs limit clamp edges: <=0 defaults to 100, 1 keeps the
+        // newest only, an oversized limit caps at 1000 (still all here).
+        assert_eq!(db.list_jobs(1).unwrap().len(), 1);
+        assert_eq!(db.list_jobs(1).unwrap()[0].id, job2);
+        assert_eq!(db.list_jobs(0).unwrap().len(), 2);
+        assert_eq!(db.list_jobs(-5).unwrap().len(), 2);
+        assert_eq!(db.list_jobs(1_000_000).unwrap().len(), 2);
 
-        // Prune actually EVICTS oldest finished jobs (keep floored at 50):
-        // seed 55 more finished jobs with items, then prune.
-        let mut seeded: Vec<String> = Vec::new();
-        for i in 0..55 {
-            let jid = db.create_job("cloud", &format!("Seed{i}"), 1, 1).unwrap();
-            db.add_job_item(&jid, "cloud", &format!("s{i}.jpg"), None, "done", 1, None)
-                .unwrap();
-            db.finish_job(&jid, "succeeded", 1, 0, 0, 1, None, None)
-                .unwrap();
-            seeded.push(jid);
-        }
-        // Prune keeps running jobs (and their items) but cascades old finished.
+        // Prune actually EVICTS oldest finished jobs (keep floored at 50).
+        // The RUNNING job is created BEFORE the seeds: it is the oldest
+        // row overall, so it must neither consume a finished keep-slot
+        // nor fall to eviction — exact counts below pin both halves.
         let running = db.create_job("geotag", "Tag", 1, 1).unwrap();
         db.add_job_item(
             &running,
@@ -2407,12 +2730,28 @@ mod tests {
             Some("ok"),
         )
         .unwrap();
+        let mut seeded: Vec<String> = Vec::new();
+        for i in 0..55 {
+            let jid = db.create_job("cloud", &format!("Seed{i}"), 1, 1).unwrap();
+            db.add_job_item(&jid, "cloud", &format!("s{i}.jpg"), None, "done", 1, None)
+                .unwrap();
+            db.finish_job(&jid, "succeeded", 1, 0, 0, 1, None, None)
+                .unwrap();
+            seeded.push(jid);
+        }
+        // Finished so far: job + job2 + 55 seeds = 57; running excluded.
         db.prune_old_jobs(50).unwrap();
         let after = db.list_jobs(200).unwrap();
+        assert_eq!(after.len(), 51, "50 newest finished + 1 running");
+        assert_eq!(after.iter().filter(|j| j.status != "running").count(), 50);
+        assert_eq!(after.iter().filter(|j| j.status == "running").count(), 1);
         assert!(after.iter().any(|j| j.id == running));
-        // Oldest finished (the original job + earliest seeds) evicted…
+        // Oldest finished (job, job2, seeds 0..=4) evicted; seed 5 is the
+        // exact keep boundary and survives…
         assert!(!after.iter().any(|j| j.id == job));
         assert!(!after.iter().any(|j| j.id == seeded[0]));
+        assert!(!after.iter().any(|j| j.id == seeded[4]));
+        assert!(after.iter().any(|j| j.id == seeded[5]));
         // …their items cascade-deleted…
         assert_eq!(db.list_job_items_offset(&job, 10, 0).unwrap().len(), 0);
         assert_eq!(
@@ -2434,8 +2773,73 @@ mod tests {
         assert_eq!(items[0].status, "done");
         assert_eq!(items[0].bytes, 7);
         assert_eq!(items[0].message.as_deref(), Some("ok"));
+        // Floor: prune_old_jobs(0) clamps the keep count to 50 — nothing
+        // further is evicted and the running job is untouched.
+        db.prune_old_jobs(0).unwrap();
+        let after_floor = db.list_jobs(200).unwrap();
+        assert_eq!(after_floor.len(), 51);
+        assert_eq!(
+            after_floor.iter().filter(|j| j.status != "running").count(),
+            50
+        );
+        assert!(after_floor.iter().any(|j| j.id == seeded[5]));
+        assert!(after_floor.iter().any(|j| j.id == running));
+        // list_jobs limit clamp edges at this known population (51):
+        // <=0 defaults to 100 (all), oversized caps at 1000 (still all).
+        assert_eq!(db.list_jobs(0).unwrap().len(), 51);
+        assert_eq!(db.list_jobs(-3).unwrap().len(), 51);
+        assert_eq!(db.list_jobs(1_000_000).unwrap().len(), 51);
+        assert_eq!(db.list_jobs(2).unwrap().len(), 2);
+        // Negative inputs clamp on the still-running job: totals and
+        // item bytes are stored as 0, never negative.
+        db.update_job_totals(&running, -9, -9).unwrap();
+        db.add_job_item(&running, "geotag", "neg.jpg", None, "done", -5, None)
+            .unwrap();
+        let running_now = db
+            .list_jobs(200)
+            .unwrap()
+            .iter()
+            .find(|j| j.id == running)
+            .unwrap()
+            .clone();
+        assert_eq!(running_now.files_total, 0);
+        assert_eq!(running_now.bytes_total, 0);
+        let running_items = db.list_job_items(&running, 500).unwrap();
+        assert_eq!(running_items.len(), 2);
+        assert_eq!(running_items[1].source_path, "neg.jpg");
+        assert_eq!(running_items[1].bytes, 0);
         db.finish_job(&running, "succeeded", 1, 0, 0, 1, None, None)
             .unwrap();
+
+        // create_job/update_job_totals/finish_job negative clamps on a
+        // dedicated job, with distinct kind/title/error readback.
+        let neg = db.create_job("neg-kind", "NegTitle", -7, -9).unwrap();
+        {
+            let jobs = db.list_jobs(200).unwrap();
+            let n = jobs.iter().find(|j| j.id == neg).unwrap();
+            assert_eq!(n.kind, "neg-kind");
+            assert_eq!(n.title, "NegTitle");
+            assert_eq!(n.status, "running");
+            assert_eq!(n.files_total, 0);
+            assert_eq!(n.bytes_total, 0);
+        }
+        db.update_job_totals(&neg, -3, -4).unwrap();
+        db.add_job_item(&neg, "neg", "n.jpg", None, "done", -5, None)
+            .unwrap();
+        assert_eq!(db.list_job_items(&neg, 10).unwrap()[0].bytes, 0);
+        db.finish_job(&neg, "failed", -1, -2, -3, -4, None, Some("neg-err"))
+            .unwrap();
+        {
+            let jobs = db.list_jobs(200).unwrap();
+            let n = jobs.iter().find(|j| j.id == neg).unwrap();
+            assert_eq!(n.files_total, 0);
+            assert_eq!(n.bytes_total, 0);
+            assert_eq!(n.files_done, 0);
+            assert_eq!(n.files_skipped, 0);
+            assert_eq!(n.files_failed, 0);
+            assert_eq!(n.bytes_done, 0);
+            assert_eq!(n.error_message.as_deref(), Some("neg-err"));
+        }
 
         // Offset pagination returns the tail, in exact insertion order.
         let job3 = db.create_job("pipeline", "Many", 0, 0).unwrap();
@@ -2470,40 +2874,530 @@ mod tests {
         assert_eq!(all_ids, sorted_ids, "ids ascending across pages");
         all_ids.dedup();
         assert_eq!(all_ids.len(), 5, "pages are disjoint");
+        // Direct list_job_items wrapper (offset 0) + limit/offset clamp
+        // edges: <=0 limit defaults to 500, oversized caps at 5000,
+        // negative offset clamps to 0, past-end offset returns empty.
+        let wrapped = db.list_job_items(&job3, 2).unwrap();
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0].source_path, "f0.jpg");
+        assert_eq!(wrapped[1].source_path, "f1.jpg");
+        assert_eq!(db.list_job_items(&job3, 0).unwrap().len(), 5);
+        assert_eq!(db.list_job_items(&job3, -1).unwrap().len(), 5);
+        assert_eq!(db.list_job_items_offset(&job3, 0, 0).unwrap().len(), 5);
+        assert_eq!(
+            db.list_job_items_offset(&job3, 1_000_000, 0).unwrap().len(),
+            5
+        );
+        let neg_offset = db.list_job_items_offset(&job3, 2, -5).unwrap();
+        assert_eq!(neg_offset.len(), 2);
+        assert_eq!(neg_offset[0].source_path, "f0.jpg");
+        assert_eq!(neg_offset[1].source_path, "f1.jpg");
+        assert_eq!(db.list_job_items_offset(&job3, 2, 999).unwrap().len(), 0);
         db.finish_job(&job3, "succeeded", 5, 0, 0, 5, None, None)
             .unwrap();
 
-        // Fresh other-owner job is NOT recovered at open; backdated is.
-        let other = DbHandle {
+        // Stale-recovery precedence, one separate foreign job per case.
+        // Foreign-owner branch uses COALESCE(heartbeat_at, started_at):
+        // heartbeat decides when present (fresh heartbeat saves a stale
+        // start; stale heartbeat condemns a fresh start), started_at is
+        // only the NULL-heartbeat fallback. The legacy NULL-owner branch
+        // ignores heartbeat entirely and keys off started_at alone.
+        let make_foreign = |owner: &str| DbHandle {
             conn: std::sync::Arc::clone(&db.conn),
-            owner_id: "other-owner".into(),
+            owner_id: owner.into(),
             heartbeat_refs: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             heartbeat_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
-        let foreign = other.create_job("cloud", "Foreign", 0, 0).unwrap();
-        let reopened = DbHandle::open(&dir.path().join("state.db")).unwrap();
-        let jobs = reopened.list_jobs(200).unwrap();
-        assert_eq!(
-            jobs.iter().find(|j| j.id == foreign).unwrap().status,
-            "running",
-            "fresh foreign job must survive open"
-        );
+        let other = make_foreign("other-owner");
+        let other2 = make_foreign("other-owner-2");
+        // A: fresh start, STALE heartbeat -> interrupted (heartbeat wins).
+        let job_a = other.create_job("cloud", "ForeignA", 0, 0).unwrap();
+        // B: STALE start, fresh heartbeat -> survives (heartbeat wins).
+        let job_b = other2.create_job("cloud", "ForeignB", 0, 0).unwrap();
+        // C: STALE start, NULL heartbeat -> interrupted (started fallback).
+        let job_c = other.create_job("cloud", "ForeignC", 0, 0).unwrap();
+        // D: legacy NULL owner, STALE start, fresh heartbeat -> interrupted
+        // (legacy branch keys off started_at, heartbeat ignored).
+        let job_d = other.create_job("cloud", "LegacyD", 0, 0).unwrap();
+        // E: untouched fresh foreign job -> survives open.
+        let job_e = other2.create_job("cloud", "ForeignE", 0, 0).unwrap();
         {
-            let conn = other.conn.lock();
+            let conn = db.conn.lock();
+            let now_s = Utc::now().to_rfc3339();
             let stale = (Utc::now() - chrono::Duration::seconds(3600)).to_rfc3339();
             conn.execute(
-                "UPDATE jobs SET heartbeat_at = ?1, started_at = ?1 WHERE id = ?2",
-                params![stale, foreign],
+                "UPDATE jobs SET started_at = ?1, heartbeat_at = ?2 WHERE id = ?3",
+                params![now_s, stale, job_a],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE jobs SET started_at = ?1, heartbeat_at = ?2 WHERE id = ?3",
+                params![stale, now_s, job_b],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE jobs SET started_at = ?1, heartbeat_at = NULL WHERE id = ?2",
+                params![stale, job_c],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE jobs SET owner_id = NULL, started_at = ?1, heartbeat_at = ?2 WHERE id = ?3",
+                params![stale, now_s, job_d],
             )
             .unwrap();
         }
-        let reopened2 = DbHandle::open(&dir.path().join("state.db")).unwrap();
-        // Wide limit: backdating started_at pushes the foreign job out of any
+        let reopened = DbHandle::open(&dir.path().join("state.db")).unwrap();
+        // Wide limit: backdating started_at pushes stale jobs out of any
         // newest-N window.
-        let jobs = reopened2.list_jobs(200).unwrap();
+        let jobs = reopened.list_jobs(1000).unwrap();
+        let status_of = |id: &str| {
+            jobs.iter()
+                .find(|j| j.id == id)
+                .unwrap_or_else(|| panic!("job {id} missing"))
+                .status
+                .clone()
+        };
         assert_eq!(
-            jobs.iter().find(|j| j.id == foreign).unwrap().status,
-            "interrupted"
+            status_of(&job_a),
+            "interrupted",
+            "stale heartbeat wins over fresh start"
+        );
+        assert_eq!(
+            status_of(&job_b),
+            "running",
+            "fresh heartbeat wins over stale start"
+        );
+        assert_eq!(
+            status_of(&job_c),
+            "interrupted",
+            "NULL heartbeat falls back to stale start"
+        );
+        assert_eq!(
+            status_of(&job_d),
+            "interrupted",
+            "legacy NULL owner keys off started_at"
+        );
+        assert_eq!(
+            status_of(&job_e),
+            "running",
+            "fresh foreign job must survive open"
+        );
+    }
+
+    #[test]
+    fn normalize_target_path_resolves_parent_segments() {
+        // Absolute: pop, clamp at root.
+        assert_eq!(normalize_target_path("/a/b/../c"), "/a/c");
+        assert_eq!(normalize_target_path("/a/b/../../c"), "/c");
+        assert_eq!(normalize_target_path("/../a"), "/a");
+        assert_eq!(normalize_target_path("/a/../.."), "/");
+        assert_eq!(normalize_target_path("/"), "/");
+        assert_eq!(normalize_target_path("/Photos/./"), "/Photos");
+        // Drive anchored.
+        assert_eq!(normalize_target_path("C:/a/b/../c"), "C:/a/c");
+        assert_eq!(normalize_target_path("C:/../a"), "C:/a");
+        assert_eq!(normalize_target_path("C:"), "C:/");
+        assert_eq!(normalize_target_path("C:/a/../.."), "C:/");
+        // UNC share anchored: `..` cannot pop server/share.
+        assert_eq!(
+            normalize_target_path("//server/share/a/b/../../c"),
+            "//server/share/c"
+        );
+        assert_eq!(
+            normalize_target_path("//server/share/../x"),
+            "//server/share/x"
+        );
+        // Relative: unpoppable leading `..` preserved, pops elsewhere.
+        assert_eq!(normalize_target_path("../a"), "../a");
+        assert_eq!(normalize_target_path("a/../../b"), "../b");
+        assert_eq!(normalize_target_path("a/b/../c"), "a/c");
+        assert_eq!(normalize_target_path(".."), "..");
+        assert_eq!(normalize_target_path(""), "");
+        // Verbatim spellings clean the same way.
+        assert_eq!(normalize_target_path(r"\\?\C:\a\..\b"), "C:/b");
+        // Trailing-dot names: DOS-trimmed on Windows, verbatim elsewhere;
+        // either way a `..` segment is never erased into a sibling name.
+        #[cfg(windows)]
+        assert_eq!(normalize_target_path("/a/Photos./../b"), "/a/b");
+        #[cfg(not(windows))]
+        assert_eq!(normalize_target_path("/a/Photos./../b"), "/a/b");
+    }
+
+    #[test]
+    fn remote_path_normalizer_is_not_a_local_target() {
+        assert_eq!(normalize_remote_path(""), "");
+        assert_eq!(normalize_remote_path("/"), "");
+        assert_eq!(normalize_remote_path("/Photos/"), "Photos");
+        assert_eq!(normalize_remote_path(r"Photos\Sub"), "Photos/Sub");
+        assert_eq!(normalize_remote_path("a//b/./c"), "a/b/c");
+        // No DOS trailing-dot stripping and no drive-root invention:
+        // both are literal remote folder names.
+        assert_eq!(normalize_remote_path("Photos."), "Photos.");
+        assert_eq!(normalize_remote_path("C:"), "C:");
+        assert_eq!(normalize_remote_path("C:/Photos"), "C:/Photos");
+        // `..` resolves lexically inside; leading escapes are preserved.
+        assert_eq!(normalize_remote_path("a/b/../c"), "a/c");
+        assert_eq!(normalize_remote_path("../backup"), "../backup");
+        assert_eq!(normalize_remote_path("a/../../b"), "../b");
+        // NFC compare: decomposed stored vs composed new is NOT a change,
+        // while storage normalization preserves the caller's form.
+        let decomposed = "Cafe\u{301}/Photos";
+        let composed = "Café/Photos";
+        assert_ne!(normalize_remote_path(decomposed), composed);
+        assert!(remote_paths_equal(decomposed, composed));
+        assert!(remote_paths_equal("/a/../b", "b"));
+        assert!(!remote_paths_equal("Photos.", "Photos"));
+        assert!(!remote_paths_equal("../backup", "backup"));
+    }
+
+    #[test]
+    fn volume_identity_same_kind_decides() {
+        let changed =
+            |si: &str, sl: &str, ni: &str, nl: &str| volume_identity_changed(si, sl, ni, nl);
+        // Serial same-kind: equal serial proves identity regardless of
+        // label (renamed/empty/case); different serial is a swap even
+        // with the identical label.
+        assert!(!changed("serial:AB12", "Old Name", "serial:ab12", ""));
+        assert!(!changed("serial:AB12", "", "serial:AB12", "New Name"));
+        assert!(changed("serial:AB12", "Same", "serial:CD34", "Same"));
+        // Label same-kind: suffix decides (case-folded), label field free.
+        assert!(!changed("label:My Drive", "whatever", "label:my drive", ""));
+        assert!(changed("label:Drive A", "Same", "label:Drive B", "Same"));
+        // Real same-kind: GUID decides alone.
+        assert!(!changed("11111111-2222", "A", "11111111-2222", "B"));
+        assert!(changed("11111111-2222", "Same", "33333333-4444", "Same"));
+        // Cross-kind (synthetic adopting a real GUID): label fallback.
+        assert!(!changed("serial:AB12", "Backup", "11111111-2222", "backup"));
+        assert!(changed("serial:AB12", "Backup", "11111111-2222", "Other"));
+        assert!(changed("serial:AB12", "", "11111111-2222", ""));
+        assert!(!changed("label:Backup", "Backup", "serial:AB12", "BACKUP"));
+        // Either-side empty: label fallback; both-empty behaves as before
+        // (equal non-empty labels prove identity, empty labels do not).
+        assert!(!changed("", "Backup", "11111111-2222", "Backup"));
+        assert!(changed("", "", "11111111-2222", ""));
+        assert!(!changed("", "Backup", "", "backup"));
+        assert!(changed("", "", "", ""));
+        assert!(changed("", "A", "", "B"));
+    }
+
+    #[test]
+    fn intentional_record_preserves_case_rejects_empty_root_and_dedupes() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(&dir.path().join("state.db")).unwrap();
+        // Empty/root paths are rejected (no row), like empty-MD5 no-ops.
+        for p in ["", "   ", "/", "./", "C:/", "c:", "//server/share"] {
+            db.record_intentional_update(p, "aaa", "bbb", "gps_backfill")
+                .unwrap();
+            assert!(
+                db.list_intentional_updates().unwrap().is_empty(),
+                "path {p:?} must be rejected"
+            );
+        }
+        let stored = stored_intentional_path("/Photos/My File.CR3");
+        assert_eq!(stored, "/Photos/My File.CR3");
+        assert!(!intentional_path_is_empty_or_root(&stored));
+        assert!(intentional_path_is_empty_or_root(""));
+        assert!(intentional_path_is_empty_or_root("/"));
+        assert!(intentional_path_is_empty_or_root("C:/"));
+        assert!(intentional_path_is_empty_or_root("//server/share"));
+        assert!(!intentional_path_is_empty_or_root("//server/share/f.jpg"));
+
+        db.record_intentional_update(r"\\?\C:\Photos\My File.CR3", "AAA", "bbb", "gps_backfill")
+            .unwrap();
+        let rows = db.list_intentional_updates().unwrap();
+        assert_eq!(rows.len(), 1);
+        // Stored path keeps its case (verbatim + separators normalized).
+        assert_eq!(rows[0].abs_path, "C:/Photos/My File.CR3");
+        // Same file under a `/./` spelling dedupes on the folded key and
+        // does not overwrite the keeper's case.
+        db.record_intentional_update("C:/Photos/./My File.CR3", "aaa", "BBB", "gps_backfill")
+            .unwrap();
+        let rows = db.list_intentional_updates().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].abs_path, "C:/Photos/My File.CR3");
+        // Case-variant spellings dedupe only where the host folds case.
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            db.record_intentional_update("c:/photos/my file.cr3", "aaa", "bbb", "gps_backfill")
+                .unwrap();
+            let rows = db.list_intentional_updates().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].abs_path, "C:/Photos/My File.CR3");
+        }
+        // `..` spellings resolve for storage too (lexical clean).
+        db.record_intentional_update("/Photos/Sub/../Other.JPG", "ccc", "ddd", "gps_backfill")
+            .unwrap();
+        let rows = db.list_intentional_updates().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.abs_path == "/Photos/Other.JPG"));
+    }
+
+    #[test]
+    fn path_under_root_deleted_file_and_outside() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("photos");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        // Existing file and deleted file (existing ancestor) both under.
+        let existing = root.join("sub/exists.jpg");
+        std::fs::write(&existing, b"x").unwrap();
+        assert!(path_under_root(&existing.to_string_lossy(), &root_s));
+        assert!(path_under_root(
+            &root.join("sub/deleted.jpg").to_string_lossy(),
+            &root_s
+        ));
+        // Root spelled with a `/./` detour still contains the deleted file.
+        assert!(path_under_root(
+            &root.join("sub/deleted.jpg").to_string_lossy(),
+            &format!("{}/./", root_s.trim_end_matches('/'))
+        ));
+        // Missing sibling subtree is definitely outside.
+        assert!(!path_under_root(
+            &dir.path().join("other/deleted.jpg").to_string_lossy(),
+            &root_s
+        ));
+        assert!(!path_under_root(
+            &existing.to_string_lossy(),
+            &dir.path().join("other").to_string_lossy()
+        ));
+        // Empty root contains nothing (definite), empty path under nothing.
+        assert_eq!(path_containment("/anything/x.jpg", ""), Some(false));
+        assert_eq!(path_containment("", &root_s), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_under_root_deleted_file_via_symlink_root() {
+        let dir = tempdir().unwrap();
+        let real_root = dir.path().join("real/photos");
+        std::fs::create_dir_all(real_root.join("sub")).unwrap();
+        let alias = dir.path().join("alias-photos");
+        std::os::unix::fs::symlink(&real_root, &alias).unwrap();
+        // Deleted file reached through the symlinked root spelling.
+        assert!(path_under_root(
+            &alias.join("sub/deleted.jpg").to_string_lossy(),
+            &alias.to_string_lossy()
+        ));
+        // Same deleted file spelled through the real root vs alias root.
+        assert!(path_under_root(
+            &real_root.join("sub/deleted.jpg").to_string_lossy(),
+            &alias.to_string_lossy()
+        ));
+        assert!(!path_under_root(
+            &dir.path().join("elsewhere/deleted.jpg").to_string_lossy(),
+            &alias.to_string_lossy()
+        ));
+    }
+
+    #[test]
+    fn same_target_path_canonical_decides_when_both_exist() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let (as_, bs) = (
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        );
+        assert!(same_target_path(&as_, &as_));
+        assert!(!same_target_path(&as_, &bs));
+        // `..` detour to the same existing folder is equal (canonical).
+        assert!(same_target_path(&format!("{as_}/../a"), &as_));
+        // Missing paths fall back to lexical normalized equality.
+        assert!(same_target_path(
+            "/no-such-root-xyz/photos",
+            "/no-such-root-xyz/photos/"
+        ));
+        assert!(!same_target_path(
+            "/no-such-root-xyz/photos",
+            "/no-such-root-xyz/other"
+        ));
+    }
+
+    #[test]
+    fn settings_blob_corruption_and_blob_preset_paths() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let db = DbHandle::open(&db_path).unwrap();
+        db.save_settings(&AppSettings::default()).unwrap();
+        // Poison the settings blob with invalid UTF-8 bytes.
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "UPDATE settings SET value_json = X'FFFE7B' WHERE key = 'app_settings'",
+                [],
+            )
+            .unwrap();
+        }
+        // load_settings: corrupt policy (context error), not a raw
+        // conversion failure and never factory defaults.
+        let err = db.load_settings().unwrap_err();
+        assert!(
+            err.to_string().contains("stored app_settings are corrupt"),
+            "unexpected load error: {err:#}"
+        );
+        assert!(format!("{err:#}").contains("stored app_settings are corrupt"));
+        // Upserting the built-in preset must succeed and SKIP the sync.
+        let mut builtins = db.list_import_presets().unwrap();
+        let builtin = builtins
+            .iter_mut()
+            .find(|p| p.id == "default-photo-dump")
+            .unwrap()
+            .clone();
+        db.upsert_import_preset(&builtin).unwrap();
+        {
+            let conn = db.conn.lock();
+            let v: Value = conn
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                matches!(v, Value::Blob(ref b) if b == &[0xFF, 0xFE, 0x7B]),
+                "corrupt blob must be preserved verbatim, got {v:?}"
+            );
+        }
+        // Reopen (ensure_defaults seeding path) must not brick on the blob:
+        // delete the built-in row first so seeding reads settings.
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "DELETE FROM import_presets WHERE CAST(id AS TEXT) = 'default-photo-dump'",
+                [],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let reopened = DbHandle::open(&db_path).unwrap();
+        assert_eq!(reopened.list_import_presets().unwrap().len(), 1);
+
+        // BLOB-stored preset: valid-UTF8 blob text columns CAST-read;
+        // invalid-UTF8 transfer_mode lossy-normalizes to copy; ensure/
+        // delete find the row by its CAST id.
+        {
+            let conn = reopened.conn.lock();
+            conn.execute(
+                "INSERT INTO import_presets (id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder, video_folder, default_categories_json, transfer_mode, auto_geotag, auto_cloud_sync, auto_external_sync, eject_after, is_default, updated_at) \
+                 VALUES (X'626C6F622D6964', X'426C6F62507265736574', '', '', '', '', '', '', X'5B2233225D', X'FFFE', 0, 0, 0, 0, 0, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let presets = reopened.list_import_presets().unwrap();
+        let blob = presets.iter().find(|p| p.id == "blob-id").unwrap();
+        assert_eq!(blob.name, "BlobPreset");
+        assert_eq!(blob.default_categories, vec!["3".to_string()]);
+        assert_eq!(blob.transfer_mode, "copy");
+        // Reopen exercises ensure_defaults' CAST id/name reads.
+        drop(reopened);
+        let reopened2 = DbHandle::open(&db_path).unwrap();
+        assert!(reopened2
+            .list_import_presets()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == "blob-id"));
+        // Upserting a BLOB-stored row (a second one, so the delete below
+        // still exercises a blob row) replaces it instead of duplicating
+        // the logical id (storage-class-distinct PK).
+        {
+            let conn = reopened2.conn.lock();
+            conn.execute(
+                "INSERT INTO import_presets (id, name, root_path, folder_template, date_format, raw_folder, jpeg_folder, video_folder, default_categories_json, transfer_mode, auto_geotag, auto_cloud_sync, auto_external_sync, eject_after, is_default, updated_at) \
+                 VALUES (X'626C6F622D69642D32', X'426C6F6232', '', '', '', '', '', '', X'5B5D', 'copy', 0, 0, 0, 0, 0, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let mut blob_edit = reopened2
+            .list_import_presets()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == "blob-id-2")
+            .unwrap()
+            .clone();
+        blob_edit.name = "BlobPresetRenamed".to_string();
+        reopened2.upsert_import_preset(&blob_edit).unwrap();
+        let after_upsert = reopened2.list_import_presets().unwrap();
+        let blob_rows: Vec<_> = after_upsert
+            .iter()
+            .filter(|p| p.id == "blob-id-2")
+            .collect();
+        assert_eq!(blob_rows.len(), 1);
+        assert_eq!(blob_rows[0].name, "BlobPresetRenamed");
+        // Delete by text id finds the BLOB-stored row (CAST compare).
+        reopened2.delete_import_preset("blob-id").unwrap();
+        assert!(!reopened2
+            .list_import_presets()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == "blob-id"));
+    }
+
+    #[test]
+    fn migrate_repairs_pre0003_nullable_direction_and_bails_when_missing_job_items() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("drift.db");
+        // Build a pre-0003 drifted DB: v1+v2 applied, `direction` present
+        // but nullable with a NULL row, no v3 row recorded.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(MIGRATION_0001).unwrap();
+            raw.execute_batch(MIGRATION_0002).unwrap();
+            raw.execute("ALTER TABLE cloud_profiles ADD COLUMN direction TEXT", [])
+                .unwrap();
+            raw.execute(
+                "INSERT INTO cloud_profiles (id, name, local_root, remote_name, remote_path, last_status, direction, updated_at) \
+                 VALUES ('p1', 'P', '/photos', 'r', '', 'never', NULL, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            for v in [1, 2] {
+                raw.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2026-01-01T00:00:00Z')",
+                    params![v],
+                )
+                .unwrap();
+            }
+        }
+        // Open must BACKFILL the NULL (pre-migrate snapshot says v3 was
+        // not recorded), not bail forever on the v3 row it inserted.
+        let db = DbHandle::open(&db_path).unwrap();
+        let profile = db.get_cloud_profile("p1").unwrap().unwrap();
+        assert_eq!(profile.direction, "two_way_additive");
+        drop(db);
+        // Now v3 IS recorded: a fresh NULL must fail closed at open.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute(
+                "UPDATE cloud_profiles SET direction = NULL WHERE id = 'p1'",
+                [],
+            )
+            .unwrap();
+        }
+        let err = DbHandle::open(&db_path)
+            .err()
+            .expect("open must fail closed");
+        assert!(
+            err.to_string().contains("NULL cloud_profiles.direction"),
+            "unexpected drift error: {err:#}"
+        );
+
+        // Missing job_items core table is refused clearly at open.
+        let db2_path = dir.path().join("missing-items.db");
+        {
+            let dbx = DbHandle::open(&db2_path).unwrap();
+            let conn = dbx.conn.lock();
+            conn.execute_batch("DROP TABLE job_items;").unwrap();
+        }
+        let err = DbHandle::open(&db2_path)
+            .err()
+            .expect("open must refuse missing core table");
+        assert!(
+            err.to_string().contains("job_items"),
+            "unexpected core-table error: {err:#}"
         );
     }
 }

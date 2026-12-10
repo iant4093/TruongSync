@@ -95,23 +95,58 @@ fn gpx_parse_pool() -> Option<&'static rayon::ThreadPool> {
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| {
-            if little_endian {
-                u16::from_le_bytes([c[0], c[1]])
-            } else {
-                u16::from_be_bytes([c[0], c[1]])
-            }
-        })
-        .collect();
-    String::from_utf16_lossy(&units)
+    // Stream units straight into the String: no intermediate Vec<u16>
+    // copy alive alongside the decoded output.
+    let units = bytes.chunks_exact(2).map(|c| {
+        if little_endian {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        }
+    });
+    std::char::decode_utf16(units)
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 /// Parses a GPX `<time>` body (RFC3339-ish variants; unqualified = UTC per spec).
 fn parse_gpx_time(trimmed: &str) -> Option<DateTime<Utc>> {
+    // Normalize separator (space/lowercase `t` at the fixed date-time
+    // boundary) and a trailing lowercase `z` so the format matrix below
+    // covers space/lowercase-separator × minute-precision × offset/Z.
+    let normalized: Option<String> = {
+        let bytes = trimmed.as_bytes();
+        let sep_fix = bytes.len() > 10 && (bytes[10] == b' ' || bytes[10] == b't');
+        let z_fix = trimmed.ends_with('z');
+        if sep_fix || z_fix {
+            let mut s = trimmed.to_string();
+            if sep_fix {
+                s.replace_range(10..11, "T");
+            }
+            if z_fix {
+                let last = s.len() - 1;
+                s.replace_range(last..last + 1, "Z");
+            }
+            Some(s)
+        } else {
+            None
+        }
+    };
+    let trimmed = normalized.as_deref().unwrap_or(trimmed);
+    // Trailing `Z` is UTC by definition: strip it and parse naive, covering
+    // every precision/separator combination spelling Z explicitly.
+    if let Some(stripped) = trimmed.strip_suffix('Z') {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(stripped, "%Y-%m-%dT%H:%M:%S%.f")
+            .or_else(|_| NaiveDateTime::parse_from_str(stripped, "%Y-%m-%dT%H:%M:%S"))
+            .or_else(|_| NaiveDateTime::parse_from_str(stripped, "%Y-%m-%dT%H:%M"))
+        {
+            return Some(Utc.from_utc_datetime(&naive));
+        }
+    }
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed)
         .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%:z"))
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f%:z"))
         .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%z"))
         .or_else(|_| trimmed.parse::<DateTime<chrono::FixedOffset>>())
         // Minute-precision with offset (zero-second omission is common in
@@ -119,14 +154,15 @@ fn parse_gpx_time(trimmed: &str) -> Option<DateTime<Utc>> {
         .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M%:z"))
         .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M%z"))
         .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%MZ"))
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%SZ"))
     {
         return Some(dt.with_timezone(&Utc));
     }
     if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M"))
-        // Space-separated naive forms (some exporters; offset forms with a
-        // space are already covered by the relaxed FixedOffset parse).
+        // Space-separated naive forms (some exporters; separator is also
+        // normalized to `T` above, these stay as belt-and-suspenders).
         .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f"))
         .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M"))
@@ -223,17 +259,26 @@ pub fn parse_gpx_str_cancellable(
         if event_count.is_multiple_of(1024) && cancel.is_cancelled() {
             anyhow::bail!("GPX load cancelled");
         }
-        let (ns_uri, event_result) = match reader.read_resolved_event_into(&mut buf) {
-            Ok((ResolveResult::Bound(ns), ev)) => (Some(ns.0.to_string()), Ok(ev)),
-            Ok((_, ev)) => (None, Ok(ev)),
-            Err(e) => (None, Err(e)),
+        let (ns_uri, ns_unknown, event_result) = match reader.read_resolved_event_into(&mut buf) {
+            Ok((ResolveResult::Bound(ns), ev)) => (Some(ns.0.to_string()), false, Ok(ev)),
+            Ok((ResolveResult::Unknown(_), ev)) => (None, true, Ok(ev)),
+            Ok((_, ev)) => (None, false, Ok(ev)),
+            Err(e) => (None, false, Err(e)),
         };
         // GPX-namespace (or unbound) elements only: foreign-namespace
         // ele/time/trkpt must not overwrite/merge GPX values by doc order.
-        let ns_ok = match ns_uri.as_deref() {
-            None => true,
-            Some(u) => {
-                u == "http://www.topografix.com/GPX/1/0" || u == "http://www.topografix.com/GPX/1/1"
+        // An UNDECLARED prefix (ResolveResult::Unknown) is not GPX either:
+        // vendor `ns:time`/`ns:ele` under an undeclared prefix must never
+        // overwrite genuine values.
+        let ns_ok = if ns_unknown {
+            false
+        } else {
+            match ns_uri.as_deref() {
+                None => true,
+                Some(u) => {
+                    u == "http://www.topografix.com/GPX/1/0"
+                        || u == "http://www.topografix.com/GPX/1/1"
+                }
             }
         };
         match event_result {
@@ -333,7 +378,7 @@ pub fn parse_gpx_str_cancellable(
                 let ln = e.local_name();
                 let name: &str = ln.as_ref();
                 if in_pt {
-                    if pt_child_depth == 0 && (name == "trkpt" || name == "rtept") {
+                    if pt_child_depth == 0 && ns_ok && (name == "trkpt" || name == "rtept") {
                         if let (Some(lat), Some(lon), Some(time_utc)) = (cur_lat, cur_lon, cur_time)
                         {
                             if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
@@ -367,7 +412,11 @@ pub fn parse_gpx_str_cancellable(
                     }
                 } else if ext_depth > 0 {
                     ext_depth = ext_depth.saturating_sub(1);
-                } else if name == "trkseg" || name == "rte" {
+                } else if (name == "trkseg" && ns_ok && container == Some(Container::TrkSeg))
+                    || (name == "rte" && ns_ok && container == Some(Container::Rte))
+                {
+                    // Foreign/mismatched container end tags never flush a
+                    // genuine segment or clear the live container kind.
                     flush_segment(&mut segments, &mut current_seg);
                     container = None;
                 }
@@ -386,21 +435,28 @@ pub fn parse_gpx_str_cancellable(
                 // these ("…not closed…not found before end of input") never
                 // contains "Unclosed", so a substring check is dead code.
                 use quick_xml::errors::{IllFormedError, SyntaxError};
-                let is_eof_class = matches!(
+                // UnclosedReference is salvageable ONLY at true EOF (a
+                // truncated `&am` at end of input): a bare `&` mid-file
+                // (UpToMarkup/UpToRef) must propagate as a parse error
+                // instead of silently discarding the rest of the track.
+                let unclosed_ref_at_eof = matches!(
                     err,
-                    quick_xml::Error::Syntax(
-                        SyntaxError::UnclosedPI
-                            | SyntaxError::UnclosedXmlDecl
-                            | SyntaxError::UnclosedComment
-                            | SyntaxError::UnclosedDoctype
-                            | SyntaxError::UnclosedCData
-                            | SyntaxError::UnclosedTag
-                            | SyntaxError::UnclosedSingleQuotedAttributeValue
-                            | SyntaxError::UnclosedDoubleQuotedAttributeValue
-                    ) | quick_xml::Error::IllFormed(
-                        IllFormedError::UnclosedReference | IllFormedError::MissingEndTag(_)
-                    )
-                );
+                    quick_xml::Error::IllFormed(IllFormedError::UnclosedReference)
+                ) && reader.buffer_position() >= xml.len() as u64;
+                let is_eof_class = unclosed_ref_at_eof
+                    || matches!(
+                        err,
+                        quick_xml::Error::Syntax(
+                            SyntaxError::UnclosedPI
+                                | SyntaxError::UnclosedXmlDecl
+                                | SyntaxError::UnclosedComment
+                                | SyntaxError::UnclosedDoctype
+                                | SyntaxError::UnclosedCData
+                                | SyntaxError::UnclosedTag
+                                | SyntaxError::UnclosedSingleQuotedAttributeValue
+                                | SyntaxError::UnclosedDoubleQuotedAttributeValue
+                        ) | quick_xml::Error::IllFormed(IllFormedError::MissingEndTag(_))
+                    );
                 if !is_eof_class {
                     return Err(anyhow!("GPX XML parse error: {err}"));
                 }
@@ -701,22 +757,44 @@ pub fn find_matching_gpx_files_cancellable(
         }
     }
 
-    let score_one = |path: &std::path::PathBuf| -> Option<(bool, WatchedGpxMatch)> {
+    #[derive(Debug)]
+    enum ScoreOutcome {
+        Matched(bool, WatchedGpxMatch),
+        NoMatch,
+        /// Per-file parse failure: collected (bounded, path-sorted) into the
+        /// result warnings instead of silently dropping the candidate.
+        Warn(String),
+    }
+    const MAX_PARSE_WARNINGS: usize = 20;
+    let score_one = |path: &std::path::PathBuf| -> ScoreOutcome {
         {
             let path: &Path = path;
             if cancel.is_cancelled() {
-                return None;
+                return ScoreOutcome::NoMatch;
             }
-            let segs = parse_gpx_file_cancellable(path, cancel).ok()?;
+            let segs = match parse_gpx_file_cancellable(path, cancel) {
+                Ok(s) => s,
+                Err(e) => {
+                    return ScoreOutcome::Warn(format!(
+                        "could not parse GPX file {}: {e:#}",
+                        path.display()
+                    ));
+                }
+            };
             let point_count: usize = segs.iter().map(|s| s.points.len()).sum();
-            let start = segs
-                .iter()
-                .filter_map(|s| s.points.first().map(|p| p.time_utc))
-                .min()?;
-            let end = segs
-                .iter()
-                .filter_map(|s| s.points.last().map(|p| p.time_utc))
-                .max()?;
+            let (Some(start), Some(end)) = (
+                segs.iter()
+                    .filter_map(|s| s.points.first().map(|p| p.time_utc))
+                    .min(),
+                segs.iter()
+                    .filter_map(|s| s.points.last().map(|p| p.time_utc))
+                    .max(),
+            ) else {
+                return ScoreOutcome::Warn(format!(
+                    "could not parse GPX file {}: no usable track points",
+                    path.display()
+                ));
+            };
 
             // Check per-segment overlap so multi-trip GPX files do not falsely match gaps between trips
             let mut in_padded_window = false;
@@ -755,9 +833,9 @@ pub fn find_matching_gpx_files_cancellable(
             }
             let overlap_seconds = overlap_total.num_seconds().max(0);
             if !in_padded_window {
-                return None;
+                return ScoreOutcome::NoMatch;
             }
-            Some((
+            ScoreOutcome::Matched(
                 true_overlap,
                 WatchedGpxMatch {
                     path: path.to_string_lossy().to_string(),
@@ -770,12 +848,12 @@ pub fn find_matching_gpx_files_cancellable(
                     end_utc: end.to_rfc3339(),
                     overlap_seconds,
                 },
-            ))
+            )
         }
     };
-    let mut scored: Vec<(bool, WatchedGpxMatch)> = match gpx_parse_pool() {
-        Some(pool) => pool.install(|| gpx_paths.par_iter().filter_map(score_one).collect()),
-        None => gpx_paths.iter().filter_map(score_one).collect(),
+    let outcomes: Vec<ScoreOutcome> = match gpx_parse_pool() {
+        Some(pool) => pool.install(|| gpx_paths.par_iter().map(score_one).collect()),
+        None => gpx_paths.iter().map(score_one).collect(),
     };
 
     if cancel.is_cancelled() {
@@ -784,6 +862,27 @@ pub fn find_matching_gpx_files_cancellable(
             warnings: Vec::new(),
         };
     }
+    let mut scored: Vec<(bool, WatchedGpxMatch)> = Vec::new();
+    let mut parse_warnings: Vec<String> = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            ScoreOutcome::Matched(flag, m) => scored.push((flag, m)),
+            ScoreOutcome::NoMatch => {}
+            ScoreOutcome::Warn(w) => parse_warnings.push(w),
+        }
+    }
+    // Bounded + path-sorted (warnings embed the path prefix, so string sort
+    // is path order), with a count line when the cap truncates.
+    parse_warnings.sort();
+    let truncated = parse_warnings.len().saturating_sub(MAX_PARSE_WARNINGS);
+    parse_warnings.truncate(MAX_PARSE_WARNINGS);
+    if truncated > 0 {
+        parse_warnings.push(format!(
+            "and {truncated} more GPX file(s) could not be parsed"
+        ));
+    }
+    let mut all_warnings = walk_warnings;
+    all_warnings.extend(parse_warnings);
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then(b.1.overlap_seconds.cmp(&a.1.overlap_seconds))
@@ -791,7 +890,7 @@ pub fn find_matching_gpx_files_cancellable(
     });
     WatchedGpxFindResult {
         matches: scored.into_iter().map(|(_, m)| m).collect(),
-        warnings: walk_warnings,
+        warnings: all_warnings,
     }
 }
 
@@ -856,9 +955,109 @@ mod tests {
             ("2026-11-01 22:00:00.500", "2026-11-01T22:00:00.500+00:00"),
             ("2026-11-01 22:00:00", "2026-11-01T22:00:00+00:00"),
             ("2026-11-01 22:00", "2026-11-01T22:00:00+00:00"),
+            // Space separator x minute-precision x offset/Z.
+            ("2026-11-01 22:00+05:00", "2026-11-01T17:00:00+00:00"),
+            ("2026-11-01 22:00+0000", "2026-11-01T22:00:00+00:00"),
+            ("2026-11-01 22:00Z", "2026-11-01T22:00:00+00:00"),
+            ("2026-11-01 22:00:00Z", "2026-11-01T22:00:00+00:00"),
+            ("2026-11-01 22:00:00+05:00", "2026-11-01T17:00:00+00:00"),
+            // Lowercase separator / lowercase z.
+            ("2026-11-01t22:00:00Z", "2026-11-01T22:00:00+00:00"),
+            ("2026-11-01t22:00+05:00", "2026-11-01T17:00:00+00:00"),
+            ("2026-11-01t22:00Z", "2026-11-01T22:00:00+00:00"),
+            ("2026-11-01T22:00:00z", "2026-11-01T22:00:00+00:00"),
+            ("2026-11-01T22:00z", "2026-11-01T22:00:00+00:00"),
+            ("2026-11-01T22:00Z", "2026-11-01T22:00:00+00:00"),
+            ("2026-11-01t22:00:00.500z", "2026-11-01T22:00:00.500+00:00"),
         ] {
             let dt = parse_gpx_time(input).unwrap_or_else(|| panic!("must parse: {input}"));
             assert_eq!(dt.to_rfc3339(), expect_utc, "input: {input}");
         }
+    }
+
+    #[test]
+    fn bare_ampersand_mid_file_errors_but_truncated_ref_at_eof_salvages() {
+        // Bare `&` mid-file followed by more markup: NOT EOF-class, must Err
+        // instead of silently salvaging a partial track.
+        let bare = concat!(
+            "<?xml version=\"1.0\"?><gpx version=\"1.1\"><trk><trkseg>",
+            "<trkpt lat=\"45.0\" lon=\"-121.0\"><time>2026-11-01T10:00:00Z & more</time></trkpt>",
+            "<trkpt lat=\"45.1\" lon=\"-121.1\"><time>2026-11-01T10:01:00Z</time></trkpt>",
+            "</trkseg></trk></gpx>"
+        );
+        assert!(
+            parse_gpx_str(bare).is_err(),
+            "bare & mid-file must propagate as a parse error"
+        );
+
+        // Cut at `&am` at true EOF (battery loss mid-reference): salvage the
+        // completed prefix point.
+        let cut = concat!(
+            "<?xml version=\"1.0\"?><gpx version=\"1.1\"><trk><trkseg>",
+            "<trkpt lat=\"45.0\" lon=\"-121.0\"><time>2026-11-01T10:00:00Z</time></trkpt>",
+            "<trkpt lat=\"45.1\" lon=\"-121.1\"><time>2026-11-01T10:01:00Z&am"
+        );
+        let segs = parse_gpx_str(cut).expect("cut-at-&am EOF truncation must salvage");
+        let pts: usize = segs.iter().map(|s| s.points.len()).sum();
+        assert!(pts >= 1, "expected salvaged prefix point(s), got {pts}");
+    }
+
+    #[test]
+    fn undeclared_prefix_direct_children_do_not_overwrite_genuine_values() {
+        // `x:` is never declared: x:ele/x:time as DIRECT children of trkpt
+        // must not overwrite the genuine GPX ele/time.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <gpx version="1.1">
+          <trk><trkseg>
+            <trkpt lat="45.3736" lon="-121.6960">
+              <ele>1900.5</ele>
+              <time>2026-11-01T22:00:00Z</time>
+              <x:ele>99999</x:ele>
+              <x:time>2099-01-01T00:00:00Z</x:time>
+            </trkpt>
+          </trkseg></trk>
+        </gpx>"#;
+        let segs = parse_gpx_str(xml).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].points.len(), 1);
+        assert_eq!(segs[0].points[0].ele, Some(1900.5));
+        assert_eq!(
+            segs[0].points[0].time_utc.to_rfc3339(),
+            "2026-11-01T22:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn discovery_collects_per_file_parse_warnings() {
+        let dir = std::env::temp_dir().join(format!("ts-gpx-find-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("good.gpx"),
+            "<?xml version=\"1.0\"?><gpx version=\"1.1\"><trk><trkseg>\
+             <trkpt lat=\"45.0\" lon=\"-121.0\"><time>2026-11-01T10:00:00Z</time></trkpt>\
+             </trkseg></trk></gpx>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bad.gpx"),
+            "<?xml version=\"1.0\"?><gpx><trk><trkseg><trkpt lat=\"x\"",
+        )
+        .unwrap();
+        let earliest = DateTime::parse_from_rfc3339("2026-11-01T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let latest = DateTime::parse_from_rfc3339("2026-11-01T11:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let result = find_matching_gpx_files(&dir, earliest, latest);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result.matches.len(), 1, "warnings: {:?}", result.warnings);
+        assert_eq!(result.matches[0].filename, "good.gpx");
+        assert!(
+            result.warnings.iter().any(|w| w.contains("bad.gpx")),
+            "unparseable candidate must warn, got: {:?}",
+            result.warnings
+        );
     }
 }

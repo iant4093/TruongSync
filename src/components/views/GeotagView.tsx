@@ -60,6 +60,7 @@ function matchStatusLabel(status: string): string {
 export const GeotagView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
   const tools = useSyncStore((s) => s.tools);
+  const toolsError = useSyncStore((s) => s.toolsError);
   const toolsReady = useSyncStore((s) => s.toolsChecked || s.tools !== null);
   const refreshJobs = useSyncStore((s) => s.refreshJobs);
   const activeGeotagJobId = useSyncStore(
@@ -103,6 +104,8 @@ export const GeotagView: React.FC = () => {
     'all' | 'matched' | 'already_tagged' | 'out_of_range' | 'no_timestamp' | 'skipped_video'
   >('all');
   const [loading, setLoading] = useState(false);
+  const [cancellingMatch, setCancellingMatch] = useState(false);
+  const [cancellingWrite, setCancellingWrite] = useState(false);
   const [writing, setWriting] = useState(false);
   const [result, setResult] = useState<GeotagExecutionResult | null>(null);
   const [resultBackfill, setResultBackfill] = useState(true);
@@ -134,19 +137,30 @@ export const GeotagView: React.FC = () => {
   const fetchSuggestionsFor = async (dir: string) => {
     const seq = ++folderScanSeqRef.current;
     try {
-      const scan = await api.scanCard(dir);
+      // Own backend command/namespace (geotag_suggest_cmd): the shared
+      // scanCard job would CANCEL an in-progress Import scan.
+      const win = await api.geotagSuggest(dir);
       if (folderScanSeqRef.current !== seq) return;
-      if (scan.earliest_utc && scan.latest_utc) {
-        const found = await api.findMatchingGpx(scan.earliest_utc, scan.latest_utc);
+      if (win.earliestUtc && win.latestUtc) {
+        const found = await api.findMatchingGpx(win.earliestUtc, win.latestUtc);
         if (folderScanSeqRef.current === seq) {
           setSuggestions(found.matches);
           if (found.warnings.length > 0) {
             notifyError(found.warnings.join('; '), 'GPS track lookup incomplete');
           }
         }
+      } else {
+        // No timestamped photos: stale chips must not linger.
+        setSuggestions([]);
       }
-    } catch {
-      if (folderScanSeqRef.current === seq) setSuggestions([]);
+    } catch (err) {
+      if (folderScanSeqRef.current === seq) {
+        setSuggestions([]);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/\bcancelled\b|\bcanceled\b/i.test(msg)) {
+          notifyError(err, 'GPS track lookup failed');
+        }
+      }
     }
   };
 
@@ -283,20 +297,26 @@ export const GeotagView: React.FC = () => {
         title="GPS Photo Tagging"
         subtitle="Add GPS locations from a .gpx track file directly into your RAW and JPEG photos. Videos and unmatched photos are never modified."
         actions={
-          <Badge tone={!toolsReady ? 'muted' : tools?.exiftool.available ? 'ok' : 'danger'}>
+          <Badge
+            tone={!toolsReady ? 'muted' : toolsError ? 'warn' : tools?.exiftool.available ? 'ok' : 'danger'}
+          >
             GPS Engine:{' '}
             {!toolsReady
               ? 'Checking…'
-              : tools?.exiftool.available
-                ? `Ready (${tools.exiftool.bundled ? 'Built-in' : `v${tools.exiftool.version}`})`
-                : 'Not found'}
+              : toolsError
+                ? 'Check failed'
+                : tools?.exiftool.available
+                  ? `Ready (${tools.exiftool.bundled ? 'Built-in' : `v${tools.exiftool.version}`})`
+                  : 'Not found'}
           </Badge>
         }
       />
 
-      {toolsReady && !tools?.exiftool.available && (
+      {toolsReady && (toolsError || !tools?.exiftool.available) && (
         <div className="error-banner">
-          ExifTool was not found. Install it (e.g. <code>brew install exiftool</code> on macOS) or set its path in Settings to save GPS locations into photos.
+          {toolsError
+            ? <>ExifTool check failed: {toolsError}</>
+            : <>ExifTool was not found. Install it (e.g. <code>brew install exiftool</code> on macOS) or set its path in Settings to save GPS locations into photos.</>}
         </div>
       )}
 
@@ -503,18 +523,37 @@ export const GeotagView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-danger"
+                  disabled={cancellingMatch}
                   onClick={async () => {
-                    previewSeqRef.current += 1;
-                    setLoading(false);
+                    if (cancellingMatch) return;
+                    setCancellingMatch(true);
+                    // Await the cancel while loading stays true; only clear
+                    // state if no newer preview superseded this one, and
+                    // only claim success when the backend confirms (true).
+                    const seqAtCancel = previewSeqRef.current;
                     try {
-                      await api.cancelActiveJob('geotag-preview');
-                    } catch {
-                      // Seq bump already suppresses the stale result/error.
+                      const ok = await api.cancelActiveJob('geotag-preview');
+                      if (previewSeqRef.current !== seqAtCancel) return;
+                      if (ok) {
+                        previewSeqRef.current += 1;
+                        setLoading(false);
+                        notifyInfo('Preview cancelled.');
+                      } else {
+                        notifyError(
+                          new Error('No active preview matched that cancellation request.'),
+                          'Cancel failed',
+                        );
+                      }
+                    } catch (err) {
+                      if (previewSeqRef.current === seqAtCancel) {
+                        notifyError(err, 'Cancel failed');
+                      }
+                    } finally {
+                      setCancellingMatch(false);
                     }
-                    notifyInfo('Preview cancelled.');
                   }}
                 >
-                  Cancel Matching
+                  {cancellingMatch ? 'Cancelling…' : 'Cancel Matching'}
                 </button>
               )}
               <button
@@ -559,6 +598,21 @@ export const GeotagView: React.FC = () => {
                 Ready for backup — run Google Drive or External Drive sync whenever you want to update your backed-up copies with the new GPS locations.
               </div>
             )}
+            {result.failures.length > 0 && (
+              <div style={{ marginTop: 6 }}>
+                {result.failures.slice(0, 5).map(([src, msg], i) => (
+                  <div key={`gf${i}`} style={{ marginTop: 2 }}>
+                    • Failed: {src.split(/[\\/]/).pop()} — {msg}
+                  </div>
+                ))}
+                {result.failures.length > 5 && (
+                  <div style={{ marginTop: 2 }}>
+                    • …and {result.failures.length - 5} more failure(s)
+                  </div>
+                )}
+                <div style={{ marginTop: 2 }}>See Activity history for the full failure list.</div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -571,6 +625,14 @@ export const GeotagView: React.FC = () => {
               <span>
                 Your folder, GPS tracks, or options changed since this preview. Click{' '}
                 <strong>Preview Matches on Map</strong> to refresh before saving.
+              </span>
+            </div>
+          )}
+          {(plan.warnings?.length ?? 0) > 0 && (
+            <div className="offline-notice">
+              <span>
+                <strong>Preview warnings:</strong>{' '}
+                {(plan.warnings ?? []).join('; ')}
               </span>
             </div>
           )}
@@ -603,7 +665,10 @@ export const GeotagView: React.FC = () => {
               <button
                 type="button"
                 className="button button-danger"
+                disabled={cancellingWrite}
                 onClick={async () => {
+                  if (cancellingWrite) return;
+                  setCancellingWrite(true);
                   try {
                     const ok = await api.cancelActiveJob(activeGeotagJobId ?? 'geotag');
                     if (!ok) {
@@ -614,10 +679,12 @@ export const GeotagView: React.FC = () => {
                     }
                   } catch (err) {
                     notifyError(err, 'Cancel failed');
+                  } finally {
+                    setCancellingWrite(false);
                   }
                 }}
               >
-                Cancel Writing
+                {cancellingWrite ? 'Cancelling…' : 'Cancel Writing'}
               </button>
             )}
             <button

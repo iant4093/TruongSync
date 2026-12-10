@@ -21,9 +21,10 @@ export const SectionTitle: React.FC<{ children: React.ReactNode }> = ({ children
 
 export type BadgeTone = 'muted' | 'warn' | 'ok' | 'danger' | 'info';
 
-export const Badge: React.FC<{ children: React.ReactNode; tone?: BadgeTone }> = ({
+export const Badge: React.FC<{ children: React.ReactNode; tone?: BadgeTone; title?: string }> = ({
   children,
   tone = 'muted',
+  title,
 }) => {
   const toneClass =
     tone === 'warn'
@@ -35,7 +36,11 @@ export const Badge: React.FC<{ children: React.ReactNode; tone?: BadgeTone }> = 
           : tone === 'info'
             ? 'badge-info'
             : '';
-  return <span className={`badge ${toneClass}`.trim()}>{children}</span>;
+  return (
+    <span className={`badge ${toneClass}`.trim()} title={title}>
+      {children}
+    </span>
+  );
 };
 
 export const FreshnessBadge: React.FC<{
@@ -56,10 +61,21 @@ export const FreshnessBadge: React.FC<{
   }, []);
   // Age/staleness base = the NEWER of sync/verify: a just-run Check on a
   // never-synced profile must not read "Never synced"/"Stale" forever.
+  // Finite candidates only (like Sidebar): an unparseable timestamp must
+  // not poison the comparison via NaN, and when NEITHER parses the profile
+  // reads plain "Never synced" without echoing the raw string.
+  const syncMs = lastSyncAt ? Date.parse(lastSyncAt) : Number.NaN;
+  const verifyMs = lastVerifyAt ? Date.parse(lastVerifyAt) : Number.NaN;
   const verifyNewer =
-    !!lastVerifyAt &&
-    (!lastSyncAt || Date.parse(lastVerifyAt) > Date.parse(lastSyncAt));
-  const age = formatRelativeAge(verifyNewer ? lastVerifyAt : lastSyncAt);
+    Number.isFinite(verifyMs) && (!Number.isFinite(syncMs) || verifyMs > syncMs);
+  const baseIso = verifyNewer
+    ? lastVerifyAt
+    : Number.isFinite(syncMs)
+      ? lastSyncAt
+      : Number.isFinite(verifyMs)
+        ? lastVerifyAt
+        : null;
+  const age = formatRelativeAge(baseIso);
   const ageLabel = verifyNewer ? `Checked ${age.label}` : age.label;
   if (lastStatus === 'failed') {
     return <Badge tone="danger">Failed · {ageLabel}</Badge>;

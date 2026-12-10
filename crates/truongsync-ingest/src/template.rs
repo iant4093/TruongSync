@@ -109,6 +109,22 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     )
 }
 
+/// Trims trailing Unicode whitespace and ASCII dots/spaces to a fixed
+/// point: each step can expose the other (e.g. "name.\\u{a0}."), so a
+/// single pass leaves a trailing dot/space behind.
+fn clean_trailing_dots_spaces(s: &mut String) {
+    loop {
+        let before = s.len();
+        *s = s.trim_end().to_string();
+        while s.ends_with('.') || s.ends_with(' ') {
+            s.pop();
+        }
+        if s.len() == before {
+            break;
+        }
+    }
+}
+
 /// Sanitizes a single folder segment so macOS and Windows both accept it cleanly
 /// (blocks path traversal `..`, hidden leading dots, illegal characters, trailing dots/spaces,
 /// NFD/NFC mismatch, and Windows reserved device names).
@@ -147,6 +163,7 @@ pub fn sanitize_segment(input: &str) -> String {
                 c2 -= 1;
             }
             s.truncate(c2);
+            clean_trailing_dots_spaces(&mut s);
         }
         s.insert(0, '_');
     }
@@ -161,12 +178,9 @@ pub fn sanitize_segment(input: &str) -> String {
         // Unicode-whitespace trim (not just ASCII '.'/' '): the reserved
         // check trims Unicode whitespace, so "CON"+NBSPs must collapse to
         // "CON" HERE before re-checking — otherwise '_' insertion over a
-        // 255-byte string breaches the cap.
-        s = s.trim_end().to_string();
-        while s.ends_with('.') || s.ends_with(' ') {
-            s.pop();
-        }
-        s = s.trim_end().to_string();
+        // 255-byte string breaches the cap. Trim/pop to a fixed point:
+        // popping dots can expose more Unicode whitespace and vice versa.
+        clean_trailing_dots_spaces(&mut s);
         if s.is_empty() {
             return "Untitled".into();
         }
@@ -178,7 +192,7 @@ pub fn sanitize_segment(input: &str) -> String {
                     c2 -= 1;
                 }
                 s.truncate(c2);
-                s = s.trim_end().to_string();
+                clean_trailing_dots_spaces(&mut s);
             }
             s.insert(0, '_');
         }
@@ -232,9 +246,7 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
                 cut -= 1;
             }
             let mut s = stem[..cut].to_string();
-            while s.ends_with('.') || s.ends_with(' ') {
-                s.pop();
-            }
+            clean_trailing_dots_spaces(&mut s);
             s
         };
         let mut stem2 = truncate_stem(&stem, budget);
@@ -251,9 +263,7 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
             // '_' prefix would overflow again: drop one stem char first,
             // then re-cap (fallback included).
             stem2.pop();
-            while stem2.ends_with('.') || stem2.ends_with(' ') {
-                stem2.pop();
-            }
+            clean_trailing_dots_spaces(&mut stem2);
             if stem2.is_empty() {
                 stem2 = "file".to_string();
                 if stem2.len() > budget.saturating_sub(1) {
@@ -261,6 +271,42 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
                 }
             }
             cleaned = format!("_{stem2}{ext}");
+        }
+    }
+    // Re-apply the mac-metadata check after capping: truncation plus
+    // trailing-dot/space cleanup can collapse a long name onto a junk
+    // segment (e.g. ".DS_Store" + spaces + tail -> ".DS_Store"). Fixed
+    // point: drop one stem char first so the '_' prefix cannot breach
+    // the 255-byte cap.
+    for _ in 0..4 {
+        if !truongsync_db::models::is_mac_metadata_path(&cleaned) {
+            break;
+        }
+        let (stem, ext) = match cleaned.rfind('.') {
+            Some(i) if i > 0 => (cleaned[..i].to_string(), cleaned[i..].to_string()),
+            _ => (cleaned.clone(), String::new()),
+        };
+        let mut stem2 = stem.trim_start_matches('.').to_string();
+        stem2.pop();
+        clean_trailing_dots_spaces(&mut stem2);
+        if stem2.is_empty() {
+            stem2 = "file".to_string();
+        }
+        while stem2.len() + 1 + ext.len() > 255 && !stem2.is_empty() {
+            stem2.pop();
+        }
+        clean_trailing_dots_spaces(&mut stem2);
+        if stem2.is_empty() {
+            stem2 = "f".to_string();
+        }
+        cleaned = format!("_{stem2}{ext}");
+        if cleaned.len() > 255 {
+            let mut cut = 255;
+            while cut > 0 && !cleaned.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            cleaned.truncate(cut);
+            clean_trailing_dots_spaces(&mut cleaned);
         }
     }
     Some(cleaned)
@@ -413,6 +459,9 @@ pub fn list_or_init_year_categories(
     default_categories: &[String],
     create_if_missing: bool,
 ) -> Result<Vec<String>> {
+    if base_root.as_os_str().is_empty() {
+        anyhow::bail!("Library root folder must not be empty; refusing to list year categories.");
+    }
     let year_dir = base_root.join(format!("{year:04}"));
     // Containment: a symlinked (incl. dangling) year/category component must
     // not redirect listing/creation outside base_root.
@@ -421,8 +470,13 @@ pub fn list_or_init_year_categories(
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false)
         {
-            let canon_base =
-                std::fs::canonicalize(base_root).unwrap_or_else(|_| base_root.to_path_buf());
+            let canon_base = match std::fs::canonicalize(base_root) {
+                Ok(c) if !c.as_os_str().is_empty() => c,
+                _ => anyhow::bail!(
+                    "Could not resolve library root {} for containment check; refusing to use it.",
+                    base_root.display()
+                ),
+            };
             match std::fs::canonicalize(p) {
                 Ok(c) if c.starts_with(&canon_base) => Ok(()),
                 Ok(_) => anyhow::bail!(
@@ -544,5 +598,37 @@ mod tests {
             universal,
             PathBuf::from("/Photos/Photo Dump/2026/04 - April/Canon EOS R7/15 City Walk")
         );
+    }
+
+    #[test]
+    fn sanitize_caps_at_fixed_point_without_trailing_junk() {
+        // Truncation lands inside alternating NBSP/dot runs and the
+        // reserved-name shape ("CON"+NBSPs) only appears after cleanup.
+        let seg = sanitize_segment(&format!("CON{}", "\u{a0}.".repeat(200)));
+        assert!(seg.len() <= 255, "segment exceeds cap: {} bytes", seg.len());
+        assert!(!seg.ends_with('.') && !seg.ends_with(' '));
+        assert!(!seg.ends_with('\u{a0}'));
+        assert!(seg.starts_with('_'));
+
+        let seg = sanitize_segment(&format!("{}{}", "A".repeat(240), "\u{a0}.".repeat(40)));
+        assert!(seg.len() <= 255);
+        assert!(!seg.ends_with('.') && !seg.ends_with(' '));
+        assert!(!seg.ends_with('\u{a0}'));
+    }
+
+    #[test]
+    fn sanitize_filename_rechecks_mac_metadata_after_cap() {
+        // Truncation (255 bytes) lands in the space run; popping the
+        // trailing spaces collapses the name onto ".DS_Store" exactly.
+        let raw = format!(".DS_Store{}{}", " ".repeat(246), "a".repeat(10));
+        let cleaned = sanitize_filename(&raw).expect("filename sanitizes");
+        assert!(cleaned.len() <= 255, "filename exceeds cap: {cleaned:?}");
+        assert!(cleaned.starts_with('_'), "expected '_' prefix: {cleaned:?}");
+        assert!(!truongsync_db::models::is_mac_metadata_path(&cleaned));
+    }
+
+    #[test]
+    fn year_categories_reject_empty_base_root() {
+        assert!(list_or_init_year_categories(Path::new(""), 2026, &[], false).is_err());
     }
 }

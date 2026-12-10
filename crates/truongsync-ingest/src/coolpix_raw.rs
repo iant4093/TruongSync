@@ -13,9 +13,12 @@
 //!   no-fix `0/0` dummy GPS blocks), and `AsShotNeutral` white balance estimation.
 
 use anyhow::{anyhow, Context, Result};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
@@ -133,6 +136,18 @@ pub fn parse_coolpix_footer(
         }
         let expected_16 = pixels.checked_mul(2)?;
         let expected_12 = (size_y as u64).checked_mul(line_jump as u64)?;
+        // Bound the packed-12 payload at parse time: a crafted footer
+        // claiming stride 65535 makes expected_12 a multi-GB sparse file
+        // that passes the probe, then the converter's whole-file read
+        // OOMs. Genuine packed rows carry at most 2 bytes/pixel plus
+        // 64 bytes of row padding allowance.
+        if expected_12
+            > pixels
+                .saturating_mul(2)
+                .saturating_add((size_y as u64).saturating_mul(64))
+        {
+            return None;
+        }
         let min_row_bytes_12 = (size_x as usize * 3) / 2;
         // Firmware writes the SENSOR PITCH as line_jump in BOTH branches, so
         // a genuine 16-bit file may carry stride > 2*width (row padding).
@@ -180,10 +195,22 @@ pub fn parse_coolpix_footer(
 /// Fast header-free probe: seeks to EOF - 1000 bytes and validates the Coolpix S9300 signature.
 /// Only reads 1,000 bytes regardless of file size.
 pub fn probe_coolpix_raw_file(path: &Path) -> Option<CoolpixRawInfo> {
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("raw"))
-    {
+    // Trailing dots/spaces are stripped by DOS-style filesystems when
+    // classifying ("DSCN.RAW." / "DSCN.RAW " still carry RAW payloads):
+    // trim the filename tail before reading the extension, and require
+    // a non-empty normalized extension.
+    let is_raw_ext = path.file_name().is_some_and(|name| {
+        let trimmed = name
+            .to_string_lossy()
+            .trim_end_matches(['.', ' '])
+            .to_string();
+        Path::new(&trimmed).extension().is_some_and(|e| {
+            e.to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case("raw")
+        })
+    });
+    if !is_raw_ext {
         return None;
     }
     let mut f = File::open(path).ok()?;
@@ -225,8 +252,38 @@ fn os_stem_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     }
 }
 
+/// Per-parent directory listing cache for companion fallback scans: a
+/// card with thousands of RAWs in one folder lists that folder once
+/// instead of once per RAW.
+pub(crate) type CompanionListingCache = Mutex<HashMap<PathBuf, Vec<PathBuf>>>;
+
 /// Finds a companion `DSCNxxxx.JPG` (or `.jpg`/`.JPEG`/`.jpeg`) next to `raw_path`.
 pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
+    find_companion_inner(raw_path, None, None)
+}
+
+/// Cancellable companion search (token checked inside the fallback listing).
+pub(crate) fn find_companion_jpg_cancellable(
+    raw_path: &Path,
+    cancel: &CancellationToken,
+) -> Option<PathBuf> {
+    find_companion_inner(raw_path, None, Some(cancel))
+}
+
+/// Companion search with a shared per-parent listing cache (scan-time).
+pub(crate) fn find_companion_jpg_cached(
+    raw_path: &Path,
+    cache: &CompanionListingCache,
+    cancel: &CancellationToken,
+) -> Option<PathBuf> {
+    find_companion_inner(raw_path, Some(cache), Some(cancel))
+}
+
+fn find_companion_inner(
+    raw_path: &Path,
+    cache: Option<&CompanionListingCache>,
+    cancel: Option<&CancellationToken>,
+) -> Option<PathBuf> {
     // Bare relative filenames have parent Some("") — read_dir("") always
     // fails, which would silently skip the fallback for CWD companions.
     let parent = match raw_path.parent() {
@@ -237,6 +294,9 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
     // (lossy conversion never matches the real directory entry).
     let stem_os = raw_path.file_stem()?;
     for ext in ["JPG", "jpg", "JPEG", "jpeg"] {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return None;
+        }
         let mut cand_name = std::ffi::OsString::from(stem_os);
         cand_name.push(".");
         cand_name.push(ext);
@@ -248,13 +308,44 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
     // Case-insensitive directory fallback for case-sensitive filesystems (e.g. Linux / APFS CS).
     // Rank ALL matches deterministically — exact-stem first, then extension
     // priority JPG>jpg>JPEG>jpeg, then path — never first-read_dir-wins.
-    if let Ok(entries) = std::fs::read_dir(&parent) {
-        let mut matches: Vec<PathBuf> = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
+    // The listing is cached per parent (scan-wide) and filtered via
+    // DirEntry::file_type (no per-entry stat); the cancel token is
+    // polled inside the listing loop.
+    fn list_regular_files(
+        parent: &Path,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<Vec<PathBuf>> {
+        let rd = std::fs::read_dir(parent).ok()?;
+        let mut out = Vec::new();
+        for entry in rd.flatten() {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return None;
             }
+            if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                out.push(entry.path());
+            }
+        }
+        Some(out)
+    }
+    let entries: Vec<PathBuf> = match cache {
+        Some(cache) => {
+            let hit = cache.lock().ok().and_then(|g| g.get(&parent).cloned());
+            match hit {
+                Some(v) => v,
+                None => {
+                    let v = list_regular_files(&parent, cancel)?;
+                    if let Ok(mut g) = cache.lock() {
+                        g.entry(parent.clone()).or_insert_with(|| v.clone());
+                    }
+                    v
+                }
+            }
+        }
+        None => list_regular_files(&parent, cancel)?,
+    };
+    {
+        let mut matches: Vec<PathBuf> = Vec::new();
+        for p in &entries {
             let Some(p_stem) = p.file_stem() else {
                 continue;
             };
@@ -264,7 +355,7 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
             if os_stem_eq(p_stem, stem_os)
                 && (p_ext.eq_ignore_ascii_case("jpg") || p_ext.eq_ignore_ascii_case("jpeg"))
             {
-                matches.push(p);
+                matches.push(p.clone());
             }
         }
         let ext_rank = |p: &Path| -> usize {
@@ -288,9 +379,8 @@ pub fn find_companion_jpg(raw_path: &Path) -> Option<PathBuf> {
                 .then(ext_rank(a).cmp(&ext_rank(b)))
                 .then_with(|| a.cmp(b))
         });
-        return matches.into_iter().next();
+        matches.into_iter().next()
     }
-    None
 }
 
 /// Computes the uppercase `.DNG` filename for a Coolpix `.RAW` filename (e.g. `DSCN0020.RAW` -> `DSCN0020.DNG`).
@@ -698,7 +788,15 @@ fn valid_exif_datetime(s: &str) -> bool {
     {
         return false;
     }
-    let num = |from: usize, len: usize| -> Option<i64> { s.get(from..from + len)?.parse().ok() };
+    // Digit-only fields: an i64 parse accepts signs ("+202", field-wise
+    // "+1"), smuggling signed junk into the DNG header verbatim.
+    let num = |from: usize, len: usize| -> Option<u32> {
+        let field = s.get(from..from + len)?;
+        if !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    };
     let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(sec)) = (
         num(0, 4),
         num(5, 2),
@@ -709,7 +807,7 @@ fn valid_exif_datetime(s: &str) -> bool {
     ) else {
         return false;
     };
-    if !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 60 {
+    if !(1900..=2100).contains(&y) || !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 60 {
         return false;
     }
     let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
@@ -734,11 +832,17 @@ fn valid_gps_date(s: &str) -> bool {
     if b.len() != 10 || b[4] != b':' || b[7] != b':' {
         return false;
     }
-    let num = |from: usize, len: usize| -> Option<i64> { s.get(from..from + len)?.parse().ok() };
+    let num = |from: usize, len: usize| -> Option<u32> {
+        let field = s.get(from..from + len)?;
+        if !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    };
     let (Some(y), Some(mo), Some(d)) = (num(0, 4), num(5, 2), num(8, 2)) else {
         return false;
     };
-    if !(1..=12).contains(&mo) {
+    if !(1900..=2100).contains(&y) || !(1..=12).contains(&mo) {
         return false;
     }
     let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
@@ -971,15 +1075,25 @@ pub fn estimate_as_shot_neutral(
         }
     }
 
-    // Fallback #1: gray-world neutral estimate directly from RAW pixels
+    // Fallback #1: gray-world neutral estimate directly from RAW pixels.
+    // Mirror the companion path's mask/gates: center region only,
+    // min > 15 / max < 3600, and a meaningful sample fraction
+    // (>100 quads and >=5% of the center) — a single noisy quad (or a
+    // near-black frame) must not be accepted as a gray-world estimate.
+    let y0 = ch / 4;
+    let y1 = (3 * ch) / 4;
+    let x0 = cw / 4;
+    let x1 = (3 * cw) / 4;
     let mut sum_r = 0.0f64;
     let mut sum_g = 0.0f64;
     let mut sum_b = 0.0f64;
     let mut cnt = 0u64;
-    for y2 in 0..ch {
-        for x2 in 0..cw {
+    for y2 in y0..y1 {
+        for x2 in x0..x1 {
             let (r, g, b) = extract_bayer_quad(pixels, w, y2, x2, bayer);
-            if r < 3600.0 && g < 3600.0 && b < 3600.0 && g > 10.0 {
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c < 3600.0 && min_c > 15.0 {
                 sum_r += r;
                 sum_g += g;
                 sum_b += b;
@@ -987,7 +1101,8 @@ pub fn estimate_as_shot_neutral(
             }
         }
     }
-    if cnt > 0 && sum_g > 1e-6 {
+    let center_samples = ((y1 - y0) as u64).saturating_mul((x1 - x0) as u64);
+    if cnt > 100 && cnt.saturating_mul(20) >= center_samples && sum_g > 1e-6 {
         let gm = sum_g / cnt as f64;
         let rm = sum_r / cnt as f64;
         let bm = sum_b / cnt as f64;
@@ -1537,9 +1652,28 @@ fn companion_bytes_usable(bytes: &[u8]) -> bool {
     {
         return true;
     }
+    // Header-only path (no EXIF fields): require a REAL decode under the
+    // WB path's dimension limits — headers alone can parse on a truncated
+    // file whose scan data is missing, and claiming it "full" stops the
+    // candidate search while WB silently falls back to gray-world.
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
-    decoder.decode_headers().is_ok() && decoder.info().is_some()
+    if decoder.decode_headers().is_err() {
+        return false;
+    }
+    let Some(info) = decoder.info() else {
+        return false;
+    };
+    let jw = usize::from(info.width);
+    let jh = usize::from(info.height);
+    let jpg_px = (jw as u64).saturating_mul(jh as u64);
+    if jw < 4 || jh < 4 || jpg_px > 64_000_000 {
+        return false;
+    }
+    match decoder.decode() {
+        Ok(rgb) => rgb.len() >= (jpg_px as usize).saturating_mul(3),
+        Err(_) => false,
+    }
 }
 
 #[allow(dead_code)] // provenance fields retained for diagnostics/future use
@@ -1964,5 +2098,86 @@ mod tests {
                 ref_wb.2,
             );
         }
+    }
+
+    #[test]
+    fn packed_stride_bound_rejects_crafted_footer_at_parse() {
+        // W16 H65534 stride65535: expected_12 ~= 4.3GB sparse payload
+        // must be rejected at parse time, not probed as a valid RAW.
+        let mut footer = [0u8; FOOTER_SIZE];
+        for off in [0x30usize, 0x6Cusize] {
+            footer[off..off + 2].copy_from_slice(&16u16.to_le_bytes());
+            footer[off + 2..off + 4].copy_from_slice(&65534u16.to_le_bytes());
+            footer[off + 4..off + 6].copy_from_slice(&65535u16.to_le_bytes());
+            footer[off + 6] = 0;
+            footer[off + 7] = 0x01;
+        }
+        let expected_12 = 65534u64 * 65535u64;
+        assert!(parse_coolpix_footer(&footer, expected_12 + FOOTER_SIZE as u64).is_none());
+
+        // A genuine packed layout (32x24 stride 72) still passes.
+        let mut ok_footer = [0u8; FOOTER_SIZE];
+        for off in [0x30usize, 0x6Cusize] {
+            ok_footer[off..off + 2].copy_from_slice(&32u16.to_le_bytes());
+            ok_footer[off + 2..off + 4].copy_from_slice(&24u16.to_le_bytes());
+            ok_footer[off + 4..off + 6].copy_from_slice(&72u16.to_le_bytes());
+            ok_footer[off + 6] = 0;
+            ok_footer[off + 7] = 0x01;
+        }
+        assert!(parse_coolpix_footer(&ok_footer, 24 * 72 + FOOTER_SIZE as u64).is_some());
+    }
+
+    #[test]
+    fn signed_and_out_of_range_date_fields_are_rejected() {
+        assert!(valid_exif_datetime("2025:07:04 14:30:00"));
+        assert!(!valid_exif_datetime("+025:07:04 14:30:00"));
+        assert!(!valid_exif_datetime("2025:+7:04 14:30:00"));
+        assert!(!valid_exif_datetime("2025:07:04 +4:30:00"));
+        assert!(!valid_exif_datetime("1899:07:04 14:30:00"));
+        assert!(!valid_exif_datetime("2101:07:04 14:30:00"));
+        assert!(!valid_gps_date("-025:07:04"));
+        assert!(!valid_gps_date("2025:+7:04"));
+        assert!(valid_gps_date("2025:07:04"));
+    }
+
+    #[test]
+    fn gray_world_rejects_near_black_and_sparse_quads() {
+        // Near-black frame: every channel <= 15 fails the min>15 mask.
+        let dark = vec![5u16; 64 * 64];
+        let (_wb, source) = estimate_as_shot_neutral(&dark, 64, 64, BayerPattern::Rggb, None);
+        assert_eq!(source, "hardcoded_daylight");
+
+        // One bright quad on a near-black frame: a single sample must
+        // not be accepted as gray-world.
+        let mut sparse = vec![5u16; 64 * 64];
+        sparse[0] = 2000;
+        sparse[1] = 2000;
+        sparse[64] = 2000;
+        sparse[65] = 2000;
+        let (_wb, source) = estimate_as_shot_neutral(&sparse, 64, 64, BayerPattern::Rggb, None);
+        assert_eq!(source, "hardcoded_daylight");
+
+        // Uniform mid-gray frame passes the meaningful-fraction gate.
+        let gray = vec![1000u16; 64 * 64];
+        let (wb, source) = estimate_as_shot_neutral(&gray, 64, 64, BayerPattern::Rggb, None);
+        assert_eq!(source, "gray_world");
+        assert!((wb.0 - 1.0).abs() < 1e-9 && (wb.2 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn header_only_jpeg_is_not_usable_without_decode() {
+        // SOI + SOF0 declaring 16x16, but no scan data: headers parse,
+        // a real decode cannot succeed.
+        let mut jpg = vec![0xFFu8, 0xD8, 0xFF, 0xC0];
+        jpg.extend_from_slice(&17u16.to_be_bytes()); // SOF0 segment length
+        jpg.push(8); // precision
+        jpg.extend_from_slice(&16u16.to_be_bytes()); // height
+        jpg.extend_from_slice(&16u16.to_be_bytes()); // width
+        jpg.push(3); // components
+        for _ in 0..3 {
+            jpg.extend_from_slice(&[1, 0x11, 0]);
+        }
+        assert!(!companion_bytes_usable(&jpg));
+        assert!(!companion_bytes_usable(b"not a jpeg at all"));
     }
 }

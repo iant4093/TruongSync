@@ -30,13 +30,25 @@ fn post_update_marker_path() -> std::path::PathBuf {
 /// marker present AND carrying the RUNNING binary's version (the writer
 /// stamps the TARGET version at install time). Bare existence checks let
 /// stale-arg replay through after a real update (or suppress legit launches
-/// from a crash-stranded old marker).
-fn post_update_relaunch_active() -> bool {
+/// from a crash-stranded old marker). The running version MUST come from
+/// Tauri's package_info (which reflects the CI `--config` version override
+/// that also produces `update.version`), never `CARGO_PKG_VERSION` — the
+/// workspace version stays `0.1.0` while release builds carry
+/// `0.1.<run>`, so comparing against it made this gate permanently false.
+fn post_update_relaunch_active(current_version: &str) -> bool {
     let marker = post_update_marker_path();
     marker.exists()
         && std::fs::read_to_string(&marker)
-            .map(|c| c.trim() == env!("CARGO_PKG_VERSION"))
+            .map(|c| marker_matches_version(&c, current_version))
             .unwrap_or(false)
+}
+
+/// Marker content vs running version: both trimmed and compared without a
+/// leading `v` (updater versions may carry one, package_info never does).
+fn marker_matches_version(content: &str, current_version: &str) -> bool {
+    let stamped = content.trim().trim_start_matches('v');
+    let current = current_version.trim().trim_start_matches('v');
+    !current.is_empty() && stamped == current
 }
 
 /// File-backed tracing initialized at `run()` entry (before Builder), so
@@ -65,8 +77,28 @@ fn init_tracing_file() {
         .create(true)
         .append(true)
         .open(logs_dir.join("truongsync.log"));
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "truongsync_desktop_lib=info".into());
+    // Panic hook: setup/build panics otherwise land on discarded stderr in
+    // GUI launches (silent no-window symptom). Append payload+location
+    // directly to the log file with a fresh handle — never through the
+    // tracing writer, whose lock the panicking thread may already hold.
+    let hook_path = logs_dir.join("truongsync.log");
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&hook_path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "PANIC: {info}");
+        }
+    }));
+    // Fallback filter is plain `info`: an `EnvFilter` default directive is
+    // ERROR for unmatched targets, so a crate-scoped directive silently
+    // suppressed all sibling-crate (db/sync/ingest/geo) warnings.
+    let env_filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     match file {
         Ok(f) => {
             let _ = tracing_subscriber::fmt()
@@ -123,7 +155,8 @@ fn setup_app_inner(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error
     // start does not burn the one-shot guard.
     // Version-stamped marker: a stranded marker from an aborted install
     // (file predates the running version) is discarded, not trusted.
-    let post_update_relaunch = post_update_relaunch_active();
+    let running_version = app.package_info().version.to_string();
+    let post_update_relaunch = post_update_relaunch_active(&running_version);
 
     let cli_args: Vec<String> = arg_strings();
     let initial_vol = if post_update_relaunch {
@@ -221,16 +254,24 @@ fn setup_app_inner(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error
                 let _ = main_win.set_fullscreen(false);
                 // Wait briefly for macOS fullscreen Space exit transition
                 // before hiding — unless the user reopened meanwhile.
+                let app_handle = win_later.app_handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(650));
-                    // Serialize check+hide against show_main_window's
-                    // bump+show under one lock (no check-then-act gap).
-                    let _lk = tray::WINDOW_VISIBILITY_LOCK.lock();
-                    if tray::WINDOW_SHOW_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
-                        == show_gen
-                    {
-                        let _ = win_later.hide();
-                    }
+                    // Actuate ON the main thread: off-thread show/hide are
+                    // fire-and-forget queued messages, so holding the lock
+                    // here only serializes enqueue — a main-thread show
+                    // would still run before the queued Hide and get hidden
+                    // by it. run_on_main_thread makes check+hide inline
+                    // there, serialized against inline shows; the lock still
+                    // guards watcher-thread bumps.
+                    let _ = app_handle.run_on_main_thread(move || {
+                        let _lk = tray::WINDOW_VISIBILITY_LOCK.lock();
+                        if tray::WINDOW_SHOW_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+                            == show_gen
+                        {
+                            let _ = win_later.hide();
+                        }
+                    });
                 });
                 return;
             }
@@ -284,7 +325,8 @@ pub fn run() {
             let Some(st) = app.try_state::<commands::AppState>() else {
                 // Same post-update marker gate as the managed path: never
                 // stash a volume for replay while the marker is present.
-                if post_update_relaunch_active() {
+                let running_version = app.package_info().version.to_string();
+                if post_update_relaunch_active(&running_version) {
                     return;
                 }
                 if let Some(pos) = args.iter().position(|a| a == "--import-volume") {
@@ -313,7 +355,8 @@ pub fn run() {
             // Read-only here: setup_app is the marker's sole remover, so a
             // second instance must not burn the one-shot guard before the
             // fresh post-update instance's setup has consumed it.
-            if post_update_relaunch_active() {
+            let running_version = app.package_info().version.to_string();
+            if post_update_relaunch_active(&running_version) {
                 tray::show_main_window(app);
                 return;
             }
@@ -369,6 +412,7 @@ pub fn run() {
             commands::cancel_active_job,
             commands::cancel_oauth,
             commands::find_matching_gpx,
+            commands::geotag_suggest_cmd,
             commands::preview_geotag,
             commands::run_geotag,
             commands::list_cloud_profiles,
@@ -443,4 +487,23 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::marker_matches_version;
+
+    #[test]
+    fn marker_matches_config_version_not_cargo_version() {
+        // Release builds carry 0.1.<run> via Tauri config while
+        // CARGO_PKG_VERSION stays 0.1.0 — the marker must be compared
+        // against the config (package_info) version.
+        assert!(marker_matches_version("0.1.512\n", "0.1.512"));
+        assert!(marker_matches_version("v0.1.512", "0.1.512"));
+        assert!(marker_matches_version("0.1.512", "v0.1.512"));
+        assert!(!marker_matches_version("0.1.512", "0.1.0"));
+        assert!(!marker_matches_version("0.1.0", "0.1.512"));
+        assert!(!marker_matches_version("", "0.1.512"));
+        assert!(!marker_matches_version("0.1.512", ""));
+    }
 }

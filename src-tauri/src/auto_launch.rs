@@ -191,7 +191,8 @@ fn pid_alive(pid: u32) -> bool {
             true
         }
         // ERROR_INVALID_PARAMETER (87): no such process. Anything else: assume alive.
-        Err(e) => e.code().0 != 87,
+        // `code()` is an HRESULT (0x80070057), so compare the low Win32 word.
+        Err(e) => (e.code().0 as u32) & 0xFFFF != 87,
     }
 }
 
@@ -209,8 +210,11 @@ impl SeenFileLock {
                 Ok(mut file) => {
                     use std::io::Write as _;
                     if file.write_all(token.as_bytes()).is_err() {
+                        // Do NOT unlink by path here: no revalidation is
+                        // possible (our token never landed), and a successor
+                        // that broke+recreated the lock could be deleted.
+                        // The orphaned empty lock is stale-breakable (>30s).
                         drop(file);
-                        let _ = std::fs::remove_file(&lock_path);
                         return None;
                     }
                     #[cfg(unix)]
@@ -287,9 +291,21 @@ impl SeenFileLock {
             .and_then(|t| t.elapsed().ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        // A WELL-FORMED token (pid:seq:nanos all parse — ruling out the
+        // partial-token misparse the age guard protects against) with a
+        // provably dead pid is stale at ANY age: a dead holder cannot be
+        // inside the critical section, and the 10s age threshold otherwise
+        // exceeded the 5s acquire deadline (young orphan locks could
+        // never be broken within one acquire).
+        let well_formed = {
+            let mut parts = content.split(':');
+            matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(p), Some(s), Some(n), None)
+                if p.parse::<u32>().is_ok() && s.parse::<u64>().is_ok() && n.parse::<u128>().is_ok())
+        };
         let stale = match holder_pid {
             #[cfg(any(unix, windows))]
-            Some(pid) => age_secs > 10 && !pid_alive(pid),
+            Some(pid) => (well_formed && !pid_alive(pid)) || (age_secs > 10 && !pid_alive(pid)),
             #[cfg(not(any(unix, windows)))]
             Some(_) => age_secs > 30,
             None => age_secs > 30,
@@ -484,17 +500,17 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                 // Bootout any prior registration before bootstrapping cleanly
                 let _ = launchctl_output(&["bootout", &service_target]);
                 let plist_str = plist_path.to_string_lossy().into_owned();
-                let boot_out = launchctl_output(&["bootstrap", &gui_domain, &plist_str])
-                    .context("failed to invoke launchctl bootstrap")?;
-                if !boot_out.status.success() {
-                    let stderr = String::from_utf8_lossy(&boot_out.stderr).trim().to_string();
-                    // Restore the prior plist (bootout first so the restore
-                    // bootstrap isn't blocked by a still-loaded broken service).
-                    // The seen baseline is restored by the outer rollback guard.
-                    let restore_note = match plist_backup {
+                // Shared restore for BOTH the spawn/timeout Err path and
+                // the non-success status path (the Err path previously
+                // propagated via `?` and bypassed restore entirely,
+                // stranding the dead agent). Restore is atomic
+                // (temp+fsync+rename), never truncate-first. The seen
+                // baseline is restored by the outer rollback guard.
+                let restore_prior = |plist_backup: &Option<Vec<u8>>| -> String {
+                    match plist_backup {
                         Some(bytes) => {
                             let _ = launchctl_output(&["bootout", &service_target]);
-                            match std::fs::write(&plist_path, bytes) {
+                            match write_seen_bytes_atomic(&plist_path, bytes) {
                                 Ok(()) => {
                                     let rb =
                                         launchctl_output(&["bootstrap", &gui_domain, &plist_str]);
@@ -509,15 +525,28 @@ pub fn set_os_native_auto_launch(enabled: bool) -> Result<String> {
                                         Err(e) => format!("restore bootstrap could not run: {e}"),
                                     }
                                 }
-                                Err(e) => format!("restore plist write failed: {e}"),
+                                Err(e) => format!("restore plist write failed: {e:#}"),
                             }
                         }
                         None => {
                             let _ = std::fs::remove_file(&plist_path);
                             "no previous agent to restore".to_string()
                         }
-                    };
-                    anyhow::bail!("macOS LaunchAgent failed to load: {stderr} ({restore_note})");
+                    }
+                };
+                match launchctl_output(&["bootstrap", &gui_domain, &plist_str]) {
+                    Ok(boot_out) if boot_out.status.success() => {}
+                    Ok(boot_out) => {
+                        let stderr = String::from_utf8_lossy(&boot_out.stderr).trim().to_string();
+                        let restore_note = restore_prior(&plist_backup);
+                        anyhow::bail!(
+                            "macOS LaunchAgent failed to load: {stderr} ({restore_note})"
+                        );
+                    }
+                    Err(e) => {
+                        let restore_note = restore_prior(&plist_backup);
+                        anyhow::bail!("macOS LaunchAgent failed to load: {e:#} ({restore_note})");
+                    }
                 }
                 Ok(format!(
                     "Installed macOS LaunchAgent at {}",
@@ -710,32 +739,46 @@ fn set_windows_autoplay_registry(enabled: bool) -> Result<String> {
             // EventHandlersDefaultSelection. If ours still names the deleted
             // handler, reset to the per-event prompt so the previous default
             // behavior (prompt) resumes instead of a dead handler name.
-            let reset_choice = |subkey: &str, evt: &str| {
+            // Windows records the user choice as the DEFAULT value of the
+            // per-event SUBKEY (e.g. `UserChosenExecuteHandlers\ShowPicturesOnArrival`
+            // (Default) = handler name) — NOT a named value `evt` under a
+            // shared key. Reset the default of each documented per-event
+            // subkey (incl. CameraAlternate + StorageOnArrival aliases)
+            // back to MSPromptEachTime; fold write failures into first_err
+            // instead of silently leaving a dangling choice.
+            let reset_choice = |subkey: &str| -> Option<String> {
                 let sk = to_wide(subkey);
                 let mut h = HKEY::default();
-                if RegOpenKeyExW(
+                let open_rv = RegOpenKeyExW(
                     HKEY_CURRENT_USER,
                     PCWSTR(sk.as_ptr()),
                     Some(0),
                     KEY_QUERY_VALUE | KEY_SET_VALUE,
                     &mut h,
-                )
-                .0 != 0
-                {
-                    return;
+                );
+                if open_rv.0 != 0 {
+                    // 2 = key does not exist (never chosen): benign.
+                    return if open_rv.0 == 2 {
+                        None
+                    } else {
+                        Some(format!(
+                            "RegOpenKeyExW failed for AutoPlay choice {subkey}: {open_rv:?}"
+                        ))
+                    };
                 }
-                let name_w = to_wide(evt);
                 let mut buf = vec![0u8; 512];
                 let mut ty = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
                 let mut len: u32 = buf.len() as u32;
+                // Default value: name = NULL.
                 let rv = RegQueryValueExW(
                     h,
-                    PCWSTR(name_w.as_ptr()),
+                    PCWSTR::null(),
                     None,
                     Some(&mut ty),
                     Some(buf.as_mut_ptr()),
                     Some(&mut len),
                 );
+                let mut result: Option<String> = None;
                 if rv.0 == 0 && ty == REG_SZ {
                     let units = buf[..(len as usize).min(buf.len())]
                         .chunks_exact(2)
@@ -754,24 +797,32 @@ fn set_windows_autoplay_registry(enabled: bool) -> Result<String> {
                             prompt.as_ptr() as *const u8,
                             prompt.len() * 2,
                         );
-                        let _ = RegSetValueExW(
-                            h,
-                            PCWSTR(name_w.as_ptr()),
-                            Some(0),
-                            REG_SZ,
-                            Some(bytes),
-                        );
+                        let set_rv =
+                            RegSetValueExW(h, PCWSTR::null(), Some(0), REG_SZ, Some(bytes));
+                        if set_rv.0 != 0 && set_rv.0 != 2 {
+                            result = Some(format!(
+                                "RegSetValueExW failed resetting AutoPlay choice {subkey}: {set_rv:?}"
+                            ));
+                        }
                     }
                 }
                 let _ = RegCloseKey(h);
+                result
             };
             for evt in events.iter().chain(legacy_events.iter()) {
-                reset_choice(&format!(r"{base}\UserChosenExecuteHandlers"), evt);
-                reset_choice(
-                    &format!(r"{base}\UserChosenExecuteHandlers\CameraAlternate"),
-                    evt,
-                );
-                reset_choice(&format!(r"{base}\EventHandlersDefaultSelection"), evt);
+                for subkey in [
+                    format!(r"{base}\UserChosenExecuteHandlers\{evt}"),
+                    format!(r"{base}\UserChosenExecuteHandlers\CameraAlternate\{evt}"),
+                    format!(r"{base}\UserChosenExecuteHandlers\StorageOnArrival\{evt}"),
+                    format!(r"{base}\EventHandlersDefaultSelection\{evt}"),
+                    format!(r"{base}\EventHandlersDefaultSelection\CameraAlternate\{evt}"),
+                ] {
+                    if let Some(e) = reset_choice(&subkey) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
             }
             let hk = to_wide(&handler_key);
             let r = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(hk.as_ptr()));
@@ -801,22 +852,29 @@ pub fn refresh_os_native_registration() {
         let Ok(plist_path) = launch_agent_path() else {
             return;
         };
-        let Ok(content) = std::fs::read_to_string(&plist_path) else {
-            return;
-        };
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
         let exe_str = exe.to_string_lossy().to_string();
-        if content.contains(&xml_escape(&exe_str)) {
+        let uid = unsafe { libc::geteuid() };
+        let gui_domain = format!("gui/{uid}");
+        let service_target = format!("{gui_domain}/{LAUNCH_AGENT_LABEL}");
+        // Completeness, not just exe path: a MISSING plist (deleted after
+        // enable) or an unloaded agent (bootout/crash) must heal here —
+        // the old check early-returned on unreadable plist and never
+        // verified loadedness at all.
+        let content_ok = std::fs::read_to_string(&plist_path)
+            .map(|c| c.contains(&xml_escape(&exe_str)))
+            .unwrap_or(false);
+        let loaded_ok = launchctl_output(&["print", &service_target])
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if content_ok && loaded_ok {
             return;
         }
         // Rewrite + re-bootstrap WITHOUT reseeding the seen baseline (a
         // reseed would mark a currently-inserted card seen and it would
         // never launch).
-        let uid = unsafe { libc::geteuid() };
-        let gui_domain = format!("gui/{uid}");
-        let service_target = format!("{gui_domain}/{LAUNCH_AGENT_LABEL}");
         let plist_xml = build_launch_agent_plist(&exe);
         let tmp_path = plist_path.with_extension(format!("plist.tmp{}", std::process::id()));
         if std::fs::write(&tmp_path, &plist_xml).is_err() {
@@ -838,12 +896,35 @@ pub fn refresh_os_native_registration() {
         };
         let exe_str = exe.to_string_lossy().to_string();
         let cmd_key = r"Software\Classes\TruongSync.AutoPlay\shell\open\command";
-        let stored = read_reg_sz_current_user(cmd_key, None);
-        let stale = match stored {
-            Some(v) => !v.contains(&exe_str),
-            None => true,
-        };
-        if stale {
+        // Completeness: ProgID command naming this exe AND the handler
+        // values AND every per-event handler value must all be present —
+        // a partial registration (the usual half-failed enable) previously
+        // passed the exe check and stayed dead.
+        let handler_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\TruongSyncImportHandler";
+        let complete = read_reg_sz_current_user(cmd_key, None)
+            .is_some_and(|v| v.contains(&exe_str))
+            && read_reg_sz_current_user(handler_key, Some("Action"))
+                .is_some_and(|v| v == "Import photos and videos")
+            && read_reg_sz_current_user(handler_key, Some("Provider"))
+                .is_some_and(|v| v == "TruongSync")
+            && read_reg_sz_current_user(handler_key, Some("InvokeProgID"))
+                .is_some_and(|v| v == "TruongSync.AutoPlay")
+            && [
+                "ShowPicturesOnArrival",
+                "PlayVideoFilesOnArrival",
+                "MixedContentOnArrival",
+            ]
+            .iter()
+            .all(|evt| {
+                read_reg_sz_current_user(
+                    &format!(
+                        r"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\EventHandlers\{evt}"
+                    ),
+                    Some("TruongSyncImportHandler"),
+                )
+                .is_some()
+            });
+        if !complete {
             let _ = set_windows_autoplay_registry(true);
         }
     }
@@ -937,11 +1018,17 @@ pub fn check_new_sd_card_for_launch_agent() -> Vec<(String, String)> {
     // Open SQLite strictly read-only so `--check-mounts` NEVER mutates or marks active GUI jobs interrupted!
     // On any DB/settings failure default to NOT launching (never override an
     // explicit user opt-out on error).
-    let auto_open_enabled = truongsync_db::DbHandle::open_readonly(&paths.db_path)
+    // Distinguish "explicitly opted out" (Some(false): mark seen below so
+    // re-enabling never spuriously launches) from DB/settings FAILURE
+    // (None: return BEFORE any seen mutation — consuming the card as
+    // seen on a transient DB error would lose its auto-launch forever).
+    let auto_open_enabled: Option<bool> = truongsync_db::DbHandle::open_readonly(&paths.db_path)
         .ok()
         .and_then(|db| db.load_settings().ok())
-        .map(|s| s.auto_open_on_sd_insert)
-        .unwrap_or(false);
+        .map(|s| s.auto_open_on_sd_insert);
+    let Some(auto_open_enabled) = auto_open_enabled else {
+        return Vec::new();
+    };
 
     #[cfg(target_os = "macos")]
     {

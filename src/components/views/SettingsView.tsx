@@ -55,6 +55,55 @@ const DEFAULT_EXCLUDES = [
   '*.cocatalogdb-journal',
 ];
 
+// Mirror of the backend date-pattern renderer (format_date_pattern) run
+// against a fixed sample date: true when the pattern RENDERS empty (only
+// empty/whitespace quoted literals and separators — a quoted literal like
+// '--' or 'yyyy' DOES render text and must be accepted, unlike a naive
+// strip-quoted-content check).
+function dateFormatRendersEmpty(fmt: string): boolean {
+  let out = '';
+  for (let i = 0; i < fmt.length; ) {
+    const rest = fmt.slice(i);
+    if (rest.startsWith("'")) {
+      const end = rest.indexOf("'", 1);
+      if (end > 0) {
+        out += rest.slice(1, end);
+        i += end + 1;
+        continue;
+      }
+    }
+    if (rest.startsWith('yyyy') || rest.startsWith('YYYY')) {
+      out += '2026';
+      i += 4;
+    } else if (rest.startsWith('MMMM')) {
+      out += 'April';
+      i += 4;
+    } else if (rest.startsWith('MMM')) {
+      out += 'Apr';
+      i += 3;
+    } else if (rest.startsWith('yy') || rest.startsWith('YY')) {
+      out += '26';
+      i += 2;
+    } else if (rest.startsWith('MM')) {
+      out += '04';
+      i += 2;
+    } else if (rest.startsWith('dd') || rest.startsWith('DD')) {
+      out += '15';
+      i += 2;
+    } else if (rest.startsWith('M')) {
+      out += '4';
+      i += 1;
+    } else if (rest.startsWith('d') || rest.startsWith('D')) {
+      out += '15';
+      i += 1;
+    } else {
+      out += rest[0];
+      i += 1;
+    }
+  }
+  return out.trim() === '';
+}
+
 export const SettingsView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
   const bootstrap = useSyncStore((s) => s.bootstrap);
@@ -194,12 +243,14 @@ export const SettingsView: React.FC = () => {
       notifyError('Folder template cannot be empty.');
       return;
     }
-    if (!draft.date_format.replace(/'[^']*'/g, '').trim()) {
+    if (dateFormatRendersEmpty(draft.date_format)) {
       notifyError('Date format cannot be empty.');
       return;
     }
+    // Blank = every character is '.', '/', '\', or whitespace (plus the
+    // separate separator rejection for names that do contain real text).
     const typeFolderBad = (v: string) =>
-      !v.trim() || v.includes('/') || v.includes('\\') || !v.trim().replace(/^[.\s/\\]+|[.\s/\\]+$/g, '');
+      v.includes('/') || v.includes('\\') || !/[^.\s/\\]/.test(v);
     if (
       typeFolderBad(draft.raw_folder_name) ||
       typeFolderBad(draft.jpeg_folder_name) ||
@@ -265,6 +316,44 @@ export const SettingsView: React.FC = () => {
           [...dirtyFieldsRef.current].filter((f) => !dirtyAtStart.has(f)),
         );
         dirtyRef.current = dirtyFieldsRef.current.size > 0;
+        // When the backend-normalized result equals the old baseline,
+        // refreshSettings skips its set() (unchanged JSON) so the settings
+        // effect never resyncs: explicitly resync the just-cleared fields
+        // (and their text mirrors) from the store's settings here, or
+        // stale display values survive a successful save.
+        const freshSettings = useSyncStore.getState().settings;
+        if (freshSettings) {
+          if (!dirtyFieldsRef.current.has('default_categories')) {
+            setCategoriesText(freshSettings.default_categories.join(', '));
+          }
+          if (!dirtyFieldsRef.current.has('backup_exclude_patterns')) {
+            setExcludesText((freshSettings.backup_exclude_patterns ?? DEFAULT_EXCLUDES).join(', '));
+          }
+          if (!dirtyFieldsRef.current.has('bandwidth_limit_mbps')) {
+            setBandwidthText(
+              freshSettings.bandwidth_limit_mbps != null ? String(freshSettings.bandwidth_limit_mbps) : '',
+            );
+          }
+          if (!dirtyFieldsRef.current.has('import_threads')) {
+            setThreadsText(String(freshSettings.import_threads));
+          }
+          if (!dirtyFieldsRef.current.has('stale_warning_days')) {
+            setStaleDaysText(String(freshSettings.stale_warning_days));
+          }
+          setDraft((prev) => {
+            if (!prev) return prev;
+            const merged: AppSettings = { ...prev };
+            let changed = false;
+            for (const f of dirtyAtStart) {
+              if (dirtyFieldsRef.current.has(f)) continue;
+              if (JSON.stringify(prev[f]) !== JSON.stringify(freshSettings[f])) {
+                (merged as unknown as Record<string, unknown>)[f] = freshSettings[f];
+                changed = true;
+              }
+            }
+            return changed ? merged : prev;
+          });
+        }
         notifySuccess('Settings saved.');
       } else {
         // Reload failed: the store baseline is still pre-save. Keep the
@@ -748,7 +837,7 @@ export const SettingsView: React.FC = () => {
                     <button
                       type="button"
                       className="button button-primary"
-                      disabled={installingUpdate}
+                      disabled={installingUpdate || checkingUpdates}
                       onClick={() => void installUpdate()}
                     >
                       <Download size={14} />{' '}

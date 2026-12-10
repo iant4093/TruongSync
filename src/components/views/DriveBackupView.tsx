@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { api, formatBytes, pickDirectory } from '../../lib/tauri';
+import { api, formatBytes, isTauri, pickDirectory } from '../../lib/tauri';
 import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { ExternalProfile, ExternalVerifyReport } from '../../types/api';
@@ -77,6 +77,8 @@ function driveActionLabel(direction: string): string {
 
 export const DriveBackupView: React.FC = () => {
   const externalProfiles = useSyncStore((s) => s.externalProfiles);
+  const profilesLoadedFlag = useSyncStore((s) => s.profilesLoadedFlag);
+  const volumesLoadedFlag = useSyncStore((s) => s.volumesLoadedFlag);
   const volumes = useSyncStore((s) => s.volumes);
   const refreshVolumes = useSyncStore((s) => s.refreshVolumes);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
@@ -104,16 +106,20 @@ export const DriveBackupView: React.FC = () => {
     } else if (synthetic) {
       expectedLabel = label !== '' ? label : null;
     }
+    // Mirror the backend fold exactly for the VOLUME side: ASCII-only
+    // case fold, NO trim (backend compares raw volume fields; a Unicode
+    // fold + trim here showed "Connected" for drives the backend rejects
+    // on non-ASCII labels). The profile side keeps trim/lower above.
+    const asciiFold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
     const matches = vols.filter((v) => {
       if (uuid) {
         return (
-          v.volume_uuid.trim().toLowerCase() === lower &&
+          asciiFold(v.volume_uuid) === lower &&
           (!synthetic ||
-            (expectedLabel !== null &&
-              v.label.trim().toLowerCase() === expectedLabel.toLowerCase()))
+            (expectedLabel !== null && asciiFold(v.label) === expectedLabel.toLowerCase()))
         );
       }
-      return Boolean(label) && v.label.trim().toLowerCase() === label.toLowerCase();
+      return Boolean(label) && asciiFold(v.label) === label.toLowerCase();
     });
     return matches.length === 1 ? matches[0] : undefined;
   }
@@ -125,7 +131,9 @@ export const DriveBackupView: React.FC = () => {
       let changed = false;
       const next = { ...prev };
       for (const id of Object.keys(prev)) {
-        if (busyMap[id] === 'verify') continue;
+        // Skip invalidation while busy in EITHER mode: a stamp mismatch
+        // landing mid-sync deleted the just-preserved conflicts report.
+        if (busyMap[id]) continue;
         const p = externalProfiles.find((e) => e.id === id);
         const connected = p ? matchVolumeStrict(p, volumes) !== undefined : false;
         if (!p || !connected || externalVerifyStamp(p) !== reportSyncStamps[id]) {
@@ -217,8 +225,31 @@ export const DriveBackupView: React.FC = () => {
     setSavingProfile(true);
     try {
       const savedId = editing.id;
+      // Merge fresh runtime fields from the store for an existing profile:
+      // the editor snapshot's last_*/pending_* roll back underneath a save
+      // (backend preservation is the backend owner's mirroring fix; the
+      // frontend must not re-send stale runtime values either).
+      const freshRuntime = savedId
+        ? (() => {
+            const fresh = useSyncStore
+              .getState()
+              .externalProfiles.find((e) => e.id === savedId);
+            return fresh
+              ? {
+                  last_sync_at: fresh.last_sync_at,
+                  last_verify_at: fresh.last_verify_at,
+                  last_status: fresh.last_status,
+                  last_error: fresh.last_error,
+                  pending_push_count: fresh.pending_push_count,
+                  pending_pull_count: fresh.pending_pull_count,
+                  pending_bytes: fresh.pending_bytes,
+                }
+              : {};
+          })()
+        : {};
       await api.saveExternalProfile({
         ...editing,
+        ...freshRuntime,
         local_root: editing.local_root.trim(),
         volume_uuid: editing.volume_uuid.trim(),
         volume_label: editing.volume_label.trim(),
@@ -331,13 +362,14 @@ export const DriveBackupView: React.FC = () => {
           return next;
         });
       }
-      await refreshProfiles();
+      let refreshed = await refreshProfiles();
+      if (!refreshed) refreshed = await refreshProfiles();
       if (conflicts > 0) {
         // Preserve the conflicts report across the profile refresh: restamp
-        // from the refreshed profile so the invalidation effect keeps it.
-        const fresh = useSyncStore
-          .getState()
-          .externalProfiles.find((e) => e.id === profile.id);
+        // from the LANDED refreshProfiles() return value (retry on null) —
+        // stamping from a superseded getState() snapshot let the
+        // invalidation effect delete the just-preserved report.
+        const fresh = refreshed?.externalProfiles.find((e) => e.id === profile.id);
         if (fresh) {
           setReportSyncStamps((prev) => ({
             ...prev,
@@ -462,34 +494,39 @@ export const DriveBackupView: React.FC = () => {
               </div>
             </div>
 
-            {volumes.length > 0 && (
-              <div>
-                <div className="muted" style={{ marginBottom: 6 }}>
-                  Choose a connected drive (TruongSync remembers this exact drive automatically):
+            {isTauri() && !volumesLoadedFlag ? (
+              <div className="muted">Checking drives…</div>
+            ) : (
+              volumes.length > 0 && (
+                <div>
+                  <div className="muted" style={{ marginBottom: 6 }}>
+                    Choose a connected drive (TruongSync remembers this exact drive automatically):
+                  </div>
+                  <div className="row-wrap">
+                    {volumes.map((v) => (
+                      <button
+                        key={v.mount_path}
+                        type="button"
+                        className={`chip-button ${
+                          matchVolumeStrict(editing, volumes)?.mount_path === v.mount_path
+                            ? 'is-selected'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          setEditing({
+                            ...editing,
+                            volume_uuid: v.volume_uuid,
+                            volume_label: v.label,
+                          })
+                        }
+                      >
+                        <HardDrive size={12} /> {v.label} ·{' '}
+                        <span className="mono">{v.mount_path}</span> ({formatBytes(v.free_bytes)} free)
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="row-wrap">
-                  {volumes.map((v) => (
-                    <button
-                      key={v.mount_path}
-                      type="button"
-                      className={`chip-button ${
-                        matchVolumeStrict(editing, volumes)?.mount_path === v.mount_path
-                          ? 'is-selected'
-                          : ''
-                      }`}
-                      onClick={() =>
-                        setEditing({
-                          ...editing,
-                          volume_uuid: v.volume_uuid,
-                          volume_label: v.label,
-                        })
-                      }
-                    >
-                      <HardDrive size={12} /> {v.label} ({formatBytes(v.free_bytes)} free)
-                    </button>
-                  ))}
-                </div>
-              </div>
+              )
             )}
 
             <div className="grid-3">
@@ -536,6 +573,7 @@ export const DriveBackupView: React.FC = () => {
                 <span>Backup Mode</span>
                 <Dropdown
                   label="Backup Mode"
+                  disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])}
                   value={editing.direction}
                   options={[
                     ['two_way_additive', 'Two-Way Sync — Never Deletes (Best for Main PC)'],
@@ -551,6 +589,7 @@ export const DriveBackupView: React.FC = () => {
                 <span>When to Run</span>
                 <Dropdown
                   label="When to Run"
+                  disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])}
                   value={editing.schedule_mode}
                   options={[
                     ['on_connect', 'When drive is plugged in'],
@@ -576,6 +615,7 @@ export const DriveBackupView: React.FC = () => {
                 <span>When Triggered</span>
                 <Dropdown
                   label="Action"
+                  disabled={savingProfile || Boolean(editing.id && busyMap[editing.id])}
                   value={editing.schedule_action}
                   options={[
                     ['check', 'Check & notify me'],
@@ -641,6 +681,18 @@ export const DriveBackupView: React.FC = () => {
 
       <SectionTitle>Saved Backup Drives</SectionTitle>
       {externalProfiles.length === 0 ? (
+        !profilesLoadedFlag ? (
+          <EmptyState
+            icon={<HardDrive size={28} strokeWidth={1.4} />}
+            title="Loading backup drives…"
+            description="Still loading your configured drives."
+            actions={
+              <button type="button" className="button" onClick={() => void refreshProfiles()}>
+                <RefreshCw size={14} /> Retry
+              </button>
+            }
+          />
+        ) : (
         <EmptyState
           icon={<HardDrive size={28} strokeWidth={1.4} />}
           title="No external backup drives saved yet"
@@ -651,6 +703,7 @@ export const DriveBackupView: React.FC = () => {
             </button>
           }
         />
+        )
       ) : (
         <div className="stack-md">
           {externalProfiles.map((p) => {
@@ -661,6 +714,17 @@ export const DriveBackupView: React.FC = () => {
               : [];
             const busyKind = busyMap[p.id];
             const isBusy = Boolean(busyKind);
+            // Same-mount eject in flight disables this profile's
+            // Check/Restore/Sync actions; a busy same-mount sibling
+            // disables this profile's Eject.
+            const mountEjecting = Boolean(vol && ejectingPath === vol.mount_path);
+            const sameMountBusy = vol
+              ? externalProfiles.some(
+                  (other) =>
+                    Boolean(busyMap[other.id]) &&
+                    matchVolumeStrict(other, volumes)?.mount_path === vol.mount_path,
+                )
+              : false;
             return (
               <div
                 key={p.id}
@@ -674,7 +738,11 @@ export const DriveBackupView: React.FC = () => {
                       <strong style={{ fontSize: 14 }}>{p.name}</strong>
                       {!p.enabled && <Badge tone="warn">Paused</Badge>}
                       <Badge tone={vol ? 'ok' : 'muted'}>
-                        {vol ? `Connected · ${formatBytes(vol.free_bytes)} free` : 'Disconnected'}
+                        {isTauri() && !volumesLoadedFlag
+                          ? 'Checking…'
+                          : vol
+                            ? `Connected · ${formatBytes(vol.free_bytes)} free`
+                            : 'Disconnected'}
                       </Badge>
                       <FreshnessBadge
                         lastSyncAt={p.last_sync_at}
@@ -708,7 +776,7 @@ export const DriveBackupView: React.FC = () => {
                     <button
                       type="button"
                       className="button"
-                      disabled={!vol || isBusy}
+                      disabled={!vol || isBusy || mountEjecting}
                       onClick={() => void handleVerify(p.id, false)}
                     >
                       <ShieldCheck size={14} /> {busyKind === 'verify' ? 'Checking…' : 'Check Differences'}
@@ -716,7 +784,7 @@ export const DriveBackupView: React.FC = () => {
                     <button
                       type="button"
                       className="button"
-                      disabled={!vol || isBusy}
+                      disabled={!vol || isBusy || mountEjecting}
                       onClick={() => void handleSync(p, true)}
                     >
                       <Download size={14} /> Restore Missing…
@@ -724,7 +792,7 @@ export const DriveBackupView: React.FC = () => {
                     <button
                       type="button"
                       className="button button-primary"
-                      disabled={!vol || isBusy}
+                      disabled={!vol || isBusy || mountEjecting}
                       onClick={() => void handleSync(p, false)}
                     >
                       <HardDrive size={14} />{' '}
@@ -738,7 +806,7 @@ export const DriveBackupView: React.FC = () => {
                       <button
                         type="button"
                         className="button"
-                        disabled={isBusy || Boolean(ejectingPath)}
+                        disabled={sameMountBusy || Boolean(ejectingPath)}
                         title={`Safely eject ${vol.label}`}
                         onClick={() => void handleEjectDrive(vol.mount_path, vol.label, p.id)}
                       >
@@ -797,7 +865,7 @@ export const DriveBackupView: React.FC = () => {
                           <button
                             type="button"
                             className="button button-primary"
-                            disabled={!vol || isBusy}
+                            disabled={!vol || isBusy || mountEjecting}
                             onClick={() => void handleSync(p, false)}
                           >
                             <HardDrive size={13} />{' '}
@@ -807,7 +875,7 @@ export const DriveBackupView: React.FC = () => {
                         <button
                           type="button"
                           className="button button-quiet"
-                          disabled={!vol || isBusy}
+                          disabled={!vol || isBusy || mountEjecting}
                           onClick={() => void handleVerify(p.id, true)}
                         >
                           Deep Check (Full Scan)
@@ -857,8 +925,11 @@ export const DriveBackupView: React.FC = () => {
                         </table>
                         {repRows.length > 150 && (
                           <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-                            Showing 150 of {repRows.length.toLocaleString()} difference(s) —{' '}
-                            {repRows.length - 150} more not shown. Run Check Differences to see them.
+                            Showing first 150 of {repRows.length.toLocaleString()} difference(s) —{' '}
+                            {repRows.length - 150} more not listed here.{' '}
+                            {p.direction === 'push_only'
+                              ? 'Back Up Now processes all differences, not just the listed rows.'
+                              : 'Sync Now processes all differences, not just the listed rows.'}
                           </div>
                         )}
                       </div>

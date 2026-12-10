@@ -18,6 +18,7 @@ const APP_COMMANDS: &[&str] = &[
     "cancel_active_job",
     "cancel_oauth",
     "find_matching_gpx",
+    "geotag_suggest_cmd",
     "preview_geotag",
     "run_geotag",
     "list_cloud_profiles",

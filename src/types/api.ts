@@ -352,6 +352,7 @@ export interface CloudSyncResult {
   skipped_duplicates: number;
   duration_ms: number;
   notes: string[];
+  remote_root_exists?: boolean;
 }
 
 export interface ExternalVerifyReport {

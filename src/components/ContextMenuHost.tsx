@@ -53,25 +53,65 @@ async function writeClipboard(text: string): Promise<void> {
     await navigator.clipboard.writeText(text);
     return;
   } catch {
+    const prevFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
     ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    if (!ok) throw new Error('Clipboard copy failed');
+    try {
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      if (!ok) throw new Error('Clipboard copy failed');
+    } finally {
+      // Always remove the helper and restore focus (appending/selecting a
+      // textarea otherwise steals focus even when execCommand throws).
+      ta.remove();
+      if (prevFocused && prevFocused.isConnected) prevFocused.focus();
+    }
   }
 }
 
-function insertIntoEditable(el: HTMLInputElement | HTMLTextAreaElement, text: string) {
-  // Re-check live editability: the field may have become disabled/readOnly
-  // (or disconnected) while the menu was open; never mutate then.
+interface SelectionSnapshot {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function snapshotSelection(
+  el: HTMLInputElement | HTMLTextAreaElement,
+): SelectionSnapshot {
+  const start = el.selectionStart ?? 0;
+  const end = el.selectionEnd ?? start;
+  return { start, end, text: el.value.slice(start, end) };
+}
+
+// True only when the live selection/value still match the snapshot exactly:
+// Cut/Paste await the clipboard in between, and the user may have changed
+// the selection meanwhile — applying then would delete/insert at the WRONG
+// range (caret theft / wrong-text deletion).
+function selectionUnchanged(
+  el: HTMLInputElement | HTMLTextAreaElement,
+  snap: SelectionSnapshot,
+): boolean {
+  if (!el.isConnected || el.disabled || el.readOnly) return false;
+  if ((el.selectionStart ?? -1) !== snap.start || (el.selectionEnd ?? -1) !== snap.end) {
+    return false;
+  }
+  return el.value.slice(snap.start, snap.end) === snap.text;
+}
+
+function replaceRange(
+  el: HTMLInputElement | HTMLTextAreaElement,
+  start: number,
+  end: number,
+  text: string,
+) {
   if (!el.isConnected || el.disabled || el.readOnly) return;
   el.focus();
-  const start = el.selectionStart ?? el.value.length;
-  const end = el.selectionEnd ?? el.value.length;
   const next = el.value.slice(0, start) + text + el.value.slice(end);
   const proto =
     el instanceof HTMLTextAreaElement
@@ -101,6 +141,10 @@ export const ContextMenuHost: React.FC = () => {
     top: -9999,
   });
   const menuRef = useRef<HTMLDivElement>(null);
+  // Focus management: remember what had focus before the menu opened so
+  // close can restore it (keyboard users must land back where they were).
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const menuWasOpenRef = useRef(false);
 
   const close = useCallback(() => {
     setMenu(null);
@@ -150,10 +194,13 @@ export const ContextMenuHost: React.FC = () => {
             icon: <Scissors size={13} />,
             disabled: !selected,
             onSelect: async () => {
-              const text = liveSelected();
-              if (!text) return;
-              await writeClipboard(text);
-              insertIntoEditable(editable, '');
+              const snap = snapshotSelection(editable);
+              if (!snap.text) return;
+              await writeClipboard(snap.text);
+              // Re-verify after the await: apply only if the selection and
+              // value are still exactly what was copied.
+              if (!selectionUnchanged(editable, snap)) return;
+              replaceRange(editable, snap.start, snap.end, '');
             },
           });
         }
@@ -173,9 +220,14 @@ export const ContextMenuHost: React.FC = () => {
             label: 'Paste',
             icon: <ClipboardPaste size={13} />,
             onSelect: async () => {
+              // Snapshot BEFORE the await and re-verify after: the selection
+              // may have moved while the clipboard read was in flight.
+              const snap = snapshotSelection(editable);
               try {
                 const clip = await navigator.clipboard.readText();
-                if (clip) insertIntoEditable(editable, clip);
+                if (!clip) return;
+                if (!selectionUnchanged(editable, snap)) return;
+                replaceRange(editable, snap.start, snap.end, clip);
               } catch {
                 notifyError('Clipboard paste unavailable — use Ctrl+V / Cmd+V.');
               }
@@ -205,7 +257,10 @@ export const ContextMenuHost: React.FC = () => {
           label: 'Copy',
           icon: <Copy size={13} />,
           onSelect: async () => {
-            await writeClipboard(selectionText);
+            // Live UNTRIMMED read at click time (the open-time snapshot may
+            // be stale/trimmed); trim only gates whether the item shows.
+            const live = window.getSelection?.()?.toString() ?? '';
+            if (live) await writeClipboard(live);
           },
         });
       }
@@ -405,10 +460,55 @@ export const ContextMenuHost: React.FC = () => {
     setPos({ left, top });
   }, [menu]);
 
+  // Move focus INTO the menu on open (first enabled item) and restore the
+  // pre-menu focus on close. Without this, Enter/Space/Arrows acted on
+  // whatever sat behind the menu (role=menu contract broken).
+  useEffect(() => {
+    if (menu) {
+      if (!menuWasOpenRef.current) {
+        menuWasOpenRef.current = true;
+        prevFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        menuRef.current
+          ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
+          ?.focus();
+      }
+    } else if (menuWasOpenRef.current) {
+      menuWasOpenRef.current = false;
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev && prev.isConnected) prev.focus();
+    }
+  }, [menu]);
+
   useEffect(() => {
     if (!menu) return;
     const layer = pushEscapeLayer();
     const onKey = (event: KeyboardEvent) => {
+      if (
+        event.key === 'ArrowDown' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'Home' ||
+        event.key === 'End'
+      ) {
+        const list = Array.from(
+          menuRef.current?.querySelectorAll<HTMLButtonElement>(
+            '[role="menuitem"]:not([disabled])',
+          ) ?? [],
+        );
+        if (list.length === 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const idx = list.indexOf(document.activeElement as HTMLButtonElement);
+        let next = 0;
+        if (event.key === 'ArrowDown') next = idx < 0 ? 0 : (idx + 1) % list.length;
+        else if (event.key === 'ArrowUp')
+          next = idx < 0 ? list.length - 1 : (idx - 1 + list.length) % list.length;
+        else if (event.key === 'Home') next = 0;
+        else next = list.length - 1;
+        list[next]?.focus();
+        return;
+      }
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
         event.stopPropagation();
@@ -495,9 +595,11 @@ export const ContextMenuHost: React.FC = () => {
             disabled={item.disabled}
             onClick={() => {
               close();
-              void Promise.resolve(item.onSelect()).catch((err) =>
-                notifyError(err, 'Clipboard operation failed'),
-              );
+              // .then() wrapper: Promise.resolve(fn()) evaluates fn() FIRST,
+              // so a synchronous throw escaped the .catch entirely.
+              void Promise.resolve()
+                .then(() => item.onSelect())
+                .catch((err) => notifyError(err, `${item.label} failed`));
             }}
           >
             <span className="context-menu-icon">{item.icon}</span>

@@ -149,7 +149,20 @@ impl Drop for ChildJobGuard {
                 loop {
                     let mut status: libc::c_int = 0;
                     let rc = libc::waitpid(pid, &mut status, libc::WNOHANG);
-                    if rc != 0 || Instant::now() >= deadline {
+                    if rc == pid {
+                        break;
+                    }
+                    if rc == -1 {
+                        // EINTR (e.g. a signal landed during teardown) is
+                        // not a reap: retry until the deadline. Any other
+                        // error (ECHILD: already reaped) ends the poll.
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) && Instant::now() < deadline {
+                            continue;
+                        }
+                        break;
+                    }
+                    if Instant::now() >= deadline {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -250,15 +263,74 @@ fn is_interactive_windows_exiftool(path: &Path) -> bool {
     std::fs::canonicalize(path).is_ok_and(|c| name_is_interactive(&c))
 }
 
+/// Stable file identity for hardlink-aware candidate dedup: (dev, ino) on
+/// Unix, (volume serial, file index) on Windows (ported from the cloud
+/// resolver).
+fn file_identity(p: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = p
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        }
+        .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) }.is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        if !ok {
+            return None;
+        }
+        Some((
+            info.dwVolumeSerialNumber as u64,
+            ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = p;
+        None
+    }
+}
+
 /// All ExifTool candidates in preference order. An explicit override is
 /// authoritative: when set but invalid, the list is empty (no silent fallback
-/// to a different binary than the user configured).
-fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
+/// to a different binary than the user configured). Enumeration stops at
+/// `budget_deadline` so slow PATH stats cannot stall past the total probe
+/// budget (callers start the budget BEFORE calling this).
+fn exiftool_candidates(
+    override_path: Option<&str>,
+    budget_deadline: Instant,
+) -> Vec<(PathBuf, bool)> {
     if let Some(p) = override_path.filter(|s| !s.trim().is_empty()) {
         // Tolerate Explorer-style quoted paths pasted into Settings.
         let trimmed = p.trim();
         let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-            &trimmed[1..trimmed.len() - 1]
+            trimmed[1..trimmed.len() - 1].trim()
         } else {
             trimmed
         };
@@ -273,14 +345,24 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     let mut out: Vec<(PathBuf, bool)> = Vec::new();
     // Deduped push: same binary via bundled+PATH must be probed once; the
     // interactive (-k) build is never a candidate (it pauses for a keypress).
-    let push_cand = |cand: PathBuf, bundled: bool, out: &mut Vec<(PathBuf, bool)>| {
+    // Keys are file identities (hardlinks collapse), falling back to the
+    // canonical path; each candidate's key is computed once.
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let push_cand = |cand: PathBuf,
+                     bundled: bool,
+                     out: &mut Vec<(PathBuf, bool)>,
+                     seen_keys: &mut std::collections::HashSet<String>| {
         if !cand.is_file() || is_interactive_windows_exiftool(&cand) {
             return;
         }
-        let key = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
-        if out.iter().any(|(existing, _)| {
-            std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == key
-        }) {
+        let key = match file_identity(&cand) {
+            Some((a, b)) => format!("id:{a}:{b}"),
+            None => {
+                let canon = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+                format!("path:{}", canon.display())
+            }
+        };
+        if !seen_keys.insert(key) {
             return;
         }
         out.push((cand, bundled));
@@ -301,14 +383,20 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
                 dir.join("exiftool"),
             ];
             for cand in bundled_candidates {
-                push_cand(cand, true, &mut out);
+                if Instant::now() >= budget_deadline {
+                    break;
+                }
+                push_cand(cand, true, &mut out, &mut seen_keys);
             }
         }
     }
     #[cfg(target_os = "macos")]
     {
         for p in ["/opt/homebrew/bin/exiftool", "/usr/local/bin/exiftool"] {
-            push_cand(PathBuf::from(p), false, &mut out);
+            if Instant::now() >= budget_deadline {
+                break;
+            }
+            push_cand(PathBuf::from(p), false, &mut out, &mut seen_keys);
         }
     }
     let names: &[&str] = if cfg!(windows) {
@@ -318,13 +406,19 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if Instant::now() >= budget_deadline {
+                break;
+            }
             // Skip empty/relative PATH entries: they resolve against the
             // process CWD, executing a planted binary (mirror cloud resolver).
             if !dir.is_absolute() {
                 continue;
             }
             for name in names {
-                push_cand(dir.join(name), false, &mut out);
+                if Instant::now() >= budget_deadline {
+                    break;
+                }
+                push_cand(dir.join(name), false, &mut out, &mut seen_keys);
             }
         }
     }
@@ -332,13 +426,15 @@ fn exiftool_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
 }
 
 fn resolve_exiftool_with_origin(override_path: Option<&str>) -> Option<(PathBuf, bool)> {
-    let candidates = exiftool_candidates(override_path);
+    // Budget starts BEFORE enumeration (canonicalize/is_file work counts
+    // against the same total) and is threaded through the candidate loops.
+    let budget_deadline = Instant::now() + PROBE_TOTAL_BUDGET;
+    let candidates = exiftool_candidates(override_path, budget_deadline);
     if override_path.is_some_and(|s| !s.trim().is_empty()) {
         return candidates.into_iter().next();
     }
     // Mirror check_exiftool: the write path must use the same probed choice,
     // not blindly take the first existing candidate (which may be broken).
-    let budget_deadline = Instant::now() + PROBE_TOTAL_BUDGET;
     let mut first_existing: Option<(PathBuf, bool)> = None;
     for cand in candidates {
         if first_existing.is_none() {
@@ -355,7 +451,9 @@ fn resolve_exiftool_with_origin(override_path: Option<&str>) -> Option<(PathBuf,
 }
 
 pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
-    let candidates = exiftool_candidates(override_path);
+    // Budget starts BEFORE enumeration (mirror resolve_exiftool_with_origin).
+    let budget_deadline = Instant::now() + PROBE_TOTAL_BUDGET;
+    let candidates = exiftool_candidates(override_path, budget_deadline);
     let Some((bin, bundled)) = candidates.first().cloned() else {
         return ToolAvailability {
             available: false,
@@ -370,7 +468,6 @@ pub fn check_exiftool(override_path: Option<&str>) -> ToolAvailability {
     // path's resolver falls back to — never the last probed.
     let last_bin = bin.clone();
     let last_bundled = bundled;
-    let budget_deadline = Instant::now() + PROBE_TOTAL_BUDGET;
     let mut found: Option<(PathBuf, bool, String)> = None;
     for (cand_bin, cand_bundled) in &candidates {
         if Instant::now() >= budget_deadline {
@@ -437,27 +534,66 @@ fn probe_exiftool_version(bin: &Path, budget_deadline: Instant) -> Option<String
                 .name("ts-exiftool-probe".into())
                 .spawn(move || {
                     use std::io::BufRead as _;
-                    // Byte-wise read_until + lossy conversion: strict
-                    // UTF-8 read_line false-rejects warning-spewing builds.
-                    // Cumulative cap 64 KiB (a long first line must not be
-                    // cut at 4096 before the version token).
+                    // Chunked fill_buf/consume accumulation: a single long
+                    // line must not grow the buffer unboundedly (read_until
+                    // would). Cumulative forwarded cap 64 KiB (a long first
+                    // line must not be cut at 4096 before the version
+                    // token); on overflow the truncated prefix is forwarded
+                    // as the final line.
+                    const CAP: usize = 64 * 1024;
                     let mut reader = BufReader::new(stdout);
                     let mut total: usize = 0;
+                    let mut cur: Vec<u8> = Vec::new();
                     loop {
-                        let mut buf: Vec<u8> = Vec::new();
-                        match reader.read_until(b'\n', &mut buf) {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                total += buf.len();
-                                if total > 64 * 1024 {
-                                    break;
-                                }
-                                let line = String::from_utf8_lossy(&buf).into_owned();
-                                if tx.send(line).is_err() {
-                                    break;
+                        let remaining = CAP.saturating_sub(total + cur.len());
+                        let (chunk, take_len, newline, eof) = {
+                            let available = match reader.fill_buf() {
+                                Ok(a) => a,
+                                Err(_) => break,
+                            };
+                            if available.is_empty() {
+                                (Vec::new(), 0, false, true)
+                            } else {
+                                match available.iter().position(|&b| b == b'\n') {
+                                    Some(i) => (
+                                        available[..(i + 1).min(remaining)].to_vec(),
+                                        i + 1,
+                                        true,
+                                        false,
+                                    ),
+                                    None => (
+                                        available[..available.len().min(remaining)].to_vec(),
+                                        available.len(),
+                                        false,
+                                        false,
+                                    ),
                                 }
                             }
-                            Err(_) => break,
+                        };
+                        if eof {
+                            if !cur.is_empty() {
+                                let line = String::from_utf8_lossy(&cur).into_owned();
+                                let _ = tx.send(line);
+                            }
+                            break;
+                        }
+                        let append_len = chunk.len();
+                        cur.extend_from_slice(&chunk);
+                        reader.consume(take_len);
+                        if append_len < take_len {
+                            // Truncated prefix: forward what fit under the
+                            // cap, then stop reading (bounded memory).
+                            let line = String::from_utf8_lossy(&cur).into_owned();
+                            let _ = tx.send(line);
+                            break;
+                        }
+                        if newline {
+                            total += cur.len();
+                            let line = String::from_utf8_lossy(&cur).into_owned();
+                            cur.clear();
+                            if tx.send(line).is_err() || total >= CAP {
+                                break;
+                            }
                         }
                     }
                 });
@@ -716,6 +852,36 @@ struct ProgressGate {
     last_done: usize,
 }
 
+/// Parent-side final progress accounting: advance `done_counter` by `add`,
+/// record the gate state under the lock, then DROP the guard before invoking
+/// `on_progress` (never call back while holding the gate).
+fn emit_final_progress<F>(
+    progress_gate: &std::sync::Mutex<ProgressGate>,
+    done_counter: &std::sync::atomic::AtomicUsize,
+    add: usize,
+    total: usize,
+    filename: &str,
+    on_progress: &F,
+) where
+    F: Fn(usize, usize, &str) + Sync,
+{
+    let done = (done_counter.fetch_add(add, std::sync::atomic::Ordering::Relaxed) + add).min(total);
+    let should_emit = if let Ok(mut gate) = progress_gate.lock() {
+        if done > gate.last_done && done >= total {
+            gate.last_done = done;
+            gate.last_emit = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if should_emit {
+        on_progress(done, total, filename);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_exiftool_worker<N, F, U>(
     bin: &Path,
@@ -745,7 +911,10 @@ where
             return;
         }
         let done = (done_counter.fetch_add(delta, Ordering::Relaxed) + delta).min(total);
-        if let Ok(mut gate) = progress_gate.lock() {
+        // Decide + record under the gate, but DROP the guard before invoking
+        // the caller callback so a re-entrant/slow on_progress cannot stall
+        // (or deadlock against) other workers holding/awaiting the gate.
+        let should_emit = if let Ok(mut gate) = progress_gate.lock() {
             let is_final = done >= total;
             if done > gate.last_done
                 && (is_final
@@ -755,8 +924,15 @@ where
             {
                 gate.last_done = done;
                 gate.last_emit = Some(Instant::now());
-                on_progress(done, total, filename);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if should_emit {
+            on_progress(done, total, filename);
         }
     };
     let emit_progress = |filename: &str| advance_progress(1, filename);
@@ -1221,13 +1397,16 @@ where
                             pre_md5: pre,
                             post_md5,
                         };
-                        on_updated(&rec);
+                        // Commit shared/local state BEFORE the callback: if
+                        // on_updated panics, the record is already recoverable
+                        // from shared state by the parent panic handling.
                         if let Ok(mut shared) = shared_records.lock() {
                             shared.push(rec.clone());
                         }
                         tagged_counter.fetch_add(1, Ordering::Relaxed);
-                        updated_records.push(rec);
+                        updated_records.push(rec.clone());
                         tagged_count += 1;
+                        on_updated(&rec);
                     }
                     Ok(_) => {
                         skipped_count += 1;
@@ -1323,7 +1502,14 @@ where
         let wait_deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(_)) => {
+                    // Reaped: close the guard immediately so any descendant
+                    // still holding inherited pipes (job members on Windows,
+                    // process-group members on Unix) is terminated now
+                    // rather than at guard drop.
+                    job_guard.terminate_and_close();
+                    break;
+                }
                 Ok(None) if Instant::now() < wait_deadline => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -1378,21 +1564,59 @@ where
             // Fresh, never-cancelled token (the triggering cancel must not
             // defeat the recovery hash) + the normal retry/backoff policy.
             let fresh_token = CancellationToken::new();
-            if let Ok(post_md5) = md5_post_hash_retry(&canon_path, &mut md5_buf, &fresh_token) {
-                if post_md5 != pre_md5 {
-                    failures.retain(|(p, _)| p != &item_path);
+            match md5_post_hash_retry(&canon_path, &mut md5_buf, &fresh_token) {
+                Ok(post_md5) if post_md5 != pre_md5 => {
+                    // Preserve a just-pushed leftover-tmp failure across the
+                    // retain below: the file was tagged, but the orphaned
+                    // temp copy is still an honest failure to surface.
+                    let mut tmp_failures: Vec<(String, String)> = Vec::new();
+                    failures.retain(|(p, m)| {
+                        if p == &item_path && m.starts_with("leftover ExifTool temporary file") {
+                            tmp_failures.push((p.clone(), m.clone()));
+                            false
+                        } else {
+                            p != &item_path
+                        }
+                    });
                     let rec = GeotagWriteRecord {
                         path: item_path,
                         pre_md5,
                         post_md5,
                     };
-                    on_updated(&rec);
+                    // Commit before the callback (see in-loop site).
                     if let Ok(mut shared) = shared_records.lock() {
                         shared.push(rec.clone());
                     }
                     tagged_counter.fetch_add(1, Ordering::Relaxed);
-                    updated_records.push(rec);
+                    updated_records.push(rec.clone());
                     tagged_count += 1;
+                    failures.extend(tmp_failures);
+                    on_updated(&rec);
+                }
+                Ok(_) => {
+                    // Unchanged on disk: any prior failure entry stands.
+                }
+                Err(e) => {
+                    // Hash failed: the record cannot be reconstructed, but
+                    // the item must not vanish silently (cancel path). Drop
+                    // prior speculative entries for this path, keep any
+                    // leftover-tmp failure, and leave an honest failure.
+                    let mut tmp_failures: Vec<(String, String)> = Vec::new();
+                    failures.retain(|(p, m)| {
+                        if p == &item_path && m.starts_with("leftover ExifTool temporary file") {
+                            tmp_failures.push((p.clone(), m.clone()));
+                            false
+                        } else {
+                            p != &item_path
+                        }
+                    });
+                    failures.push((
+                        item_path,
+                        format!(
+                            "photo may have been updated but post-write hash failed ({e}); GPS backfill record was not saved — re-running geotagging may not recreate it (ExifTool may report the file unchanged); verify the photo in Activity if needed"
+                        ),
+                    ));
+                    failures.extend(tmp_failures);
                 }
             }
         }
@@ -1651,6 +1875,10 @@ where
         .filter(|(_, m)| m.starts_with("Skipped after ExifTool"))
         .map(|(p, _)| p.clone())
         .collect();
+    // Skipped-after items are advanced here on the cancelled path ONLY;
+    // non-panic failed-shard items are advanced by their failure handling
+    // below. Counting both here double-counted progress.
+    let skipped_after_paths = retry_paths.clone();
     for (sh, _err, is_panic, _, _) in &failed_shards {
         if !*is_panic {
             for item in *sh {
@@ -1661,20 +1889,14 @@ where
     let mut retried_paths: std::collections::HashSet<String> = Default::default();
     if !retry_paths.is_empty() {
         if cancel.is_cancelled() {
-            // No retry will run: advance progress for the unretried items.
+            // No retry will run: advance progress for the unretried
+            // Skipped-after items only (failed-shard items are accounted
+            // once by the failed_shards handling below).
             let n = validated_refs
                 .iter()
-                .filter(|i| retry_paths.contains(&i.path))
+                .filter(|i| skipped_after_paths.contains(&i.path))
                 .count();
-            let done =
-                (done_counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n).min(total);
-            if let Ok(mut gate) = progress_gate.lock() {
-                if done > gate.last_done && done >= total {
-                    gate.last_done = done;
-                    gate.last_emit = Some(Instant::now());
-                    on_progress(done, total, "");
-                }
-            }
+            emit_final_progress(&progress_gate, &done_counter, n, total, "", &on_progress);
         } else {
             // Rebuild from the validated/deduped refs (prefilter + dedup
             // already applied), never raw `items`.
@@ -1692,6 +1914,10 @@ where
             let retry_claimed = std::sync::Mutex::new(std::collections::HashSet::<PathBuf>::new());
             let retry_tagged = std::sync::atomic::AtomicUsize::new(0);
             let retry_records = std::sync::Mutex::new(Vec::new());
+            // Snapshot for exact progress accounting: the retry runs alone
+            // after the initial join, so the counter delta during it is
+            // exactly what the retry worker advanced.
+            let done_before_retry = done_counter.load(std::sync::atomic::Ordering::Relaxed);
             // Spawn+join the retry too: a panic must not unwind out.
             let retry_result = std::thread::scope(|s| {
                 s.spawn(|| {
@@ -1714,6 +1940,11 @@ where
                 .join()
                 .unwrap_or_else(|_| Err(anyhow!("ExifTool worker thread panicked")))
             });
+            // Progress the retry worker itself advanced (exact: it ran alone).
+            let worker_advanced = done_counter
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(done_before_retry)
+                .min(retry_refs.len());
             match retry_result {
                 Ok(out) => {
                     any_worker_ok = true;
@@ -1722,26 +1953,55 @@ where
                     was_cancelled |= out.was_cancelled;
                     updated_records.extend(out.updated_records);
                     failures.extend(out.failures);
+                    // Remainder the retry worker never advanced (its own
+                    // Skipped-after tail when IT died mid-shard, or a
+                    // cancel landing mid-retry): advance it here exactly
+                    // once instead of leaving progress dead below total.
+                    let remainder = retry_refs.len().saturating_sub(worker_advanced);
+                    if remainder > 0 {
+                        emit_final_progress(
+                            &progress_gate,
+                            &done_counter,
+                            remainder,
+                            total,
+                            retry_refs.last().map(|i| i.filename.as_str()).unwrap_or(""),
+                            &on_progress,
+                        );
+                    }
                 }
                 Err(e) => {
-                    for it in &retry_refs {
-                        failures.push((it.path.clone(), e.to_string()));
-                    }
-                    let done = (done_counter
-                        .fetch_add(retry_refs.len(), std::sync::atomic::Ordering::Relaxed)
-                        + retry_refs.len())
-                    .min(total);
-                    if let Ok(mut gate) = progress_gate.lock() {
-                        if done > gate.last_done && done >= total {
-                            gate.last_done = done;
-                            gate.last_emit = Some(Instant::now());
-                            on_progress(
-                                done,
-                                total,
-                                retry_refs.last().map(|i| i.filename.as_str()).unwrap_or(""),
-                            );
+                    // Mirror the initial-shard panic recovery from the retry
+                    // worker's shared state: records/counter committed before
+                    // each on_updated callback survive the panic.
+                    let msg = e.to_string();
+                    let recovered_records: Vec<GeotagWriteRecord> =
+                        retry_records.lock().map(|g| g.clone()).unwrap_or_default();
+                    let recovered_paths: std::collections::HashSet<String> =
+                        recovered_records.iter().map(|r| r.path.clone()).collect();
+                    let counter_tagged = retry_tagged.load(std::sync::atomic::Ordering::Relaxed);
+                    let already_tagged_by_counter =
+                        recovered_records.is_empty() && counter_tagged > 0;
+                    updated_records.extend(recovered_records);
+                    tagged_count += counter_tagged.min(retry_refs.len());
+                    for (idx, it) in retry_refs.iter().enumerate() {
+                        let assumed_tagged =
+                            already_tagged_by_counter && idx < counter_tagged.min(retry_refs.len());
+                        if recovered_paths.contains(&it.path) || assumed_tagged {
+                            continue;
                         }
+                        failures.push((it.path.clone(), msg.clone()));
                     }
+                    // Advance only what the dead worker did not already
+                    // count (no double-advance of pre-panic progress).
+                    let progress_add = retry_refs.len().saturating_sub(worker_advanced);
+                    emit_final_progress(
+                        &progress_gate,
+                        &done_counter,
+                        progress_add,
+                        total,
+                        retry_refs.last().map(|i| i.filename.as_str()).unwrap_or(""),
+                        &on_progress,
+                    );
                 }
             }
         }
@@ -1774,21 +2034,14 @@ where
                     failures.push((item.path.clone(), msg.clone()));
                 }
                 let progress_add = sh.len().saturating_sub(counter_tagged.min(sh.len()));
-                let done = (done_counter
-                    .fetch_add(progress_add, std::sync::atomic::Ordering::Relaxed)
-                    + progress_add)
-                    .min(total);
-                if let Ok(mut gate) = progress_gate.lock() {
-                    if done > gate.last_done && done >= total {
-                        gate.last_done = done;
-                        gate.last_emit = Some(Instant::now());
-                        on_progress(
-                            done,
-                            total,
-                            sh.last().map(|i| i.filename.as_str()).unwrap_or(""),
-                        );
-                    }
-                }
+                emit_final_progress(
+                    &progress_gate,
+                    &done_counter,
+                    progress_add,
+                    total,
+                    sh.last().map(|i| i.filename.as_str()).unwrap_or(""),
+                    &on_progress,
+                );
             } else {
                 // Non-panic failed shards were folded into the retry set;
                 // items that were retried already have retry outcomes.
@@ -1800,21 +2053,14 @@ where
                     failures.push((item.path.clone(), msg.clone()));
                     progress_add += 1;
                 }
-                let done = (done_counter
-                    .fetch_add(progress_add, std::sync::atomic::Ordering::Relaxed)
-                    + progress_add)
-                    .min(total);
-                if let Ok(mut gate) = progress_gate.lock() {
-                    if done > gate.last_done && done >= total {
-                        gate.last_done = done;
-                        gate.last_emit = Some(Instant::now());
-                        on_progress(
-                            done,
-                            total,
-                            sh.last().map(|i| i.filename.as_str()).unwrap_or(""),
-                        );
-                    }
-                }
+                emit_final_progress(
+                    &progress_gate,
+                    &done_counter,
+                    progress_add,
+                    total,
+                    sh.last().map(|i| i.filename.as_str()).unwrap_or(""),
+                    &on_progress,
+                );
             }
         }
     }

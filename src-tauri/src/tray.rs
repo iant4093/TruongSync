@@ -90,8 +90,8 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                     app.exit(0);
                     return;
                 };
-                // Atomic claim vs update (same lock as quit_app_cmd); set
-                // synchronously so no new jobs start in the drain gap.
+                // Atomic claim vs update under the shared shutdown lock;
+                // set synchronously so no new jobs start in the drain gap.
                 if !state.claim_shutdown() {
                     return;
                 }
@@ -104,9 +104,12 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                                 "tray quit: some jobs did not stop within 2s; exiting anyway"
                             );
                         }
-                        // An update that started during the drain wins:
-                        // abandon the exit instead of killing the installer.
-                        if state.is_update_running() {
+                        // An update that entered its install phase during
+                        // the drain wins: abandon the exit instead of
+                        // killing the installer. (A mere check/download
+                        // does not block the quit — process exit aborts it
+                        // cleanly, no marker/bundle work has started.)
+                        if state.is_update_installing() {
                             tracing::warn!("tray quit: update started during drain; aborting quit");
                             return;
                         }

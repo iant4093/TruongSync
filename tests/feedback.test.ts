@@ -43,6 +43,11 @@ describe('feedback store', () => {
     expect(() => notifyError(outer)).not.toThrow();
     const msgs = useFeedback.getState().toasts.map((t) => t.message);
     expect(msgs.some((m) => m.includes('outer'))).toBe(true);
+    // Intermediate causes must actually be walked (a discarding walk that
+    // kept only the outermost message would pass the assertions above).
+    const msg = msgs.find((m) => m.includes('outer')) ?? '';
+    expect(msg).toContain('inner');
+    expect(msg).toContain('circular');
   });
 
   it('errText truncates very long cause chains', () => {
@@ -53,6 +58,10 @@ describe('feedback store', () => {
     notifyError(err);
     const msg = useFeedback.getState().toasts[0]?.message ?? '';
     expect(msg).toContain('level-0');
+    // Depth cap is 5 entries (levels 0-4): level-4 present, level-5 absent
+    // (pins the exact truncation point, not just "eventually stops").
+    expect(msg).toContain('level-4');
+    expect(msg).not.toContain('level-5');
     expect(msg).not.toContain('level-30');
   });
 

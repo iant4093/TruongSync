@@ -23,9 +23,15 @@ export const QuickSetupCard: React.FC<{
   const refreshSettings = useSyncStore((s) => s.refreshSettings);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
 
-  const [dismissed, setDismissed] = useState(
-    () => typeof localStorage !== 'undefined' && localStorage.getItem('ts_hide_quick_setup') === '1',
-  );
+  const [dismissed, setDismissed] = useState(() => {
+    // localStorage access itself can throw (SecurityError in blocked-
+    // storage contexts): an unguarded initializer would crash the view.
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem('ts_hide_quick_setup') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [picking, setPicking] = useState(false);
 
   // Wait until the initial tool probe settles before deciding whether to show Quick Setup,
@@ -43,7 +49,7 @@ export const QuickSetupCard: React.FC<{
       : 0;
   // Probe failed / conf listing failed: status UNKNOWN — never read as
   // definitively "not set up" (and never auto-hide from it).
-  const cloudUnknown = Boolean((toolsError && !tools) || tools?.remotes_error);
+  const cloudUnknown = Boolean(toolsError || tools?.remotes_error);
   const hasCloud = enabledCloudCount > 0 && !cloudUnknown;
   const hasExternal = externalProfiles.some((p) => p.enabled);
   const hasGpxFolder = Boolean(settings.watched_gpx_folder);

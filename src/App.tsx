@@ -36,26 +36,31 @@ const MemoSettingsView = React.memo(SettingsView);
 
 class ViewErrorBoundary extends React.Component<
   { resetKey: string; children: React.ReactNode },
-  { error: Error | null }
+  { error: Error | null; hasError: boolean }
 > {
-  state = { error: null as Error | null };
-  static getDerivedStateFromError(error: Error) {
-    return { error };
+  state = { error: null as Error | null, hasError: false };
+  static getDerivedStateFromError(error: unknown) {
+    // Mirror main.tsx's root boundary: normalize non-Error throws (Tauri
+    // IPC rejects with strings; falsy throws must still engage the
+    // fallback via the separate flag — a truthy-Error-only check missed them).
+    const normalized =
+      error instanceof Error ? error : new Error(String(error ?? 'Unknown error'));
+    return { error: normalized, hasError: true };
   }
-  componentDidCatch(error: Error) {
+  componentDidCatch(error: unknown) {
     console.error('View crashed:', error);
   }
   componentDidUpdate(prev: { resetKey: string }) {
-    if (this.state.error && prev.resetKey !== this.props.resetKey) {
-      this.setState({ error: null });
+    if (this.state.hasError && prev.resetKey !== this.props.resetKey) {
+      this.setState({ error: null, hasError: false });
     }
   }
   render() {
-    if (this.state.error) {
+    if (this.state.hasError) {
       return (
         <div className="empty-state">
           <h3>This view ran into a problem</h3>
-          <p>{this.state.error.message}</p>
+          <p>{this.state.error?.message}</p>
           <button type="button" className="button" onClick={() => window.location.reload()}>
             Reload TruongSync
           </button>
@@ -69,7 +74,11 @@ class ViewErrorBoundary extends React.Component<
 const HeaderProgressBadge: React.FC = () => {
   const message = useSyncStore((s) => s.activeProgress?.message ?? null);
   if (!message) return null;
-  return <Badge tone="info">{message}</Badge>;
+  return (
+    <Badge tone="info" title={message}>
+      {message}
+    </Badge>
+  );
 };
 
 export const App: React.FC = () => {

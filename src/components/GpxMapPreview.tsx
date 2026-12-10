@@ -75,22 +75,29 @@ function applyPlanToMap(map: maplibregl.Map, plan: GeotagPlan) {
     features: photoFeatures,
   };
 
+  // Per-layer add-missing: a source can outlive a partial layer failure
+  // (style swap races), so layers are ensured independently of the
+  // source-create branch instead of only being added with a fresh source.
+  const ensureLayer = (id: string, def: Record<string, unknown>) => {
+    if (!map.getLayer(id)) map.addLayer(def as never);
+  };
+
   const trackSource = map.getSource('gpx-track') as maplibregl.GeoJSONSource | undefined;
   if (trackSource) {
     trackSource.setData(trackData);
   } else {
     map.addSource('gpx-track', { type: 'geojson', data: trackData });
-    map.addLayer({
-      id: 'gpx-track-line',
-      type: 'line',
-      source: 'gpx-track',
-      paint: {
-        'line-color': '#8fd19e',
-        'line-width': 3,
-        'line-opacity': 0.92,
-      },
-    });
   }
+  ensureLayer('gpx-track-line', {
+    id: 'gpx-track-line',
+    type: 'line',
+    source: 'gpx-track',
+    paint: {
+      'line-color': '#8fd19e',
+      'line-width': 3,
+      'line-opacity': 0.92,
+    },
+  });
 
   const photoSource = map.getSource('gpx-photos') as maplibregl.GeoJSONSource | undefined;
   if (photoSource) {
@@ -103,90 +110,85 @@ function applyPlanToMap(map: maplibregl.Map, plan: GeotagPlan) {
       clusterRadius: 40,
       clusterMaxZoom: 14,
     } as never);
-    map.addLayer({
-      id: 'gpx-photo-clusters',
-      type: 'circle',
-      source: 'gpx-photos',
-      filter: ['has', 'point_count'] as never,
-      paint: {
-        'circle-radius': ['step', ['get', 'point_count'], 12, 10, 16, 20, 26] as never,
-        'circle-color': '#ededed',
-        'circle-stroke-width': 2,
-        'circle-stroke-color': '#171717',
-      },
-    });
-    map.addLayer({
-      id: 'gpx-photo-cluster-count',
-      type: 'symbol',
-      source: 'gpx-photos',
-      filter: ['has', 'point_count'] as never,
-      layout: { 'text-field': ['get', 'point_count_abbreviated'] as never, 'text-size': 11 },
-      paint: { 'text-color': '#171717' },
-    });
-    map.addLayer({
-      id: 'gpx-photo-dots',
-      type: 'circle',
-      source: 'gpx-photos',
-      filter: ['!', ['has', 'point_count']] as never,
-      paint: {
-        'circle-radius': 5,
-        'circle-color': '#ededed',
-        'circle-stroke-width': 2,
-        'circle-stroke-color': '#171717',
-      },
-    });
-    map.on('click', 'gpx-photo-clusters', (e) => {
-      try {
-        const features = map.queryRenderedFeatures(e.point, {
-          layers: ['gpx-photo-clusters'],
-        });
-        const clusterId = features[0]?.properties?.cluster_id as number | undefined;
-        const src = map.getSource('gpx-photos') as maplibregl.GeoJSONSource | undefined;
-        if (clusterId != null && src) {
-          void src
-            .getClusterExpansionZoom(clusterId)
-            .then((zoom) => {
-              const coords = features[0].geometry.type === 'Point' ? features[0].geometry.coordinates : null;
-              if (coords) map.easeTo({ center: coords as [number, number], zoom });
-            })
-            .catch(() => undefined);
-        }
-      } catch {
-        // ignore cluster clicks during style swaps
-      }
-    });
   }
+  ensureLayer('gpx-photo-clusters', {
+    id: 'gpx-photo-clusters',
+    type: 'circle',
+    source: 'gpx-photos',
+    filter: ['has', 'point_count'] as never,
+    paint: {
+      'circle-radius': ['step', ['get', 'point_count'], 12, 10, 16, 20, 26] as never,
+      'circle-color': '#ededed',
+      'circle-stroke-width': 2,
+      'circle-stroke-color': '#171717',
+    },
+  });
+  ensureLayer('gpx-photo-cluster-count', {
+    id: 'gpx-photo-cluster-count',
+    type: 'symbol',
+    source: 'gpx-photos',
+    filter: ['has', 'point_count'] as never,
+    layout: { 'text-field': ['get', 'point_count_abbreviated'] as never, 'text-size': 11 },
+    paint: { 'text-color': '#171717' },
+  });
+  ensureLayer('gpx-photo-dots', {
+    id: 'gpx-photo-dots',
+    type: 'circle',
+    source: 'gpx-photos',
+    filter: ['!', ['has', 'point_count']] as never,
+    paint: {
+      'circle-radius': 5,
+      'circle-color': '#ededed',
+      'circle-stroke-width': 2,
+      'circle-stroke-color': '#171717',
+    },
+  });
 
-  const bounds = new maplibregl.LngLatBounds();
-  let hasCoords = false;
-  // Antimeridian unwrap: shift each longitude by ±360 into the window
-  // around the first coordinate so a track crossing ±180 (lon 175 → -178)
-  // spans ~7° instead of ~353° and actually fits.
-  const firstCoord =
-    plan.preview_lines.find((l) => l.length > 0)?.[0] ??
-    (photoFeatures[0]?.geometry.coordinates as [number, number] | undefined);
-  const refLon = firstCoord ? firstCoord[0] : 0;
-  const unwrapLon = (lon: number): number => {
-    let u = lon;
-    while (u - refLon > 180) u -= 360;
-    while (u - refLon < -180) u += 360;
-    return u;
-  };
+  const coords: [number, number][] = [];
   for (const line of plan.preview_lines) {
-    for (const pt of line) {
-      bounds.extend([unwrapLon(pt[0]), pt[1]]);
-      hasCoords = true;
-    }
+    for (const pt of line) coords.push(pt);
   }
   for (const f of photoFeatures) {
-    const c = f.geometry.coordinates as [number, number];
-    bounds.extend([unwrapLon(c[0]), c[1]]);
-    hasCoords = true;
+    coords.push(f.geometry.coordinates as [number, number]);
   }
-  if (hasCoords) {
+  if (coords.length > 0) {
+    // Largest-gap minimal arc: normalize longitudes to [0,360), find the
+    // widest empty gap, and unwrap every point into the complementary arc
+    // starting just after that gap. A track crossing ±180 (175 → -178)
+    // spans ~7° this way; a track whose points start far from the arc
+    // (the old first-coordinate unwrap) could span ~360° and never fit.
+    const normLon = (lon: number): number => ((lon % 360) + 360) % 360;
+    const sortedLons = Array.from(new Set(coords.map((c) => normLon(c[0])))).sort(
+      (a, b) => a - b,
+    );
+    let largestGap = -1;
+    let arcStart = sortedLons[0] ?? 0;
+    for (let i = 0; i < sortedLons.length; i += 1) {
+      const cur = sortedLons[i];
+      const next =
+        i + 1 < sortedLons.length ? sortedLons[i + 1] : (sortedLons[0] ?? 0) + 360;
+      const gap = next - cur;
+      if (gap > largestGap) {
+        largestGap = gap;
+        arcStart = normLon(next);
+      }
+    }
+    const bounds = new maplibregl.LngLatBounds();
+    for (const [lon, lat] of coords) {
+      let u = normLon(lon);
+      if (u < arcStart) u += 360;
+      bounds.extend([u, lat]);
+    }
     const span = bounds.getEast() - bounds.getWest();
     if (span <= 180) {
       map.fitBounds(bounds, { padding: 48, maxZoom: 14, duration: 0 });
+    } else {
+      // Points genuinely span most of the globe: fall back to a world view
+      // instead of leaving the Oregon default center frozen on screen.
+      map.fitBounds(new maplibregl.LngLatBounds([-180, -85], [180, 85]), {
+        padding: 48,
+        duration: 0,
+      });
     }
   }
 }
@@ -223,7 +225,7 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
         style: DARK_STYLE_URL,
         center: [-121.7, 45.37],
         zoom: 9,
-        attributionControl: false,
+        attributionControl: { compact: true },
       });
     } catch {
       setWebglError(true);
@@ -232,15 +234,51 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
     mapRef.current = map;
 
     const syncLayers = () => {
-      if (styleTimer !== undefined) window.clearTimeout(styleTimer);
-      loadedRef.current = true;
+      // loadedRef latches ONLY after a successful apply: setting it before
+      // permanently stranded missing layers when the first apply threw
+      // (plan effect and style.load both considered the map ready).
       try {
         applyPlanToMap(map, planRef.current);
-        needsFitRef.current = el.offsetWidth === 0 || el.offsetHeight === 0;
       } catch {
-        // Style might still be swapping
+        // Style might still be swapping; leave loadedRef false for retry.
+        return;
+      }
+      if (styleTimer !== undefined) window.clearTimeout(styleTimer);
+      loadedRef.current = true;
+      needsFitRef.current = el.offsetWidth === 0 || el.offsetHeight === 0;
+    };
+
+    // Cluster click handler registered ONCE per map here (not inside
+    // applyPlanToMap, where every re-apply stacked another listener).
+    const onClusterClick = (e: maplibregl.MapMouseEvent) => {
+      try {
+        const features = map.queryRenderedFeatures(e.point, {
+          layers: ['gpx-photo-clusters'],
+        });
+        const clusterId = features[0]?.properties?.cluster_id as number | undefined;
+        const src = map.getSource('gpx-photos') as maplibregl.GeoJSONSource | undefined;
+        if (clusterId != null && src) {
+          void src
+            .getClusterExpansionZoom(clusterId)
+            .then((zoom) => {
+              const coords =
+                features[0].geometry.type === 'Point'
+                  ? features[0].geometry.coordinates
+                  : null;
+              if (coords) map.easeTo({ center: coords as [number, number], zoom });
+            })
+            .catch(() => undefined);
+        }
+      } catch {
+        // ignore cluster clicks during style swaps
       }
     };
+    try {
+      map.on('click', 'gpx-photo-clusters', onClusterClick);
+    } catch {
+      // Layer may not exist yet on this MapLibre version; the delegated
+      // listener is best-effort and applyPlanToMap adds the layer on load.
+    }
 
     map.on('style.load', syncLayers);
     // If the remote style neither loads nor errors (hanging connection), fall
@@ -262,35 +300,51 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
             if (el.offsetWidth > 0 && el.offsetHeight > 0) {
               map.resize();
               if (needsFitRef.current && loadedRef.current) {
-                needsFitRef.current = false;
+                // Clear needsFit only AFTER a successful re-apply: clearing
+                // first lost the refit forever when the apply threw.
                 try {
                   applyPlanToMap(map, planRef.current);
+                  needsFitRef.current = false;
                 } catch {
-                  // ignore
+                  // ignore; next resize retries
                 }
               }
             }
           })
         : null;
     resizeObserver?.observe(el);
-    map.on('error', (ev) => {
-      // Only fall back to blank dark style when the base style itself fails to load (offline/unreachable)
+    const onMapError = (ev: maplibregl.ErrorEvent) => {
+      // Only fall back to blank dark style when the base style itself fails
+      // to load (offline/unreachable). No !isStyleLoaded() clause: ANY
+      // pre-load error (a glyph fetch blip on one layer) used to blank the
+      // whole base map.
       const isStyleFailure =
         !loadedRef.current &&
         (ev.error?.message?.toLowerCase().includes('fetch') ||
           ev.error?.message?.toLowerCase().includes('network') ||
-          ev.error?.message?.toLowerCase().includes('style') ||
-          !map.isStyleLoaded());
+          ev.error?.message?.toLowerCase().includes('style'));
       if (!fellBackRef.current && isStyleFailure) {
         fellBackRef.current = true;
         setOfflineMode(true);
-        map.setStyle(OFFLINE_DARK_STYLE);
+        try {
+          map.setStyle(OFFLINE_DARK_STYLE);
+        } catch {
+          // map already removed / style swap raced
+        }
       }
-    });
+    };
+    map.on('error', onMapError);
 
     return () => {
       if (styleTimer !== undefined) window.clearTimeout(styleTimer);
       resizeObserver?.disconnect();
+      map.off('style.load', syncLayers);
+      map.off('error', onMapError);
+      try {
+        map.off('click', 'gpx-photo-clusters', onClusterClick);
+      } catch {
+        // never registered (layer-less MapLibre versions)
+      }
       map.remove();
       mapRef.current = null;
       loadedRef.current = false;

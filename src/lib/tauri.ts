@@ -105,6 +105,14 @@ export const api = {
     invoke<boolean>('cancel_active_job', { jobId: jobId ?? null }),
   cancelOAuth: () => invoke<boolean>('cancel_oauth'),
 
+  // Geotag suggestion window lookup with its OWN backend namespace
+  // (geotag_suggest_cmd): deliberately NOT scanCard, whose shared card-scan
+  // job would cancel an in-progress Import scan. Returns earliest/latest
+  // captured timestamps in the folder (nulls when none timestamped).
+  geotagSuggest: (folderPath: string) =>
+    invoke<{ earliestUtc: string | null; latestUtc: string | null }>('geotag_suggest_cmd', {
+      folderPath,
+    }),
   findMatchingGpx: (earliestUtc: string, latestUtc: string, folderOverride?: string) =>
     invoke<WatchedGpxFindResult>('find_matching_gpx', {
       earliestUtc,

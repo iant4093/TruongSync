@@ -241,7 +241,15 @@ function swapDirAtomic(stageDir, targetDir) {
     throw err;
   }
   if (hadTarget) {
-    fs.rmSync(backupDir, { recursive: true, force: true });
+    // Post-commit cleanup must never fail a successful staging: warn and
+    // let the next run's orphan sweep reap the backup instead.
+    try {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(
+        `[fetch-sidecars] Warning: could not remove backup ${backupDir} (${err.message}); the next run's orphan sweep will reap it.`,
+      );
+    }
   }
 }
 
@@ -274,28 +282,37 @@ function verifyRcloneBinary(binPath, expectedArchKey) {
   }
 }
 
-/// Digest over the whole staged tree (sorted relative paths + per-file
-/// SHA-256, excluding stamp/.gitkeep): the ExifTool payload is multi-file
-/// (lib/ or exiftool_files/) and `-ver` only loads a couple of modules, so a
-/// launcher-only hash lets a corrupted support tree fast-path as verified.
+/// Digest over the whole staged tree, lstat-based: sorted entries with
+/// type (file/dir/link/other), any-exec mode bit, and content binds (file
+/// SHA-256 or symlink target). Path+content alone missed empty dirs, type
+/// swaps, exec-bit strips, and link retargets — all of which changed what
+/// ships while the digest stayed put. Stamp/.gitkeep excluded at root.
 function treeDigest(rootDir) {
-  const files = [];
+  const records = [];
   const walk = (dir, rel) => {
     for (const name of fs.readdirSync(dir).sort()) {
       if (rel === '' && (name === '.sidecar-stamp' || name === '.gitkeep')) continue;
       const full = path.join(dir, name);
       const relPath = rel ? `${rel}/${name}` : name;
-      const st = fs.statSync(full);
-      if (st.isDirectory()) walk(full, relPath);
-      else if (st.isFile()) files.push(relPath);
+      const st = fs.lstatSync(full);
+      const exec = st.mode & 0o111 ? 'x' : '-';
+      if (st.isSymbolicLink()) {
+        records.push({ relPath, line: `${relPath}\0l${exec}\0${fs.readlinkSync(full)}` });
+      } else if (st.isDirectory()) {
+        records.push({ relPath, line: `${relPath}\0d${exec}\0` });
+        walk(full, relPath);
+      } else if (st.isFile()) {
+        records.push({ relPath, line: `${relPath}\0f${exec}\0${sha256File(full)}` });
+      } else {
+        records.push({ relPath, line: `${relPath}\0o${exec}\0${st.size}` });
+      }
     }
   };
   walk(rootDir, '');
+  records.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
   const h = crypto.createHash('sha256');
-  for (const rel of files.sort()) {
-    h.update(rel);
-    h.update('\0');
-    h.update(sha256File(path.join(rootDir, rel)));
+  for (const r of records) {
+    h.update(r.line);
     h.update('\n');
   }
   return h.digest('hex');
@@ -331,15 +348,23 @@ function fetchRclone() {
   const target = path.join(rcloneDir, binName);
   const stampFile = path.join(rcloneDir, '.sidecar-stamp');
   const expectedStamp = `rclone:${RCLONE_VERSION}:${key}:${expectedSha}`;
-  // Stamp also binds the STAGED BINARY's hash: a corrupted/replaced staged
-  // binary with a valid stamp (cross-builds can't execute-verify) must not
-  // fast-path into the bundle.
-  if (
-    fs.existsSync(stampFile) &&
-    fs.existsSync(target) &&
-    fs.readFileSync(stampFile, 'utf8').trim() === `${expectedStamp}:${sha256File(target)}` &&
-    verifyRcloneBinary(target, rArch)
-  ) {
+  // Stamp also binds the STAGED BINARY's hash AND the whole rclone tree
+  // digest: a corrupted/replaced staged binary (or stray extra files)
+  // with a valid stamp (cross-builds can't execute-verify) must not
+  // fast-path into the bundle. Probe errors (broken symlink stat/read)
+  // degrade to unverified → restage, never a crash loop.
+  let rcloneFastPath = false;
+  try {
+    rcloneFastPath =
+      fs.existsSync(stampFile) &&
+      fs.existsSync(target) &&
+      fs.readFileSync(stampFile, 'utf8').trim() ===
+        `${expectedStamp}:${sha256File(target)}:${treeDigest(rcloneDir)}` &&
+      verifyRcloneBinary(target, rArch);
+  } catch {
+    rcloneFastPath = false;
+  }
+  if (rcloneFastPath) {
     console.log(`rclone ${RCLONE_VERSION} (${key}) already staged and verified at ${target}`);
     return;
   }
@@ -351,7 +376,7 @@ function fetchRclone() {
   ];
 
   ensureDir(resourcesDir);
-  const tmpDir = fs.mkdtempSync(path.join(resourcesDir, '.tmp-rclone-'));
+  const tmpDir = fs.mkdtempSync(path.join(resourcesDir, `.tmp-rclone-${process.pid}-`));
   try {
     const zipPath = path.join(tmpDir, 'rclone.zip');
     downloadVerified(urls, zipPath, expectedSha);
@@ -373,12 +398,20 @@ function fetchRclone() {
     }
     fs.writeFileSync(
       path.join(stageDir, '.sidecar-stamp'),
-      `${expectedStamp}:${sha256File(stagedBin)}\n`,
+      `${expectedStamp}:${sha256File(stagedBin)}:${treeDigest(stageDir)}\n`,
     );
     swapDirAtomic(stageDir, rcloneDir);
     console.log(`Verified staged rclone ${RCLONE_VERSION} (${key}) -> ${target}`);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // Post-commit cleanup must not fail a successful staging: warn and let
+    // the next run's orphan sweep reap the tmp dir.
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(
+        `[fetch-sidecars] Warning: could not remove tmp dir ${tmpDir} (${err.message}); the next run's orphan sweep will reap it.`,
+      );
+    }
   }
 }
 
@@ -398,22 +431,29 @@ function fetchExiftool() {
   const stampFile = path.join(exiftoolDir, '.sidecar-stamp');
   const expectedStamp = `exiftool:${EXIFTOOL_VERSION}:${targetPlatform}:${expectedSha}`;
 
-  const existingVer =
-    fs.existsSync(sentinel) &&
-    fs.existsSync(target) &&
-    !hasNativeBundle &&
-    fs.existsSync(stampFile) &&
-    fs.readFileSync(stampFile, 'utf8').trim() ===
-      `${expectedStamp}:${sha256File(target)}:${treeDigest(exiftoolDir)}`
-      ? verifyExiftoolBinary(target)
-      : null;
+  // Probe errors (broken symlink stat/read inside the digest) degrade to
+  // unverified → restage instead of crashing every run.
+  let existingVer = null;
+  try {
+    existingVer =
+      fs.existsSync(sentinel) &&
+      fs.existsSync(target) &&
+      !hasNativeBundle &&
+      fs.existsSync(stampFile) &&
+      fs.readFileSync(stampFile, 'utf8').trim() ===
+        `${expectedStamp}:${sha256File(target)}:${treeDigest(exiftoolDir)}`
+        ? verifyExiftoolBinary(target)
+        : null;
+  } catch {
+    existingVer = null;
+  }
   if (existingVer === EXIFTOOL_VERSION) {
     console.log(`ExifTool v${existingVer} already staged and verified at ${target}`);
     return;
   }
 
   ensureDir(resourcesDir);
-  const tmpDir = fs.mkdtempSync(path.join(resourcesDir, '.tmp-exiftool-'));
+  const tmpDir = fs.mkdtempSync(path.join(resourcesDir, `.tmp-exiftool-${process.pid}-`));
   try {
     const stageDir = path.join(tmpDir, 'stage');
     ensureDir(stageDir);
@@ -480,7 +520,15 @@ function fetchExiftool() {
     swapDirAtomic(stageDir, exiftoolDir);
     console.log(`Verified staged ExifTool v${outVer} -> ${target}`);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // Post-commit cleanup must not fail a successful staging: warn and let
+    // the next run's orphan sweep reap the tmp dir.
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(
+        `[fetch-sidecars] Warning: could not remove tmp dir ${tmpDir} (${err.message}); the next run's orphan sweep will reap it.`,
+      );
+    }
   }
 }
 
@@ -490,13 +538,28 @@ function fetchExiftool() {
  * `.bak-<pid>` beside it (offline rebuild then fails despite last-good),
  * plus stale `.tmp-*` staging dirs. Restore-or-reap before fetching.
  */
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM: process exists but is owned by another user — still alive.
+    return err && err.code === 'EPERM';
+  }
+}
+
 function sweepSidecarOrphans() {
   if (!fs.existsSync(resourcesDir)) return;
   const tenMinutesAgo = Date.now() - 10 * 60 * 1000;
   for (const name of fs.readdirSync(resourcesDir)) {
     const full = path.join(resourcesDir, name);
-    const bakMatch = name.match(/^(rclone|exiftool)\.bak-\d+$/);
+    const bakMatch = name.match(/^(rclone|exiftool)\.bak-(\d+)$/);
     if (bakMatch) {
+      // Never act on a LIVE concurrent run's backup: restoring/deleting
+      // it mid-swap would corrupt that run's rollback path.
+      if (isPidAlive(Number(bakMatch[2]))) continue;
       const target = path.join(resourcesDir, bakMatch[1]);
       try {
         if (!fs.existsSync(target)) {
@@ -512,7 +575,14 @@ function sweepSidecarOrphans() {
     }
     if (name.startsWith('.tmp-')) {
       try {
-        if (fs.statSync(full).mtimeMs < tenMinutesAgo) {
+        // Tmp dirs embed the owning pid (.tmp-<kind>-<pid>-<rand>): a live
+        // owner's staging dir is never reaped; a dead owner's is safe.
+        const tmpMatch = name.match(/^\.tmp-(?:rclone|exiftool)-(\d+)-/);
+        if (tmpMatch) {
+          if (isPidAlive(Number(tmpMatch[1]))) continue;
+          fs.rmSync(full, { recursive: true, force: true });
+        } else if (fs.statSync(full).mtimeMs < tenMinutesAgo) {
+          // Legacy un-pid'd dirs: fall back to the age guard.
           fs.rmSync(full, { recursive: true, force: true });
         }
       } catch {

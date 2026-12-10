@@ -90,7 +90,10 @@ button.sidebar-resources:active, .sidebar-status-trigger:active { transform: sca
 .workspace { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .workspace-header { min-height: 51px; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border-titlebar); flex-shrink: 0; }
 .workspace-title { font-size: 13px; font-weight: 500; color: var(--text-secondary); }
-.caption-buttons { display: flex; align-self: flex-start; margin-right: -24px; margin-left: 8px; flex-shrink: 0; }
+.caption-buttons { display: flex; justify-content: flex-end; align-self: flex-start; margin-right: -24px; margin-left: 8px; flex-shrink: 0; }
+/* Crash fallback (main.tsx RootErrorBoundary): the header-negative margins
+   above assume .workspace-header; neutralize them here and pin buttons right. */
+.crash-fallback .caption-buttons { margin: 0; margin-left: auto; }
 .windows-caption .workspace-header { justify-content: flex-start; }
 .windows-caption .app-brand { height: 51px; padding-top: 0; padding-bottom: 0; margin-bottom: 14px; flex-shrink: 0; }
 .caption-button { width: 46px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 0; padding: 0; background: transparent; color: #e8e8e8; cursor: default; }
@@ -146,7 +149,7 @@ button.sidebar-resources:active, .sidebar-status-trigger:active { transform: sca
 .icon-button:hover, .icon-button.is-active { background: #303030; color: #eee; }
 
 /* Badges */
-.badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 4px; color: #bdbdbd; background: #323232; font-size: 11px; line-height: 1.65; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.badge { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding: 1px 7px; border-radius: 4px; color: #bdbdbd; background: #323232; font-size: 11px; line-height: 1.65; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .badge-warn { color: var(--warn-text); background: var(--warn-bg); }
 .badge-ok { color: var(--ok); background: var(--ok-bg); }
 .badge-danger { color: var(--danger-text); background: var(--danger-bg); }

@@ -137,7 +137,16 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
   },
   clearAll: () => {
     const cur = get().confirm;
-    for (const id of [...expiryTimers.keys()]) cleanupToastTimer(id);
+    // Clean the union of ALL FOUR timer-map keys: a paused toast has no
+    // live timer entry, so iterating expiryTimers alone leaks its
+    // deadline/remaining/pause bookkeeping forever.
+    const ids = new Set<number>([
+      ...expiryTimers.keys(),
+      ...expiryDeadlines.keys(),
+      ...expiryRemaining.keys(),
+      ...pauseCounts.keys(),
+    ]);
+    for (const id of ids) cleanupToastTimer(id);
     set({ toasts: [], confirm: null });
     cur?.resolve(false);
   },

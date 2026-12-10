@@ -67,6 +67,9 @@ pub struct CloudSyncResult {
     pub backfill_replaced_count: usize,
     pub failed_count: usize,
     pub conflicts_count: usize,
+    /// Total bytes transferred (uploaded + downloaded + backfilled) this run.
+    #[serde(default)]
+    pub bytes_transferred: u64,
     pub skipped_tombstones: usize,
     #[serde(default)]
     pub skipped_duplicates: usize,
@@ -143,7 +146,21 @@ fn probe_rclone_version(bin: &Path, budget_deadline: Instant) -> Option<String> 
     let mut guard = RcloneJobGuard::attach(child.id());
     let result = probe_rclone_inner(&mut child, budget_deadline);
     guard.terminate_and_close();
-    let _ = child.wait();
+    // Kill fallback + bounded reap: if the job/process-group guard was
+    // absent or ineffective, a bare `wait()` could block forever on a
+    // wedged child. Kill the direct child, then reap with a bounded
+    // try_wait poll instead of an unbounded wait.
+    let _ = child.kill();
+    let reap_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < reap_deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
     result
 }
 
@@ -230,7 +247,7 @@ fn probe_rclone_inner(child: &mut std::process::Child, budget_deadline: Instant)
 /// All rclone candidates in preference order. An explicit override is
 /// authoritative: when set but invalid, the list is empty (no silent fallback
 /// to a different binary than the user configured).
-fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
+fn rclone_candidates(override_path: Option<&str>, deadline: Instant) -> Vec<(PathBuf, bool)> {
     if let Some(p) = override_path.filter(|s| !s.trim().is_empty()) {
         let pb = PathBuf::from(p.trim());
         if pb.is_absolute() && pb.is_file() {
@@ -246,6 +263,11 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
                 bundled: bool,
                 out: &mut Vec<(PathBuf, bool)>,
                 seen_keys: &mut HashSet<String>| {
+        // Enumeration runs under the caller's probe budget: past the
+        // deadline, stop paying is_file/identity/canonicalize costs.
+        if Instant::now() >= deadline {
+            return;
+        }
         if !cand.is_file() {
             return;
         }
@@ -301,6 +323,9 @@ fn rclone_candidates(override_path: Option<&str>) -> Vec<(PathBuf, bool)> {
     };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if Instant::now() >= deadline {
+                break;
+            }
             // Skip empty/relative PATH entries: `dir.join(name)` would yield
             // a bare/relative candidate resolved via CWD/app-dir (shadowing).
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -323,7 +348,7 @@ pub fn resolve_rclone_with_origin(override_path: Option<&str>) -> Option<(PathBu
     // Budget starts BEFORE candidate enumeration (canonicalize/is_file work
     // counts against the same 15s), and each probe is capped by it.
     let budget = Instant::now() + Duration::from_secs(15);
-    let candidates = rclone_candidates(override_path);
+    let candidates = rclone_candidates(override_path, budget);
     if override_path.is_some_and(|s| !s.trim().is_empty()) {
         return candidates.into_iter().next();
     }
@@ -354,7 +379,7 @@ pub struct RcloneAvailability {
 
 pub fn check_rclone(override_path: Option<&str>) -> RcloneAvailability {
     let budget = Instant::now() + Duration::from_secs(15);
-    let candidates = rclone_candidates(override_path);
+    let candidates = rclone_candidates(override_path, budget);
     let override_active = override_path.is_some_and(|s| !s.trim().is_empty());
     let mut diagnosed: Option<(PathBuf, bool)> = None;
     for (bin, bundled) in &candidates {
@@ -547,6 +572,11 @@ struct CmdOutput {
     success: bool,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// True when stderr exceeded the retention cap and bytes were
+    /// discarded: callers that accept partial results based on stderr
+    /// content (e.g. `lsjson` listings) must fail closed, since a
+    /// decisive trailing error may sit beyond the cap unseen.
+    stderr_truncated: bool,
 }
 
 /// Spawns `rclone` with non-blocking stdout/stderr drainer threads and polls `cancel` (+ optional
@@ -652,11 +682,12 @@ fn run_rclone_cancellable_with_timeout(
             "rclone output exceeded the retention cap; refusing to act on truncated results"
         ));
     }
-    let (stderr, _) = collect(&err_rx);
+    let (stderr, stderr_truncated) = collect(&err_rx);
     Ok(CmdOutput {
         success: status.success(),
         stdout,
         stderr,
+        stderr_truncated,
     })
 }
 
@@ -896,6 +927,10 @@ where
         success: status.success(),
         stdout,
         stderr,
+        // Live-stats path retains parsed error lines only; truncation of
+        // the raw stderr stream is not tracked here (listing/stat callers
+        // use run_rclone_cancellable, which reports it faithfully).
+        stderr_truncated: false,
     })
 }
 
@@ -941,19 +976,22 @@ struct ConfSection {
     kvs: Vec<(String, String)>,
 }
 
-/// Decodes a goconfig value: backtick-quoted and triple-quote-quoted values
-/// must be terminated (goconfig hard-fails the whole file otherwise).
+/// Decodes a goconfig value exactly like upstream `read.go`: a value
+/// starting with '`' (len >= 2) or '"""' (len >= 6) is quoted up to the
+/// LAST matching quote in the line (`strings.LastIndex`) — anything after
+/// that last quote is ignored, and a missing closing quote is a hard
+/// whole-file error. Other values are taken verbatim (trimmed).
 fn decode_conf_value(raw: &str) -> Result<String> {
     let v = raw.trim();
-    if let Some(rest) = v.strip_prefix('`') {
-        return match rest.strip_suffix('`') {
-            Some(inner) => Ok(inner.to_string()),
+    if v.len() >= 2 && v.starts_with('`') {
+        return match v[1..].rfind('`') {
+            Some(pos) => Ok(v[1..1 + pos].to_string()),
             None => Err(anyhow!("Unterminated backtick-quoted value in rclone.conf")),
         };
     }
-    if let Some(rest) = v.strip_prefix("\"\"\"") {
-        return match rest.strip_suffix("\"\"\"") {
-            Some(inner) => Ok(inner.to_string()),
+    if v.len() >= 6 && v.starts_with("\"\"\"") {
+        return match v[3..].rfind("\"\"\"") {
+            Some(pos) => Ok(v[3..3 + pos].to_string()),
             None => Err(anyhow!("Unterminated triple-quoted value in rclone.conf")),
         };
     }
@@ -961,81 +999,187 @@ fn decode_conf_value(raw: &str) -> Result<String> {
 }
 
 fn parse_kv_line(t: &str) -> Result<(String, String)> {
-    let first = t.chars().next();
-    if matches!(first, Some('"') | Some('`')) {
-        let q = first.unwrap();
-        let rest = &t[q.len_utf8()..];
-        let Some(end) = rest.find(q) else {
+    // Mirror goconfig `read.go`: a line starting with '"' uses a `"""`
+    // key quote when len >= 6 and the line starts with it, else a single
+    // '"'; a leading '`' quotes with a single backtick. The closing quote
+    // is the FIRST match; the delimiter is the first '=' or ':' AFTER the
+    // closing quote (junk between quote and delimiter is skipped), and
+    // `i <= 0` in goconfig means no delimiter (or one at position 0 for
+    // unquoted keys) is a whole-file parse error.
+    let key_quote: Option<&str> = if t.len() >= 6 && t.starts_with("\"\"\"") {
+        Some("\"\"\"")
+    } else if t.starts_with('"') {
+        Some("\"")
+    } else if t.starts_with('`') {
+        Some("`")
+    } else {
+        None
+    };
+    let delim_pos = if let Some(q) = key_quote {
+        let qlen = q.len();
+        let Some(rel_end) = t[qlen..].find(q) else {
             return Err(anyhow!("Unterminated quoted key in rclone.conf: '{t}'"));
         };
-        let key = rest[..end].to_string();
-        let after = rest[end + q.len_utf8()..].trim_start();
-        let value = after
-            .strip_prefix('=')
-            .or_else(|| after.strip_prefix(':'))
-            .ok_or_else(|| anyhow!("Quoted key without delimiter in rclone.conf: '{t}'"))?;
-        return Ok((key, value.trim().to_string()));
-    }
-    let Some(pos) = t.find(['=', ':']) else {
-        return Err(anyhow!(
-            "Unparseable line in rclone.conf (expected 'key = value'): '{t}'"
-        ));
+        let close_pos = qlen + rel_end;
+        let Some(rel_delim) = t[close_pos..].find(['=', ':']) else {
+            return Err(anyhow!(
+                "Quoted key without delimiter in rclone.conf: '{t}'"
+            ));
+        };
+        let key = t[qlen..close_pos].to_string();
+        return Ok((key, t[close_pos + rel_delim + 1..].trim().to_string()));
+    } else {
+        let Some(pos) = t.find(['=', ':']) else {
+            return Err(anyhow!(
+                "Unparseable line in rclone.conf (expected 'key = value'): '{t}'"
+            ));
+        };
+        if pos == 0 {
+            return Err(anyhow!(
+                "Unparseable line in rclone.conf (empty key): '{t}'"
+            ));
+        }
+        pos
     };
-    let key = t[..pos].trim();
+    let key = t[..delim_pos].trim();
     if key.is_empty() {
         return Err(anyhow!(
             "Unparseable line in rclone.conf (empty key): '{t}'"
         ));
     }
-    Ok((key.to_string(), t[pos + 1..].trim().to_string()))
+    Ok((key.to_string(), t[delim_pos + 1..].trim().to_string()))
 }
 
 /// Parses rclone.conf text mirroring goconfig grammar: quoted keys/values
 /// (unterminated = whole-file error), `=` or `:` delimiters, comments.
 /// Duplicate sections are preserved in order (callers merge last-wins).
 fn parse_rclone_conf(txt: &str) -> Result<Vec<ConfSection>> {
-    let mut sections: Vec<ConfSection> = Vec::new();
+    // goconfig starts in DEFAULT_SECTION ("DEFAULT"): key-value lines
+    // before any header land there instead of erroring, and `[]` (empty
+    // trimmed name) also selects DEFAULT. A header is recognized ONLY
+    // when the trimmed line both starts with '[' and ends with ']';
+    // any other '['-leading line falls through to key-value parsing
+    // (and hard-fails there when it carries no delimiter, like goconfig).
+    // Callers exclude the DEFAULT section from remote lists/type checks.
+    let mut sections: Vec<ConfSection> = vec![ConfSection {
+        name: "DEFAULT".to_string(),
+        kvs: Vec::new(),
+    }];
+    let mut cur_idx = 0usize;
+    // goconfig auto-increment: a literal "-" key becomes "#1", "#2", ...
+    // within the current section (counter resets at each header).
+    let mut dash_count: u32 = 1;
     for line in txt.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
             continue;
         }
-        if t.starts_with('[') {
-            if !t.ends_with(']') || t.len() <= 2 {
-                return Err(anyhow!("Unparseable section header in rclone.conf: '{t}'"));
-            }
-            let name = t[1..t.len() - 1].trim().to_string();
-            if name.is_empty() {
-                return Err(anyhow!("Empty section name in rclone.conf: '{t}'"));
-            }
+        if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+            let raw_name = t[1..t.len() - 1].trim();
+            let name = if raw_name.is_empty() {
+                "DEFAULT".to_string()
+            } else {
+                raw_name.to_string()
+            };
             sections.push(ConfSection {
                 name,
                 kvs: Vec::new(),
             });
+            cur_idx = sections.len() - 1;
+            dash_count = 1;
             continue;
         }
         let (key, raw_value) = parse_kv_line(t)?;
         let value = decode_conf_value(&raw_value)?;
-        let Some(cur) = sections.last_mut() else {
-            return Err(anyhow!(
-                "Key-value line before any section in rclone.conf: '{t}'"
-            ));
+        let key = if key == "-" {
+            let renamed = format!("#{dash_count}");
+            dash_count += 1;
+            renamed
+        } else {
+            key
         };
-        cur.kvs.push((key, value));
+        sections[cur_idx].kvs.push((key, value));
     }
     Ok(sections)
 }
 
-fn count_raw_section_occurrences(txt: &str, name: &str) -> usize {
-    txt.lines()
-        .filter(|line| {
-            let t = line.trim();
-            t.starts_with('[')
-                && t.ends_with(']')
-                && t.len() > 2
-                && t[1..t.len() - 1].trim() == name
-        })
-        .count()
+/// Last-wins lookup of `key` in a section's key-value list (goconfig
+/// `SetValue` overwrites earlier values for the same key).
+fn conf_kv_last_wins<'a>(kvs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    kvs.iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Expands `%(var)s` references the way goconfig `GetValue` does: each
+/// round replaces every occurrence of the first matched reference with
+/// the variable's value — searched in DEFAULT first, then the requesting
+/// section (unresolved references become empty) — bounded to 200 rounds
+/// (goconfig's `_DEPTH_VALUES`) so cyclic/self references terminate.
+fn expand_conf_vars(
+    value: &str,
+    defaults: &HashMap<String, String>,
+    section_kvs: &[(String, String)],
+) -> String {
+    let mut value = value.to_string();
+    for _ in 0..200 {
+        let Some(start) = value.find("%(") else {
+            break;
+        };
+        let Some(end_rel) = value[start + 2..].find(")s") else {
+            break;
+        };
+        let var_name = &value[start + 2..start + 2 + end_rel];
+        let reference = &value[start..start + 2 + end_rel + 2];
+        let replacement = defaults
+            .get(var_name)
+            .cloned()
+            .or_else(|| conf_kv_last_wins(section_kvs, var_name).map(str::to_string))
+            .unwrap_or_default();
+        value = value.replace(reference, &replacement);
+    }
+    value
+}
+
+/// Builds the DEFAULT-section variable map (last-wins across every
+/// DEFAULT header, including the seeded pre-section block).
+fn conf_defaults_map(sections: &[ConfSection]) -> HashMap<String, String> {
+    let mut defaults: HashMap<String, String> = HashMap::new();
+    for s in sections {
+        if s.name == "DEFAULT" {
+            for (k, v) in &s.kvs {
+                defaults.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    defaults
+}
+
+/// Effective (own value, else longest-prefix parent section — goconfig
+/// `GetValue` recurses on `section[:LastIndex(section, ".")]`) config
+/// value with `%(var)s` expansion applied. `merged` maps section name to
+/// its merged key-values (DEFAULT excluded).
+fn effective_conf_value(
+    merged: &HashMap<String, Vec<(String, String)>>,
+    defaults: &HashMap<String, String>,
+    section: &str,
+    key: &str,
+) -> Option<String> {
+    let mut candidate = section.to_string();
+    loop {
+        if let Some(kvs) = merged.get(&candidate) {
+            if let Some(raw) = conf_kv_last_wins(kvs, key) {
+                let empty: Vec<(String, String)> = Vec::new();
+                let own_kvs: &[(String, String)] = merged.get(section).unwrap_or(&empty);
+                return Some(expand_conf_vars(raw, defaults, own_kvs));
+            }
+        }
+        match candidate.rfind('.') {
+            Some(dot) => candidate.truncate(dot),
+            None => return None,
+        }
+    }
 }
 
 /// Safely copies an existing `rclone.conf` into TruongSync's managed config path
@@ -1072,14 +1216,20 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
     // Grammar validation mirroring goconfig (rclone's parser): quoted
     // keys/values must terminate, `=` or `:` delimiters, duplicate sections
     // merge with last-wins keys, and `parent.child` inherits `parent`'s
-    // type. The effective (decoded, last-wins) type must be non-empty and
-    // free of unresolvable `%(var)s` references (which decode to empty).
+    // type. The effective (decoded, last-wins, longest-prefix inherited,
+    // `%(var)s`-expanded) type must be non-empty.
     // goconfig hard-fails the WHOLE file on garbage lines — mirror that
     // before replacing a working config.
     let parsed_sections = parse_rclone_conf(txt)?;
+    // DEFAULT holds `%(var)s` expansion variables only: it is never a
+    // remote, never name-validated, and never type-required.
+    let defaults_map = conf_defaults_map(&parsed_sections);
     let mut merged: Vec<ConfSection> = Vec::new();
     let mut merged_index: HashMap<String, usize> = HashMap::new();
     for s in parsed_sections {
+        if s.name == "DEFAULT" {
+            continue;
+        }
         if s.name.contains(':') {
             return Err(anyhow!(
                 "Invalid remote section '[{}]' in rclone.conf: ':' is not allowed in on-disk section names",
@@ -1104,28 +1254,16 @@ pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<V
             "Selected file does not contain any valid [remote] sections."
         ));
     }
-    let effective_type = |kvs: &[(String, String)]| -> Option<String> {
-        kvs.iter()
-            .rev()
-            .find(|(k, _)| k == "type")
-            .map(|(_, v)| v.clone())
-    };
-    let mut types: HashMap<String, String> = HashMap::new();
+    // Effective-type resolution mirrors goconfig `GetValue`: longest-
+    // prefix parent lookup (`a.b.c` -> `a.b` -> `a`) with bounded
+    // `%(var)s` expansion (DEFAULT vars first, then the section's own).
+    let merged_map: HashMap<String, Vec<(String, String)>> = merged
+        .iter()
+        .map(|s| (s.name.clone(), s.kvs.clone()))
+        .collect();
     for s in &merged {
-        if let Some(v) = effective_type(&s.kvs) {
-            types.insert(s.name.clone(), v);
-        }
-    }
-    for s in &merged {
-        let eff = types.get(&s.name).or_else(|| {
-            s.name
-                .split('.')
-                .next()
-                .filter(|base| *base != s.name)
-                .and_then(|base| types.get(base))
-        });
-        match eff {
-            Some(v) if !v.trim().is_empty() && !v.contains("%(") => {}
+        match effective_conf_value(&merged_map, &defaults_map, &s.name, "type") {
+            Some(v) if !v.trim().is_empty() => {}
             _ => {
                 return Err(anyhow!(
                     "Remote section '[{}]' in rclone.conf must have a non-empty effective 'type' entry; refusing to replace the working config.",
@@ -1219,6 +1357,10 @@ fn parse_remote_names_from_conf(conf_path: &Path) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for s in sections {
+        // DEFAULT is goconfig's variable section, never a remote.
+        if s.name == "DEFAULT" {
+            continue;
+        }
         if !s.name.is_empty() && seen.insert(s.name.clone()) {
             out.push(s.name);
         }
@@ -1236,6 +1378,63 @@ fn validate_oauth_param(label: &str, value: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Parse-based post-connect persistence check: the conf must actually
+/// contain a `[remote]` section whose effective `type` matches the
+/// provider just connected and whose effective `token` is non-empty.
+/// (A mere section-header count can be satisfied by a stale pre-existing
+/// section, and IO/UTF-8 failures must surface instead of reading as an
+/// empty file.) Duplicate sections merge last-wins, like goconfig.
+fn verify_connected_remote_persisted(
+    managed_conf: &Path,
+    clean_name: &str,
+    expected_type: &str,
+) -> Result<()> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(managed_conf)
+        .with_context(|| format!("failed to open {}", managed_conf.display()))?;
+    let mut buf = Vec::new();
+    std::io::Read::take(&mut f, 1024 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {}", managed_conf.display()))?;
+    if buf.len() > 1024 * 1024 {
+        return Err(anyhow!(
+            "rclone config exceeds maximum allowed size (1 MiB)."
+        ));
+    }
+    let raw_txt =
+        std::str::from_utf8(&buf).map_err(|_| anyhow!("rclone config is not valid UTF-8 text."))?;
+    let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(raw_txt);
+    let sections = parse_rclone_conf(txt)?;
+    let defaults = conf_defaults_map(&sections);
+    let mut merged: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for s in sections {
+        if s.name == "DEFAULT" {
+            continue;
+        }
+        merged.entry(s.name).or_default().extend(s.kvs);
+    }
+    if !merged.contains_key(clean_name) {
+        return Err(anyhow!(
+            "sign-in did not persist remote '{clean_name}' in the rclone config"
+        ));
+    }
+    match effective_conf_value(&merged, &defaults, clean_name, "type") {
+        Some(t) if t.eq_ignore_ascii_case(expected_type) => {}
+        other => {
+            return Err(anyhow!(
+                "sign-in did not persist remote '{clean_name}' with type '{expected_type}' (found '{}')",
+                other.unwrap_or_default()
+            ));
+        }
+    }
+    match effective_conf_value(&merged, &defaults, clean_name, "token") {
+        Some(tok) if !tok.trim().is_empty() => Ok(()),
+        _ => Err(anyhow!(
+            "sign-in did not persist a non-empty token for remote '{clean_name}'"
+        )),
+    }
+}
+
 /// Launches `rclone config create` for a supported OAuth cloud storage provider
 /// (`"drive"` | `"onedrive"` | `"dropbox"`) with a 5-minute timeout & cancellation support
 /// so closing the browser tab never leaks port 53682.
@@ -1251,18 +1450,9 @@ pub fn connect_cloud_oauth(
     let bin = resolve_rclone_binary(rclone_override).ok_or_else(|| {
         anyhow!("rclone was not found. Reinstall TruongSync or set its path in Settings.")
     })?;
-    if let Some(parent) = managed_conf.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Pre-create managed_conf with 0600 permissions BEFORE spawning rclone so tokens are never world-readable.
-    if !managed_conf.exists() {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(managed_conf)?;
-    }
-    enforce_private_conf_perms(managed_conf)?;
-
+    // Validate EVERYTHING before any filesystem side effect: a rejected
+    // connect must not leave an empty managed_conf (or a fresh parent
+    // directory) behind that later reads as "connected".
     let (rclone_type, provider_label) = match provider.trim().to_ascii_lowercase().as_str() {
         "" | "drive" | "google" | "gdrive" => ("drive", "Google Drive"),
         "onedrive" => ("onedrive", "OneDrive"),
@@ -1275,6 +1465,29 @@ pub fn connect_cloud_oauth(
     };
 
     let clean_name = validate_rclone_remote_name(remote_name)?;
+    let clean_client_id = client_id
+        .filter(|s| !s.trim().is_empty())
+        .map(|cid| validate_oauth_param("OAuth Client ID", cid))
+        .transpose()?;
+    let clean_client_secret = client_secret
+        .filter(|s| !s.trim().is_empty())
+        .map(|csec| validate_oauth_param("OAuth Client Secret", csec))
+        .transpose()?;
+
+    if let Some(parent) = managed_conf.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Pre-create managed_conf with 0600 permissions BEFORE spawning rclone so tokens are never world-readable.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(managed_conf)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    enforce_private_conf_perms(managed_conf)?;
     let mut cmd = new_rclone_cmd(&bin);
     cmd.arg("--config").arg(managed_conf).args([
         "config",
@@ -1288,23 +1501,21 @@ pub fn connect_cloud_oauth(
     }
     cmd.args(["config_is_local", "true"]);
     // Pass credentials via environment, never argv (visible in process lists
-    // for the whole browser wait).
-    let env_remote = clean_name
-        .to_ascii_uppercase()
-        .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    // for the whole browser wait). rclone's ConfigToEnv only UPPERCASES
+    // the remote name (preserving '-' and '.'); replacing them would make
+    // custom credentials silently miss for hyphenated/dotted remotes.
+    let env_remote = clean_name.to_ascii_uppercase();
     let mut secrets: Vec<String> = Vec::new();
-    if let Some(cid) = client_id.filter(|s| !s.trim().is_empty()) {
-        let clean_cid = validate_oauth_param("OAuth Client ID", cid)?;
-        cmd.env(format!("RCLONE_CONFIG_{env_remote}_CLIENT_ID"), &clean_cid);
-        secrets.push(clean_cid);
+    if let Some(clean_cid) = &clean_client_id {
+        cmd.env(format!("RCLONE_CONFIG_{env_remote}_CLIENT_ID"), clean_cid);
+        secrets.push(clean_cid.clone());
     }
-    if let Some(csec) = client_secret.filter(|s| !s.trim().is_empty()) {
-        let clean_csec = validate_oauth_param("OAuth Client Secret", csec)?;
+    if let Some(clean_csec) = &clean_client_secret {
         cmd.env(
             format!("RCLONE_CONFIG_{env_remote}_CLIENT_SECRET"),
-            &clean_csec,
+            clean_csec,
         );
-        secrets.push(clean_csec);
+        secrets.push(clean_csec.clone());
     }
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let res = run_rclone_cancellable_with_timeout(cmd, cancel, Some(Duration::from_secs(300)));
@@ -1317,25 +1528,12 @@ pub fn connect_cloud_oauth(
         ));
     }
     let remotes = parse_remote_names_from_conf(managed_conf)?;
-    // Raw occurrence count (the deduped list above can never observe
-    // duplicate sections): exactly one [clean_name] header must exist.
-    let raw_count = {
-        use std::io::Read as _;
-        let text = std::fs::File::open(managed_conf)
-            .and_then(|mut f| {
-                let mut buf = Vec::new();
-                std::io::Read::take(&mut f, 1024 * 1024 + 1).read_to_end(&mut buf)?;
-                String::from_utf8(buf)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            })
-            .unwrap_or_default();
-        count_raw_section_occurrences(&text, &clean_name)
-    };
-    if raw_count != 1 {
-        return Err(anyhow!(
-            "{provider_label} sign-in did not persist exactly one remote '{clean_name}'"
-        ));
-    }
+    // Parse-based persistence proof (effective type match + non-empty
+    // token): a stale pre-existing section header alone must not pass,
+    // and read failures surface as errors rather than an empty file.
+    verify_connected_remote_persisted(managed_conf, &clean_name, rclone_type).map_err(|e| {
+        anyhow!("{provider_label} sign-in did not persist a usable remote '{clean_name}': {e:#}")
+    })?;
     Ok(remotes)
 }
 
@@ -1459,12 +1657,23 @@ pub(crate) fn ensure_no_symlink_ancestors(root: &Path, dst: &Path) -> Result<()>
         match comp {
             Component::Normal(seg) => {
                 cur.push(seg);
-                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return Err(anyhow!(
-                            "Refusing to traverse symlink inside sync root: {}",
-                            cur.display()
-                        ));
+                // Fail closed: only NotFound (not-yet-created) is benign;
+                // any other stat failure (permission, I/O) must not be
+                // swallowed into a silent "no symlink here" pass.
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(anyhow!(
+                                "Refusing to traverse symlink inside sync root: {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to stat sync path ancestor {}", cur.display())
+                        });
                     }
                 }
             }
@@ -1555,7 +1764,7 @@ fn raw_rel_for_rclone(root: &Path, full: &Path) -> Option<String> {
 
 /// Stable file identity for hardlink-aware pruning: (dev, ino) on Unix,
 /// (volume serial, file index) on Windows.
-fn file_identity(p: &Path) -> Option<(u64, u64)> {
+pub(crate) fn file_identity(p: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1638,15 +1847,28 @@ fn scan_local_tree_excluding(
             prune_dirs.push(d);
         }
     }
-    // SUBTREE pruning is scoped to the actual data dir only. exclude_abs
-    // parents contribute exact-file prunes (prune_canon above) + sibling-name
-    // scoping below — pruning a whole parent subtree would nuke any tree
-    // sharing that parent (e.g. a conf placed in a temp/shared root).
-    let prune_subtree_dirs: Vec<PathBuf> =
-        std::fs::canonicalize(truongsync_db::models::StoragePaths::default_data_dir())
-            .ok()
-            .into_iter()
-            .collect();
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // SUBTREE pruning is scoped to the actual data dir only, and only when
+    // that dir (or its `logs/` child) lies STRICTLY inside the scan root —
+    // a data dir equal to (or containing) the root must never prune the
+    // whole tree. exclude_abs parents contribute exact-file prunes
+    // (prune_canon above) + sibling-name scoping below — pruning a whole
+    // parent subtree would nuke any tree sharing that parent (e.g. a conf
+    // placed in a temp/shared root).
+    let prune_subtree_dirs: Vec<PathBuf> = {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(data_dir) =
+            std::fs::canonicalize(truongsync_db::models::StoragePaths::default_data_dir())
+        {
+            for cand in [data_dir.clone(), data_dir.join("logs")] {
+                let c = std::fs::canonicalize(&cand).unwrap_or(cand);
+                if c != root_canon && c.starts_with(&root_canon) && !dirs.contains(&c) {
+                    dirs.push(c);
+                }
+            }
+        }
+        dirs
+    };
     // Sibling prune targets in each managed dir (token-bearing backup and
     // DB journal files an exact-filename prune would miss, incl. hardlink
     // aliases of the .bak outside the dir).
@@ -1668,8 +1890,9 @@ fn scan_local_tree_excluding(
         .collect();
     // Overlap computed ONCE: per-file canonicalize is only paid when a prune
     // target can actually appear under this root (the common AppData-vs-
-    // Photos layout is disjoint and pays nothing).
-    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // Photos layout is disjoint and pays nothing). The hardlink-identity
+    // check below is decoupled from this overlap gate, though: a hardlink
+    // alias of the conf/DB can live anywhere in the tree.
     let prune_overlap_possible = prune_subtree_dirs
         .iter()
         .any(|d| root_canon.starts_with(d) || d.starts_with(&root_canon))
@@ -1677,7 +1900,10 @@ fn scan_local_tree_excluding(
     let mut map = HashMap::new();
     let mut exact_collisions = HashSet::new();
     let mut ignored_mac = 0usize;
-    if !root.exists() {
+    // A regular-file (or missing) root is never a scannable tree: with
+    // `must_exist` it is an error, without it an empty scan — never a
+    // bogus ""-keyed entry.
+    if !root.is_dir() {
         if must_exist {
             return Err(anyhow!(
                 "Local sync root does not exist or is disconnected: {}",
@@ -1713,6 +1939,12 @@ fn scan_local_tree_excluding(
             continue;
         }
         if !entry.file_type().is_file() {
+            // Directories are traversal, not skips; anything else
+            // non-regular (fifo/socket/device) is a counted skip so the
+            // ignored count stays honest.
+            if !entry.file_type().is_dir() {
+                ignored_mac += 1;
+            }
             continue;
         }
         let p = entry.path();
@@ -1732,7 +1964,9 @@ fn scan_local_tree_excluding(
                 return Err(e).with_context(|| format!("failed to stat {}", p.display()));
             }
         };
+        let mut identity_checked = false;
         if prune_overlap_possible {
+            identity_checked = true;
             // Fail closed: an unresolvable path under a guarded root is
             // aborted, never silently scanned/uploaded.
             let canon = match std::fs::canonicalize(p) {
@@ -1787,6 +2021,46 @@ fn scan_local_tree_excluding(
                 }
             }
         }
+        // Decoupled hardlink-identity prune: when prune targets exist,
+        // EVERY regular file (not just overlap-guarded ones) is checked —
+        // a hardlink alias of the conf/DB elsewhere in the tree must never
+        // be scanned/uploaded. Unix gates on nlink > 1 (single-link files
+        // cannot alias); other platforms have no stable link-count API,
+        // so identity is always consulted there.
+        if !identity_checked && !prune_identities.is_empty() {
+            let multi_link = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.nlink() > 1
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = &meta;
+                    true
+                }
+            };
+            if multi_link {
+                let ident = file_identity(p).or_else(|| {
+                    std::fs::canonicalize(p)
+                        .ok()
+                        .and_then(|c| file_identity(&c))
+                });
+                match ident {
+                    Some(id) if prune_identities.contains(&id) => {
+                        ignored_mac += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Identity unknowable: fail closed (skip + count),
+                        // mirroring the overlap-guarded branch above.
+                        ignored_mac += 1;
+                        continue;
+                    }
+                }
+            }
+        }
         // Managed-dir sibling names (rclone.conf.bak / tempfile leaves):
         // scoped to files whose canonical parent IS a prune dir (a user's
         // own same-named backup elsewhere in the tree must still sync).
@@ -1815,8 +2089,13 @@ fn scan_local_tree_excluding(
             continue;
         }
         let Some(rel) = relative_normalized(root, p) else {
+            ignored_mac += 1;
             continue;
         };
+        if rel.is_empty() {
+            ignored_mac += 1;
+            continue;
+        }
         if is_mac_metadata_path(&rel)
             || is_temp_partial_file(&rel)
             || matches_exclude_patterns(&rel, exclude_patterns)
@@ -1878,6 +2157,14 @@ fn list_remote_tree(
         remote,
     ]);
     let out = run_rclone_cancellable(cmd, cancel)?;
+    // A truncated stderr stream can hide the decisive trailing error
+    // beyond the retention cap: never accept a (possibly partial)
+    // listing whose error output was silently cut.
+    if out.stderr_truncated {
+        return Err(anyhow!(
+            "rclone lsjson stderr exceeded the retention cap; refusing to act on a possibly incomplete listing"
+        ));
+    }
 
     let parsed: std::result::Result<Vec<RcloneLsEntry>, serde_json::Error> =
         serde_json::from_slice(&out.stdout);
@@ -1983,8 +2270,16 @@ fn list_remote_tree(
     // collide under Win32 (case / trailing dot-space stripping) poison each
     // other's retained meta, even when one copy is a dir/unknown-size entry.
     let mut seen_groups: HashMap<String, String> = HashMap::new();
+    // HashSet mirror of `duplicates` so the per-collision membership test
+    // stays O(1) instead of a quadratic Vec scan on duplicate-heavy trees.
+    let mut dup_set: HashSet<String> = HashSet::new();
 
-    for e in entries {
+    for (idx, e) in entries.into_iter().enumerate() {
+        // Periodic cancel recheck: giant listings must stay responsive
+        // to cancellation instead of grinding through the whole tree.
+        if idx % 256 == 0 && cancel.is_cancelled() {
+            return Err(anyhow!("Sync cancelled."));
+        }
         let rel = normalize_rel_path(&e.path);
         let dos_key = rel
             .split('/')
@@ -1995,7 +2290,7 @@ fn list_remote_tree(
         if already_seen {
             let prev_rel = seen_groups[&dos_key].clone();
             for dup_rel in [prev_rel.clone(), rel.clone()] {
-                if !duplicates.contains(&dup_rel) {
+                if dup_set.insert(dup_rel.clone()) {
                     duplicates.push(dup_rel);
                 }
             }
@@ -2015,9 +2310,12 @@ fn list_remote_tree(
         // match a local file safely and must not be fed to rclone as
         // transfer paths.
         if rel.is_empty()
-            || rel
-                .split('/')
-                .any(|s| matches!(classify_segment(s), SegClass::Parent | SegClass::Drop))
+            || rel.split('/').any(|s| {
+                matches!(
+                    classify_segment(s),
+                    SegClass::Parent | SegClass::Drop | SegClass::Drive
+                )
+            })
             || is_mac_metadata_path(&rel)
             || is_temp_partial_file(&rel)
             || matches_exclude_patterns(&rel, exclude_patterns)
@@ -2436,21 +2734,37 @@ fn verify_cloud_inner(
         }
         grouped
     };
-    // Lowercase intentional index (sorted-key merge, first post wins) for
-    // case-variant pending-GPS handling.
-    let intentional_by_lower: HashMap<String, (Vec<String>, HashSet<String>, String)> = {
-        let mut grouped: HashMap<String, (Vec<String>, HashSet<String>, String)> = HashMap::new();
+    // Lowercase intentional index grouped by (lower, post): distinct
+    // chains under one lowercase bucket keep separate id sets (never
+    // spliced with first-post-wins), so auto-apply can consume ONLY the
+    // matched chain's ids. Sorted keys/chains keep resolution stable.
+    type LowerChains = Vec<(Vec<String>, HashSet<String>, String)>;
+    let intentional_by_lower: HashMap<String, LowerChains> = {
+        type LowerPostMap = HashMap<String, HashMap<String, (Vec<String>, HashSet<String>)>>;
+        let mut by_lower_post: LowerPostMap = HashMap::new();
         let mut rels: Vec<&String> = intentional_by_rel.keys().collect();
         rels.sort();
         for rk in rels {
             let (ids, pre_set, post) = &intentional_by_rel[rk];
-            let entry = grouped
+            let entry = by_lower_post
                 .entry(rk.to_lowercase())
-                .or_insert_with(|| (Vec::new(), HashSet::new(), post.clone()));
+                .or_default()
+                .entry(post.to_ascii_lowercase())
+                .or_insert_with(|| (Vec::new(), HashSet::new()));
             entry.0.extend(ids.iter().cloned());
             entry.1.extend(pre_set.iter().cloned());
         }
-        grouped
+        by_lower_post
+            .into_iter()
+            .map(|(lower, posts)| {
+                let mut chains: Vec<(Vec<String>, HashSet<String>, String)> = posts
+                    .into_iter()
+                    .map(|(post, (ids, pre))| (ids, pre, post))
+                    .collect();
+                chains.sort_by(|a, b| a.2.cmp(&b.2));
+                (lower, chains)
+            })
+            .collect()
     };
     // Case-variant sameness: manifest-confirm (exact key first, then other
     // casings; MD5 agreement required when the remote MD5 is known — a
@@ -2540,22 +2854,41 @@ fn verify_cloud_inner(
     let mut new_tombstones = Vec::new();
     let mut confirmed_both: Vec<ManifestEntry> = Vec::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
-    // Pending-GPS outcome for a case-variant pair: 1 = both sides provably
-    // at post_md5 (auto-apply), 2 = pending update exists but not provably
-    // applied (explicit conflict, never seal via variant_same), None = no
+    // Resolved intentional chains keyed by REPORT rel_path: exact hits
+    // start here; lowercase-fallback hits (below) are inserted under the
+    // report rel so execution's backfill step finds them by exact key.
+    let mut resolved_intentional_by_rel = intentional_by_rel.clone();
+    // Pending-GPS outcome for a case-variant pair: (1, ids) = one chain's
+    // post_md5 matches BOTH sides provably (auto-apply ONLY that chain's
+    // ids), (2, _) = pending update exists but not provably applied
+    // (explicit conflict — including a present-but-unreadable local file,
+    // which must never fall through to a manifest seal), None = no
     // pending update for this lowercase bucket.
-    let variant_intentional =
-        |local: &LocalFileMeta, remote: &RemoteFileMeta, lower: &str| -> Option<u8> {
-            let (_, _pre, post) = intentional_by_lower.get(lower)?;
-            let lm = lookup_local_md5(&local.abs_path).ok()?;
-            let local_post = lm.eq_ignore_ascii_case(post);
+    let variant_intentional = |local: &LocalFileMeta,
+                               remote: &RemoteFileMeta,
+                               lower: &str|
+     -> Option<(u8, Vec<String>)> {
+        let chains = intentional_by_lower.get(lower)?;
+        let lm = match lookup_local_md5(&local.abs_path) {
+            Ok(m) => m,
+            Err(_) => return Some((2, Vec::new())),
+        };
+        for (ids, _pre, post) in chains {
             let remote_post = remote
                 .md5
                 .as_deref()
                 .is_some_and(|rm| rm.eq_ignore_ascii_case(post));
-            Some(if local_post && remote_post { 1 } else { 2 })
-        };
+            if lm.eq_ignore_ascii_case(post) && remote_post {
+                return Some((1, ids.clone()));
+            }
+        }
+        Some((2, Vec::new()))
+    };
     let mut handled_case_buckets: HashSet<String> = HashSet::new();
+    // Push-only profiles ignore remote-only case buckets at quarantine
+    // time, so several remote casings of one lowercase path can each reach
+    // the tombstone branch: emit at most one tombstone set per bucket.
+    let mut tombstoned_case_buckets: HashSet<String> = HashSet::new();
 
     for rel in sorted_keys {
         if cancel.is_cancelled() {
@@ -2613,54 +2946,69 @@ fn verify_cloud_inner(
                     if handled_case_buckets.insert(lower.clone()) {
                         let r = &remote_map[rem_variant];
                         let quarantined = dup_remote_set.contains(rem_variant);
-                        match variant_intentional(l, r, &lower) {
-                            Some(1) => {
-                                if let Some((ids, _, _)) = intentional_by_lower.get(&lower) {
-                                    auto_applied_update_ids.extend(ids.iter().cloned());
-                                }
-                                up_to_date_count += 1;
-                                confirmed_both.push(ManifestEntry {
-                                    profile_kind: "cloud".into(),
-                                    profile_id: profile.id.clone(),
-                                    rel_path: rem_variant.clone(),
-                                    size_bytes: l.size as i64,
-                                    md5_hash: r.md5.clone(),
-                                    mtime_unix: l.mtime_unix,
-                                    state: "synced".into(),
-                                });
-                            }
-                            Some(_) => {
-                                conflicts.push(SyncDiffItem {
-                                    rel_path: rel.clone(),
-                                    direction: "conflict".into(),
-                                    local_bytes: Some(l.size),
-                                    remote_bytes: Some(r.size),
-                                    note: Some(
-                                        "Pending GPS update on a case-variant path needs manual review"
-                                            .into(),
-                                    ),
-                                });
-                            }
-                            None => {
-                                let same = !quarantined && variant_same(l, r, rem_variant);
-                                if same {
-                                    up_to_date_count += 1;
-                                } else {
-                                    conflicts.push(SyncDiffItem {
+                        // Quarantine gate FIRST: a duplicated target must
+                        // never auto-apply an intentional update.
+                        if quarantined {
+                            conflicts.push(SyncDiffItem {
                                 rel_path: rel.clone(),
                                 direction: "conflict".into(),
                                 local_bytes: Some(l.size),
                                 remote_bytes: Some(r.size),
-                                note: Some(if quarantined {
-                                    format!(
-                                        "Case-variant target '{rem_variant}' has duplicates on Drive; quarantined"
-                                    )
-                                } else {
-                                    format!(
-                                        "Case-variant collision with Drive '{rem_variant}'; protected by --immutable"
-                                    )
-                                }),
+                                note: Some(format!(
+                                    "Case-variant target '{rem_variant}' has duplicates on Drive; quarantined"
+                                )),
                             });
+                        } else {
+                            match variant_intentional(l, r, &lower) {
+                                Some((1, ids)) => {
+                                    auto_applied_update_ids.extend(ids);
+                                    up_to_date_count += 1;
+                                    confirmed_both.push(ManifestEntry {
+                                        profile_kind: "cloud".into(),
+                                        profile_id: profile.id.clone(),
+                                        rel_path: rem_variant.clone(),
+                                        size_bytes: l.size as i64,
+                                        md5_hash: r.md5.clone(),
+                                        mtime_unix: l.mtime_unix,
+                                        state: "synced".into(),
+                                    });
+                                }
+                                Some(_) => {
+                                    conflicts.push(SyncDiffItem {
+                                        rel_path: rel.clone(),
+                                        direction: "conflict".into(),
+                                        local_bytes: Some(l.size),
+                                        remote_bytes: Some(r.size),
+                                        note: Some(
+                                            "Pending GPS update on a case-variant path needs manual review"
+                                                .into(),
+                                        ),
+                                    });
+                                }
+                                None => {
+                                    let same = variant_same(l, r, rem_variant);
+                                    if same {
+                                        up_to_date_count += 1;
+                                        confirmed_both.push(ManifestEntry {
+                                            profile_kind: "cloud".into(),
+                                            profile_id: profile.id.clone(),
+                                            rel_path: rem_variant.clone(),
+                                            size_bytes: l.size as i64,
+                                            md5_hash: r.md5.clone(),
+                                            mtime_unix: l.mtime_unix,
+                                            state: "synced".into(),
+                                        });
+                                    } else {
+                                        conflicts.push(SyncDiffItem {
+                                            rel_path: rel.clone(),
+                                            direction: "conflict".into(),
+                                            local_bytes: Some(l.size),
+                                            remote_bytes: Some(r.size),
+                                            note: Some(format!(
+                                                "Case-variant collision with Drive '{rem_variant}'; protected by --immutable"
+                                            )),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -2713,54 +3061,68 @@ fn verify_cloud_inner(
                         let l = &local_map[local_variant];
                         let quarantined = local_exact_dups.contains(local_variant)
                             || dup_remote_set.contains(rel);
-                        match variant_intentional(l, r, &lower) {
-                            Some(1) => {
-                                if let Some((ids, _, _)) = intentional_by_lower.get(&lower) {
-                                    auto_applied_update_ids.extend(ids.iter().cloned());
-                                }
-                                up_to_date_count += 1;
-                                confirmed_both.push(ManifestEntry {
-                                    profile_kind: "cloud".into(),
-                                    profile_id: profile.id.clone(),
-                                    rel_path: rel.clone(),
-                                    size_bytes: l.size as i64,
-                                    md5_hash: r.md5.clone(),
-                                    mtime_unix: l.mtime_unix,
-                                    state: "synced".into(),
-                                });
-                            }
-                            Some(_) => {
-                                conflicts.push(SyncDiffItem {
-                                    rel_path: rel.clone(),
-                                    direction: "conflict".into(),
-                                    local_bytes: Some(l.size),
-                                    remote_bytes: Some(r.size),
-                                    note: Some(
-                                        "Pending GPS update on a case-variant path needs manual review"
-                                            .into(),
-                                    ),
-                                });
-                            }
-                            None => {
-                                let same = !quarantined && variant_same(l, r, rel);
-                                if same {
-                                    up_to_date_count += 1;
-                                } else {
-                                    conflicts.push(SyncDiffItem {
+                        // Quarantine gate FIRST (see branch above).
+                        if quarantined {
+                            conflicts.push(SyncDiffItem {
                                 rel_path: rel.clone(),
                                 direction: "conflict".into(),
                                 local_bytes: Some(l.size),
                                 remote_bytes: Some(r.size),
-                                note: Some(if quarantined {
-                                    format!(
-                                        "Case-variant target '{local_variant}' has colliding local duplicates; quarantined"
-                                    )
-                                } else {
-                                    format!(
-                                        "Case-variant collision with local '{local_variant}'; protected by --immutable"
-                                    )
-                                }),
+                                note: Some(format!(
+                                    "Case-variant target '{local_variant}' has colliding local duplicates; quarantined"
+                                )),
                             });
+                        } else {
+                            match variant_intentional(l, r, &lower) {
+                                Some((1, ids)) => {
+                                    auto_applied_update_ids.extend(ids);
+                                    up_to_date_count += 1;
+                                    confirmed_both.push(ManifestEntry {
+                                        profile_kind: "cloud".into(),
+                                        profile_id: profile.id.clone(),
+                                        rel_path: rel.clone(),
+                                        size_bytes: l.size as i64,
+                                        md5_hash: r.md5.clone(),
+                                        mtime_unix: l.mtime_unix,
+                                        state: "synced".into(),
+                                    });
+                                }
+                                Some(_) => {
+                                    conflicts.push(SyncDiffItem {
+                                        rel_path: rel.clone(),
+                                        direction: "conflict".into(),
+                                        local_bytes: Some(l.size),
+                                        remote_bytes: Some(r.size),
+                                        note: Some(
+                                            "Pending GPS update on a case-variant path needs manual review"
+                                                .into(),
+                                        ),
+                                    });
+                                }
+                                None => {
+                                    let same = variant_same(l, r, rel);
+                                    if same {
+                                        up_to_date_count += 1;
+                                        confirmed_both.push(ManifestEntry {
+                                            profile_kind: "cloud".into(),
+                                            profile_id: profile.id.clone(),
+                                            rel_path: rel.clone(),
+                                            size_bytes: l.size as i64,
+                                            md5_hash: r.md5.clone(),
+                                            mtime_unix: l.mtime_unix,
+                                            state: "synced".into(),
+                                        });
+                                    } else {
+                                        conflicts.push(SyncDiffItem {
+                                            rel_path: rel.clone(),
+                                            direction: "conflict".into(),
+                                            local_bytes: Some(l.size),
+                                            remote_bytes: Some(r.size),
+                                            note: Some(format!(
+                                                "Case-variant collision with local '{local_variant}'; protected by --immutable"
+                                            )),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -2770,7 +3132,10 @@ fn verify_cloud_inner(
 
                 let was_synced_keys: Vec<String> =
                     manifest_lower.get(&lower).cloned().unwrap_or_default();
-                if !was_synced_keys.is_empty() && !restore_mode {
+                if !was_synced_keys.is_empty()
+                    && !restore_mode
+                    && tombstoned_case_buckets.insert(lower.clone())
+                {
                     // Tombstone EVERY casing variant in the manifest.
                     new_tombstones.extend(was_synced_keys.iter().cloned());
                     tombstoned_local.push(SyncDiffItem {
@@ -2798,13 +3163,63 @@ fn verify_cloud_inner(
                 }
             }
             (Some(l), Some(r)) => {
-                if let Some((ids, pre_set, post_md5)) = intentional_by_rel.get(rel) {
-                    let local_is_post = lookup_local_md5(&l.abs_path)
-                        .map(|m| m.eq_ignore_ascii_case(post_md5))
-                        .unwrap_or(false);
+                // Exact intentional hit preferred; on a miss, fall back to
+                // the UNIQUE lowercase-bucket chain whose post matches the
+                // local hash (stored paths are lowercased, report keys are
+                // exact-casing). The resolved chain is carried into the
+                // context keyed by this report rel for execution.
+                let mut intentional_hit = intentional_by_rel.get(rel).cloned();
+                if intentional_hit.is_none() {
+                    if let Some(chains) = intentional_by_lower.get(&lower) {
+                        match lookup_local_md5(&l.abs_path) {
+                            Ok(lm) => {
+                                if let Some(chain) = chains
+                                    .iter()
+                                    .find(|(_, _, post)| post.eq_ignore_ascii_case(&lm))
+                                    .cloned()
+                                {
+                                    resolved_intentional_by_rel.insert(rel.clone(), chain.clone());
+                                    intentional_hit = Some(chain);
+                                }
+                            }
+                            Err(e) => {
+                                // Lowercase-only chain + unreadable local MD5:
+                                // conflict BEFORE any manifest shortcut can seal.
+                                conflicts.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "conflict".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(r.size),
+                                    note: Some(format!(
+                                        "Failed reading local file for MD5 verification: {e}"
+                                    )),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some((ids, pre_set, post_md5)) = intentional_hit {
+                    let local_is_post = match lookup_local_md5(&l.abs_path) {
+                        Ok(m) => m.eq_ignore_ascii_case(&post_md5),
+                        Err(e) => {
+                            // Present-but-unreadable local with a pending
+                            // update: conflict, never a manifest seal.
+                            conflicts.push(SyncDiffItem {
+                                rel_path: rel.clone(),
+                                direction: "conflict".into(),
+                                local_bytes: Some(l.size),
+                                remote_bytes: Some(r.size),
+                                note: Some(format!(
+                                    "Failed reading local file for MD5 verification: {e}"
+                                )),
+                            });
+                            continue;
+                        }
+                    };
                     if local_is_post {
                         match r.md5.as_deref() {
-                            Some(rm) if rm.eq_ignore_ascii_case(post_md5) => {
+                            Some(rm) if rm.eq_ignore_ascii_case(&post_md5) => {
                                 auto_applied_update_ids.extend(ids.iter().cloned());
                             }
                             Some(rm) if pre_set.contains(&rm.to_ascii_lowercase()) => {
@@ -3077,7 +3492,7 @@ fn verify_cloud_inner(
         report,
         local_map,
         remote_map,
-        intentional_by_rel,
+        intentional_by_rel: resolved_intentional_by_rel,
     })
 }
 
@@ -3124,6 +3539,11 @@ fn fetch_single_remote_state(
         remote_file,
     ]);
     let out = run_rclone_cancellable(cmd, cancel)?;
+    if out.stderr_truncated {
+        return Ok(SingleRemoteState::Unknown(
+            "rclone stat stderr exceeded the retention cap; state unknown".to_string(),
+        ));
+    }
     if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
         let not_found = stderr.contains("doesn't exist")
@@ -3174,20 +3594,37 @@ fn short_stderr(bytes: &[u8]) -> String {
 fn hash_bound_file(path: &Path, expected: &std::fs::Metadata) -> Option<String> {
     use md5::Digest as _;
     use std::io::Read as _;
+    // Identity+meta equality between two metadata snapshots: size and
+    // mtime everywhere; dev/ino/ctime on Unix. Windows identity is
+    // bracketed separately via `file_identity` (volume + file-index)
+    // around the hash, since Metadata's by-handle accessors are
+    // unstable on this toolchain.
+    fn meta_matches(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        if a.len() != b.len() || a.modified().ok() != b.modified().ok() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if a.dev() != b.dev()
+                || a.ino() != b.ino()
+                || a.ctime() != b.ctime()
+                || a.ctime_nsec() != b.ctime_nsec()
+            {
+                return false;
+            }
+        }
+        true
+    }
+    // Windows identity bracketing via the GetFileInformationByHandle
+    // machinery (`file_index`/`volume_serial_number` on Metadata are
+    // unstable on this toolchain): the path must resolve to the same
+    // (volume, index) before AND after hashing.
+    #[cfg(windows)]
+    let ident_before = file_identity(path);
     let mut f = std::fs::File::open(path).ok()?;
     let before = f.metadata().ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.dev() != expected.dev()
-            || before.ino() != expected.ino()
-            || before.len() != expected.len()
-        {
-            return None;
-        }
-    }
-    #[cfg(not(unix))]
-    if before.len() != expected.len() {
+    if !meta_matches(&before, expected) {
         return None;
     }
     let mut hasher = md5::Md5::new();
@@ -3201,15 +3638,12 @@ fn hash_bound_file(path: &Path, expected: &std::fs::Metadata) -> Option<String> 
         }
     }
     let after = f.metadata().ok()?;
-    if after.len() != expected.len() || after.modified().ok() != expected.modified().ok() {
+    if !meta_matches(&after, expected) {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if after.ino() != expected.ino() {
-            return None;
-        }
+    #[cfg(windows)]
+    if ident_before.is_none() || file_identity(path) != ident_before {
+        return None;
     }
     Some(hex::encode(hasher.finalize()))
 }
@@ -3253,9 +3687,11 @@ fn cleanup_cancelled_cloud_parts(local_root: &Path, paths: &[String]) {
                     }
                 }
                 // Truncated-stem form: rclone truncates the leaf when it
-                // exceeds ~100 chars, so the partial's stem is a strict
-                // PREFIX of the target leaf. Require a long (>=80) stem to
-                // avoid matching unrelated siblings sharing a short prefix.
+                // exceeds ~100 chars (leaf minus extension/surrogate tail
+                // of 25..=28 chars), so the partial's stem is a strict
+                // PREFIX of the target leaf with a narrow tail band.
+                // Only leaves >100 chars can truncate this way; the band
+                // avoids matching unrelated siblings sharing a prefix.
                 let stem_full = match name.strip_suffix(".truongsync.part") {
                     Some(s) => s,
                     None => return false,
@@ -3270,7 +3706,10 @@ fn cleanup_cancelled_cloud_parts(local_root: &Path, paths: &[String]) {
                 } else {
                     stem_full
                 };
-                stem.len() >= 80 && stem.len() < leaf.len() && leaf.starts_with(stem)
+                leaf.len() > 100
+                    && stem.len() < leaf.len()
+                    && (25..=28).contains(&(leaf.len() - stem.len()))
+                    && leaf.starts_with(stem)
             });
             if matches_any {
                 let _ = std::fs::remove_file(entry.path());
@@ -3461,9 +3900,39 @@ where
             // would upload the new bytes over the remote pre-tag image).
             // Uploading the snapshot makes later source swaps irrelevant; a
             // swap during snapshot copy yields a hash mismatch and a skip.
-            // System temp (NOT local_root): a crash-killed snapshot left in
-            // the sync root would be scanned/uploaded as a junk file next run.
-            let snapshot = match NamedTempFile::new() {
+            // Private tempdir (0700 on Unix, NOT local_root: a crash-killed
+            // snapshot left in the sync root would be scanned/uploaded as
+            // junk next run). The snapshot is written, hashed, and
+            // re-verified through the SAME open handle (kept open until
+            // copyto finishes), so a same-user swap of the snapshot path
+            // between hash and upload cannot redirect unverified bytes
+            // over the remote pre-tag image.
+            let snap_dir = match tempfile::tempdir() {
+                Ok(d) => d,
+                Err(e) => {
+                    bf_fail.fetch_add(1, Ordering::Relaxed);
+                    bf_notes.lock().push(format!(
+                        "Skipped GPS backfill for {}: could not create snapshot temp dir ({e})",
+                        item.rel_path
+                    ));
+                    report_bf_done();
+                    return;
+                }
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    snap_dir.path(),
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+            let snap_path = snap_dir.path().join("snapshot");
+            let mut snap_file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&snap_path)
+            {
                 Ok(f) => f,
                 Err(e) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
@@ -3478,7 +3947,13 @@ where
             if cancel.is_cancelled() {
                 return;
             }
-            if let Err(e) = std::fs::copy(&loc_meta.abs_path, snapshot.path()) {
+            let copy_res: std::io::Result<u64> = (|| {
+                let mut src_file = std::fs::File::open(&loc_meta.abs_path)?;
+                let n = std::io::copy(&mut src_file, &mut snap_file)?;
+                snap_file.sync_all()?;
+                Ok(n)
+            })();
+            if let Err(e) = copy_res {
                 bf_fail.fetch_add(1, Ordering::Relaxed);
                 bf_notes.lock().push(format!(
                     "Skipped GPS backfill for {}: failed to snapshot local file ({e})",
@@ -3487,7 +3962,27 @@ where
                 report_bf_done();
                 return;
             }
-            let cur_md5 = match compute_file_md5_with_buf(snapshot.path(), md5_buf) {
+            // Identity/meta snapshot from the open handle, re-verified
+            // immediately before copyto below.
+            let snap_meta = snap_file.metadata().ok();
+            let snap_identity = file_identity(&snap_path);
+            // Hash via the open handle (never by path).
+            let hash_res: std::io::Result<String> = (|| {
+                use md5::Digest as _;
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                snap_file.seek(SeekFrom::Start(0))?;
+                let mut hasher = md5::Md5::new();
+                let mut reader: &std::fs::File = &snap_file;
+                loop {
+                    let n = reader.read(md5_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&md5_buf[..n]);
+                }
+                Ok(hex::encode(hasher.finalize()))
+            })();
+            let cur_md5 = match hash_res {
                 Ok(h) if h.eq_ignore_ascii_case(post_md5) => h,
                 Ok(_) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
@@ -3556,6 +4051,27 @@ where
                 }
             }
 
+            // Re-verify the snapshot handle's identity+meta immediately
+            // before copyto (the handle stays open across the upload).
+            let snap_still_ours = match (&snap_meta, snap_file.metadata()) {
+                (Some(want), Ok(now)) => {
+                    now.len() == want.len()
+                        && now.modified().ok() == want.modified().ok()
+                        && snap_identity.is_some()
+                        && file_identity(&snap_path) == snap_identity
+                }
+                _ => false,
+            };
+            if !snap_still_ours {
+                bf_fail.fetch_add(1, Ordering::Relaxed);
+                bf_notes.lock().push(format!(
+                    "Skipped GPS backfill for {}: snapshot changed before upload",
+                    item.rel_path
+                ));
+                report_bf_done();
+                return;
+            }
+
             let mut cmd = new_rclone_cmd(&bin);
             cmd.arg("--config").arg(managed_conf).args([
                 "copyto",
@@ -3571,7 +4087,7 @@ where
             if let Some(ref bw) = bf_bwlimit {
                 cmd.args(["--bwlimit", bw]);
             }
-            cmd.arg("--").arg(snapshot.path()).arg(&remote_file);
+            cmd.arg("--").arg(&snap_path).arg(&remote_file);
             let out = match run_rclone_cancellable(cmd, cancel) {
                 Ok(o) => o,
                 Err(_) if cancel.is_cancelled() => return,
@@ -4043,6 +4559,14 @@ where
     // Manifest entries from batch+single uploads are sealed only after ONE
     // final post-upload listing (duplicate gate over the whole window).
     let mut pending_ul_entries: Vec<ManifestEntry> = Vec::new();
+    // Best-effort seal flush before propagating singles/final-gate errors
+    // (mirrors the download path): deferred verified entries must not be
+    // discarded just because a later singles/final step failed/cancelled.
+    let flush_pending_ul = |entries: &[ManifestEntry]| {
+        if !entries.is_empty() {
+            let _ = db.upsert_manifest_entries(entries);
+        }
+    };
     let mut final_listing_failed = false;
     let mut upload_failed = 0usize;
     if !restore_mode && !report.missing_on_remote.is_empty() {
@@ -4183,62 +4707,68 @@ where
             {
                 let mut verified_entries: Vec<ManifestEntry> = Vec::new();
                 let mut verified_bytes: u64 = 0;
-                if let Ok((rmap, post_dups, _, exists)) = list_remote_tree(
+                match list_remote_tree(
                     &bin,
                     managed_conf,
                     &remote,
                     &settings.backup_exclude_patterns,
                     cancel,
                 ) {
-                    // Relevance-filter: only duplicates of files THIS batch
-                    // uploaded may gate the final claim (pre-existing
-                    // remote-only duplicates are push-only-irrelevant).
-                    post_upload_dup_paths = post_dups
-                        .iter()
-                        .filter(|d| batch_ul.iter().any(|(i, _)| &i.rel_path == *d))
-                        .cloned()
-                        .collect();
-                    if exists {
-                        for (item, loc_meta) in &batch_ul {
-                            if post_dups.contains(&item.rel_path) {
-                                continue;
-                            }
-                            if let Some(rm) = rmap.get(&item.rel_path) {
-                                // Size alone is not proof when a hash exists:
-                                // a same-size remote appearing between scan
-                                // and batch copy must not seal as synced.
-                                // MD5-less backends (Dropbox/OneDrive) have no
-                                // hash to compare: the path was absent at scan
-                                // and size matches the listing, which is the
-                                // same evidence downloads accept for new files.
-                                let md5_match = rm.size == loc_meta.size
-                                    && match rm.md5.as_deref() {
-                                        Some(expected) => compute_file_md5(&loc_meta.abs_path)
-                                            .is_ok_and(|actual| {
-                                                actual.eq_ignore_ascii_case(expected)
-                                            }),
-                                        // Failed batch + hash-less entry: size
-                                        // alone cannot distinguish our transfer
-                                        // from a same-size foreign landing that
-                                        // --immutable refused. Require the batch
-                                        // to have succeeded for size-only seal.
-                                        None => batch_ok,
-                                    };
-                                if md5_match {
-                                    verified_bytes += loc_meta.size;
-                                    verified_entries.push(ManifestEntry {
-                                        profile_kind: "cloud".into(),
-                                        profile_id: profile.id.clone(),
-                                        rel_path: item.rel_path.clone(),
-                                        size_bytes: loc_meta.size as i64,
-                                        md5_hash: rm.md5.clone(),
-                                        mtime_unix: loc_meta.mtime_unix,
-                                        state: "synced".into(),
-                                    });
+                    Ok((rmap, post_dups, _, exists)) => {
+                        // Relevance-filter: only duplicates of files THIS batch
+                        // uploaded may gate the final claim (pre-existing
+                        // remote-only duplicates are push-only-irrelevant).
+                        post_upload_dup_paths = post_dups
+                            .iter()
+                            .filter(|d| batch_ul.iter().any(|(i, _)| &i.rel_path == *d))
+                            .cloned()
+                            .collect();
+                        if exists {
+                            for (item, loc_meta) in &batch_ul {
+                                if post_dups.contains(&item.rel_path) {
+                                    continue;
+                                }
+                                if let Some(rm) = rmap.get(&item.rel_path) {
+                                    // Size alone is not proof when a hash exists:
+                                    // a same-size remote appearing between scan
+                                    // and batch copy must not seal as synced.
+                                    // MD5-less backends (Dropbox/OneDrive) have no
+                                    // hash to compare: the path was absent at scan
+                                    // and size matches the listing, which is the
+                                    // same evidence downloads accept for new files.
+                                    let md5_match = rm.size == loc_meta.size
+                                        && match rm.md5.as_deref() {
+                                            Some(expected) => compute_file_md5(&loc_meta.abs_path)
+                                                .is_ok_and(|actual| {
+                                                    actual.eq_ignore_ascii_case(expected)
+                                                }),
+                                            // Failed batch + hash-less entry: size
+                                            // alone cannot distinguish our transfer
+                                            // from a same-size foreign landing that
+                                            // --immutable refused. Require the batch
+                                            // to have succeeded for size-only seal.
+                                            None => batch_ok,
+                                        };
+                                    if md5_match {
+                                        verified_bytes += loc_meta.size;
+                                        verified_entries.push(ManifestEntry {
+                                            profile_kind: "cloud".into(),
+                                            profile_id: profile.id.clone(),
+                                            rel_path: item.rel_path.clone(),
+                                            size_bytes: loc_meta.size as i64,
+                                            md5_hash: rm.md5.clone(),
+                                            mtime_unix: loc_meta.mtime_unix,
+                                            state: "synced".into(),
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
+                    // Cancellation during the intermediate listing must
+                    // propagate as Err, never degrade to Ok(partial).
+                    Err(e) if cancel.is_cancelled() => return Err(e),
+                    Err(_) => {}
                 }
                 let verified_count = verified_entries.len();
                 let unverified = batch_ul.len() - verified_count;
@@ -4258,7 +4788,47 @@ where
         if batch_ok || !single_ul.is_empty() {
             for (item, loc_meta) in single_ul {
                 if cancel.is_cancelled() {
+                    flush_pending_ul(&pending_ul_entries);
                     return Err(anyhow!("Sync cancelled."));
+                }
+                // Fresh prestat PER singles iteration: the partition-time
+                // stat is stale across the (potentially long) batch window.
+                // Seal/verify below use THIS stat, never the scan-time one.
+                let (fresh_size, fresh_mtime) = match std::fs::metadata(&loc_meta.abs_path) {
+                    Ok(m) if m.is_file() => (
+                        m.len(),
+                        m.modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0),
+                    ),
+                    Ok(_) => {
+                        upload_failed += 1;
+                        notes.push(format!(
+                            "Upload skipped for {}: local path is no longer a regular file",
+                            item.rel_path
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        upload_failed += 1;
+                        notes.push(format!(
+                            "Upload skipped for {}: cannot stat local file ({e})",
+                            item.rel_path
+                        ));
+                        continue;
+                    }
+                };
+                if fresh_size != loc_meta.size
+                    || (loc_meta.mtime_unix > 0 && fresh_mtime != loc_meta.mtime_unix)
+                {
+                    upload_failed += 1;
+                    notes.push(format!(
+                        "Upload skipped for {}: local file changed since scan ({} bytes now, {} at scan)",
+                        item.rel_path, fresh_size, loc_meta.size
+                    ));
+                    continue;
                 }
                 let rfile = join_remote_path(&remote, &loc_meta.raw_rel);
                 let mut cmd = new_rclone_cmd(&bin);
@@ -4298,6 +4868,7 @@ where
                     }
                     Err(e) => {
                         if cancel.is_cancelled() {
+                            flush_pending_ul(&pending_ul_entries);
                             return Err(e);
                         }
                         upload_failed += 1;
@@ -4308,7 +4879,13 @@ where
                         continue;
                     }
                 }
-                let out = run_rclone_cancellable(cmd, cancel)?;
+                let out = match run_rclone_cancellable(cmd, cancel) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        flush_pending_ul(&pending_ul_entries);
+                        return Err(e);
+                    }
+                };
                 if out.success {
                     // Exit 0 alone doesn't prove transfer (--immutable skips
                     // equal-size/mtime destinations). Post-verify remotely:
@@ -4326,7 +4903,7 @@ where
                             Ok(SingleRemoteState::Found {
                                 hash: None,
                                 size: remote_size,
-                            }) => remote_size == loc_meta.size,
+                            }) => remote_size == fresh_size,
                             _ => false,
                         };
                     if !verified {
@@ -4343,9 +4920,9 @@ where
                         profile_kind: "cloud".into(),
                         profile_id: profile.id.clone(),
                         rel_path: item.rel_path.clone(),
-                        size_bytes: loc_meta.size as i64,
+                        size_bytes: fresh_size as i64,
                         md5_hash: local_md5,
-                        mtime_unix: loc_meta.mtime_unix,
+                        mtime_unix: fresh_mtime,
                         state: "synced".into(),
                     });
                 } else {
@@ -4380,15 +4957,31 @@ where
                     let mut withheld_count = 0usize;
                     let mut sealed: Vec<ManifestEntry> = Vec::new();
                     for entry in pending_ul_entries.drain(..) {
-                        let dup = dup_set.contains(&entry.rel_path)
-                            || buckets
-                                .get(&entry.rel_path.to_lowercase())
-                                .copied()
-                                .unwrap_or(0)
-                                > 1;
-                        if dup {
+                        // Per-entry final evidence: the fresh listing must
+                        // still contain this exact rel (bucket == 1, no
+                        // duplicate), at the sealed size, and — when BOTH
+                        // sides carry an MD5 — with matching MD5. Absent,
+                        // replaced, or size/MD5-mismatched entries withhold
+                        // the seal instead of being blessed by the earlier
+                        // batch/single verification alone.
+                        let bucket = buckets
+                            .get(&entry.rel_path.to_lowercase())
+                            .copied()
+                            .unwrap_or(0);
+                        let dup = dup_set.contains(&entry.rel_path) || bucket > 1;
+                        let evidence_ok = match rmap.get(&entry.rel_path) {
+                            Some(rm) => {
+                                rm.size == entry.size_bytes.max(0) as u64
+                                    && match (&entry.md5_hash, &rm.md5) {
+                                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                        _ => true,
+                                    }
+                            }
+                            None => false,
+                        };
+                        if dup || bucket != 1 || !evidence_ok {
                             withheld_count += 1;
-                            if !post_upload_dup_paths.contains(&entry.rel_path) {
+                            if dup && !post_upload_dup_paths.contains(&entry.rel_path) {
                                 post_upload_dup_paths.push(entry.rel_path.clone());
                             }
                         } else {
@@ -4398,7 +4991,7 @@ where
                     if withheld_count > 0 {
                         upload_failed += withheld_count;
                         notes.push(format!(
-                            "{withheld_count} upload(s) withheld from the manifest: duplicate Drive copies appeared during the upload window"
+                            "{withheld_count} upload(s) withheld from the manifest: duplicate Drive copies appeared or final listing evidence was missing/mismatched during the upload window"
                         ));
                     }
                     if !sealed.is_empty() {
@@ -4425,6 +5018,7 @@ where
                 }
                 _ => {
                     if cancel.is_cancelled() {
+                        flush_pending_ul(&pending_ul_entries);
                         return Err(anyhow!("Sync cancelled."));
                     }
                     final_listing_failed = true;
@@ -4527,6 +5121,7 @@ where
         backfill_replaced_count: backfill_replaced,
         failed_count: total_failures,
         conflicts_count: report.conflicts.len(),
+        bytes_transferred: transferred_bytes.load(Ordering::Relaxed),
         skipped_tombstones: if restore_mode {
             0
         } else {
@@ -4633,5 +5228,98 @@ mod tests {
         let non_stats = r#"{"level":"notice","msg":"Config loaded"}"#;
         assert!(parse_rclone_stats_line(non_stats).is_none());
         assert!(parse_rclone_stats_line("plain stderr text").is_none());
+    }
+
+    #[test]
+    fn goconfig_default_seeding_and_header_rules() {
+        // Pre-section KV lands in the seeded DEFAULT section; [] also
+        // selects DEFAULT (both excluded from remote lists downstream).
+        let sections = parse_rclone_conf("shared = value\n[]\nother = 1\n[remote]\ntype = drive\n")
+            .expect("DEFAULT seeding parses");
+        assert_eq!(sections[0].name, "DEFAULT");
+        assert_eq!(
+            sections[0].kvs,
+            vec![("shared".to_string(), "value".to_string())]
+        );
+        assert_eq!(sections[1].name, "DEFAULT");
+        assert_eq!(
+            sections[1].kvs,
+            vec![("other".to_string(), "1".to_string())]
+        );
+        assert_eq!(sections[2].name, "remote");
+        // A '['-leading line without a terminating ']' is a KV line:
+        // with a delimiter it parses as one, without it hard-fails.
+        let kv = parse_rclone_conf("[notheader = value\n").expect("bracket KV parses");
+        assert_eq!(kv[0].kvs[0].0, "[notheader");
+        assert!(parse_rclone_conf("[notheader\n").is_err());
+    }
+
+    #[test]
+    fn goconfig_quoted_key_and_value_fidelity() {
+        // Triple-quoted key; delimiter searched AFTER the closing quote.
+        let (key, value) =
+            parse_kv_line(r#""""my key""" junk = v"#).expect("triple-quoted key parses");
+        assert_eq!(key, "my key");
+        assert_eq!(value, "v");
+        // Single-quoted key with junk before the delimiter.
+        let (key, value) = parse_kv_line(r#""key" trailing: value"#).expect("quoted key parses");
+        assert_eq!((key.as_str(), value.as_str()), ("key", "value"));
+        // Value quoting ends at the LAST quote; trailing chars ignored.
+        assert_eq!(decode_conf_value("`a`b`trailing").unwrap(), "a`b");
+        assert_eq!(
+            decode_conf_value(r#""""x"""y"""trailing"#).unwrap(),
+            r#"x"""y"#
+        );
+        assert!(decode_conf_value("`unterminated").is_err());
+        assert!(decode_conf_value(r#""""unterminated"#).is_err());
+    }
+
+    #[test]
+    fn effective_type_longest_prefix_and_var_expansion() {
+        let txt = "tdrive = drive\n[parent]\ntype = %(tdrive)s\n[parent.child]\nfoo = bar\n[parent.child.grand]\nfoo = baz\n";
+        let sections = parse_rclone_conf(txt).unwrap();
+        let defaults = conf_defaults_map(&sections);
+        let mut merged: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for s in sections {
+            if s.name != "DEFAULT" {
+                merged.entry(s.name).or_default().extend(s.kvs);
+            }
+        }
+        // grandchild inherits through TWO prefix hops from `parent`,
+        // whose type expands %(tdrive)s from DEFAULT.
+        assert_eq!(
+            effective_conf_value(&merged, &defaults, "parent.child.grand", "type").as_deref(),
+            Some("drive")
+        );
+        // Longest prefix wins over a shorter ancestor that also has the key.
+        let txt2 = "[a]\ntype = drive\n[a.b]\ntype = onedrive\n[a.b.c]\nx = 1\n";
+        let sections2 = parse_rclone_conf(txt2).unwrap();
+        let defaults2 = conf_defaults_map(&sections2);
+        let mut merged2: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for s in sections2 {
+            if s.name != "DEFAULT" {
+                merged2.entry(s.name).or_default().extend(s.kvs);
+            }
+        }
+        assert_eq!(
+            effective_conf_value(&merged2, &defaults2, "a.b.c", "type").as_deref(),
+            Some("onedrive")
+        );
+        // Cyclic references terminate (bounded expansion) instead of hanging.
+        let txt3 = "[r]\ntype = %(type)s\n";
+        let sections3 = parse_rclone_conf(txt3).unwrap();
+        let defaults3 = conf_defaults_map(&sections3);
+        let mut merged3: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for s in sections3 {
+            if s.name != "DEFAULT" {
+                merged3.entry(s.name).or_default().extend(s.kvs);
+            }
+        }
+        let expanded =
+            effective_conf_value(&merged3, &defaults3, "r", "type").expect("bounded expansion");
+        assert!(
+            expanded.contains("%("),
+            "self-reference stays unexpanded after the bound, got {expanded:?}"
+        );
     }
 }

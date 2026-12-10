@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -82,7 +82,7 @@ function cloudActionLabel(direction: string): string {
 
 export const CloudSyncView: React.FC = () => {
   const cloudProfiles = useSyncStore((s) => s.cloudProfiles);
-  const profilesLoadedFlag = useSyncStore((s) => s.profilesLoadedFlag);
+  const cloudLoadedFlag = useSyncStore((s) => s.cloudLoadedFlag);
   const tools = useSyncStore((s) => s.tools);
   const toolsError = useSyncStore((s) => s.toolsError);
   const toolsReady = useSyncStore((s) => s.toolsChecked || s.tools !== null);
@@ -102,6 +102,13 @@ export const CloudSyncView: React.FC = () => {
   const [busyMap, setBusyMap] = useState<Record<string, 'verify' | 'sync' | 'restore'>>({});
   const [savingProfile, setSavingProfile] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  // True once the user types a remote name themselves: the tools-arrival
+  // resync must never overwrite a manually typed value (even "gdrive",
+  // which is indistinguishable from the preselection by value alone).
+  const remoteTouchedRef = useRef(false);
+  // Editor instance token: distinguishes a replacement editor (incl.
+  // blank-id new profiles) opened mid-save from the one being saved.
+  const editorInstanceRef = useRef(0);
   const [verifyReports, setVerifyReports] = useState<Record<string, CloudVerifyReport>>({});
   const [reportSyncStamps, setReportSyncStamps] = useState<Record<string, string>>({});
 
@@ -112,7 +119,9 @@ export const CloudSyncView: React.FC = () => {
       let changed = false;
       const next = { ...prev };
       for (const id of Object.keys(prev)) {
-        if (busyMap[id] === 'verify') continue;
+        // Skip invalidation for ANY busy kind (verify/sync/restore): a
+        // stamp mismatch landing mid-sync deleted just-shown reports.
+        if (busyMap[id]) continue;
         const p = cloudProfiles.find((c) => c.id === id);
         if (!p || cloudVerifyStamp(p) !== reportSyncStamps[id]) {
           delete next[id];
@@ -124,6 +133,8 @@ export const CloudSyncView: React.FC = () => {
   }, [cloudProfiles, reportSyncStamps, busyMap]);
 
   const openEditor = (profile: CloudProfile) => {
+    editorInstanceRef.current += 1;
+    remoteTouchedRef.current = false;
     setEditing(profile);
     setStaleDaysText(String(profile.stale_after_days || 7));
   };
@@ -135,10 +146,11 @@ export const CloudSyncView: React.FC = () => {
     });
 
   // Resync the untouched new-profile remote preselection once tools land
-  // (or an account is connected while the editor is open).
+  // (or an account is connected while the editor is open). A manually
+  // typed remote name (remoteTouchedRef) is never overwritten.
   useEffect(() => {
     const first = tools?.rclone_remotes[0];
-    if (!first) return;
+    if (!first || remoteTouchedRef.current) return;
     setEditing((cur) =>
       cur && !cur.id && cur.remote_name === 'gdrive' && first !== 'gdrive'
         ? { ...cur, remote_name: first }
@@ -227,6 +239,7 @@ export const CloudSyncView: React.FC = () => {
       return;
     }
     setSavingProfile(true);
+    const editorInstanceAtSave = editorInstanceRef.current;
     try {
       const savedId = editing.id;
       await api.saveCloudProfile({
@@ -245,7 +258,11 @@ export const CloudSyncView: React.FC = () => {
         });
       }
       notifySuccess(`Saved cloud profile "${editing.name}".`);
-      setEditing(null);
+      // Close only if this editor instance is still current: a replacement
+      // editor opened mid-save (token changed) must not be discarded.
+      if (editorInstanceRef.current === editorInstanceAtSave) {
+        setEditing(null);
+      }
       await refreshProfiles();
     } catch (err) {
       notifyError(err, 'Failed to save profile');
@@ -288,7 +305,13 @@ export const CloudSyncView: React.FC = () => {
         const verifiedMsg = isPushOnly
           ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} to upload${dupSuffix}.${conflictSuffix}`
           : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} upload, ↓${rep.missing_on_local.length} download${dupSuffix}.${conflictSuffix}`;
-        if (rep.conflicts.length > 0) {
+        if (rep.remote_root_exists === false) {
+          // Missing remote root: the "up to date" counts are vacuous (a
+          // mistyped remote path) — flag it instead of a clean success.
+          notifyInfo(
+            `${verifiedMsg} Remote folder "${freshProfile.remote_name}:${freshProfile.remote_path}" does not exist on Drive yet (check the remote path); nothing can sync to it until it exists.`,
+          );
+        } else if (rep.conflicts.length > 0) {
           notifyInfo(verifiedMsg);
         } else {
           notifySuccess(verifiedMsg);
@@ -340,27 +363,74 @@ export const CloudSyncView: React.FC = () => {
         notifyError(
           `${summary} (${res.failed_count} failed, ${res.conflicts_count} conflict(s) skipped safely${dupNote}).`,
         );
+      } else if (res.remote_root_exists === false) {
+        // Missing remote root with nothing transferred: surface the
+        // backend notes instead of a clean "Synced" success.
+        const notesSuffix = res.notes.length > 0 ? ` ${res.notes.join(' ')}` : '';
+        notifyError(
+          `${summary} — remote folder does not exist on Drive yet (check the remote path in this profile).${notesSuffix}`,
+        );
       } else if (dupSkipped > 0) {
         notifyInfo(`${summary} (${dupSkipped} duplicate${dupSkipped === 1 ? '' : 's'} already on Drive at another path — skipped).`);
       } else {
         notifySuccess(`${summary}.`);
       }
-      if (res.conflicts_count === 0) {
+      let refreshed = await refreshProfiles();
+      if (!refreshed) refreshed = await refreshProfiles();
+      if (res.failed_count > 0 || res.conflicts_count === 0) {
+        // Failed transfers leave preserved rows stale; a conflict-free
+        // clean sync resolves every row. Either way the report is dropped.
         setVerifyReports((prev) => {
           const next = { ...prev };
           delete next[profile.id];
           return next;
         });
-      }
-      await refreshProfiles();
-      if (res.conflicts_count > 0) {
-        // Conflicts were skipped safely, so the report rows are still the
-        // actionable list: keep the report, restamped from the refreshed
-        // profile so the invalidation effect retains it (DriveBackupView
-        // pattern). Deleting it forced a full rescan to recover them.
-        const fresh = useSyncStore
-          .getState()
-          .cloudProfiles.find((c) => c.id === profile.id);
+        setReportSyncStamps((prev) => {
+          const next = { ...prev };
+          delete next[profile.id];
+          return next;
+        });
+      } else {
+        // Conflicts were skipped safely (failed==0), so the report rows are
+        // still the actionable list: PRUNE the categories this sync
+        // resolved (mode-aware) and keep conflicts/duplicates. Pruned
+        // counts fold into up_to_date. Restamp from the LANDED refresh
+        // return value (retry above on null) — never getState() alone,
+        // whose superseded snapshot self-invalidated the report.
+        setVerifyReports((prev) => {
+          const rep = prev[profile.id];
+          if (!rep) return prev;
+          let resolved = 0;
+          let missingOnRemote = rep.missing_on_remote;
+          let missingOnLocal = rep.missing_on_local;
+          let tombstonedLocal = rep.tombstoned_local;
+          let backfillUpdates = rep.backfill_updates;
+          if (restoreMode) {
+            resolved += missingOnLocal.length + tombstonedLocal.length;
+            missingOnLocal = [];
+            tombstonedLocal = [];
+          } else {
+            resolved += missingOnRemote.length + backfillUpdates.length;
+            missingOnRemote = [];
+            backfillUpdates = [];
+            if (!isPushOnly) {
+              resolved += missingOnLocal.length;
+              missingOnLocal = [];
+            }
+          }
+          return {
+            ...prev,
+            [profile.id]: {
+              ...rep,
+              missing_on_remote: missingOnRemote,
+              missing_on_local: missingOnLocal,
+              tombstoned_local: tombstonedLocal,
+              backfill_updates: backfillUpdates,
+              up_to_date_count: rep.up_to_date_count + resolved,
+            },
+          };
+        });
+        const fresh = refreshed?.cloudProfiles.find((c) => c.id === profile.id);
         if (fresh) {
           setReportSyncStamps((prev) => ({
             ...prev,
@@ -427,7 +497,7 @@ export const CloudSyncView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
-              disabled={!toolsReady}
+              disabled={!toolsReady || savingProfile}
               title={!toolsReady ? 'Waiting for connection check…' : undefined}
               onClick={openNewProfile}
             >
@@ -457,7 +527,13 @@ export const CloudSyncView: React.FC = () => {
             </Badge>
             <Badge
               tone={
-                !toolsReady ? 'muted' : toolsError || tools?.remotes_error ? 'warn' : tools?.rclone_config_exists ? 'ok' : 'warn'
+                !toolsReady
+                  ? 'muted'
+                  : toolsError || tools?.remotes_error
+                    ? 'warn'
+                    : (tools?.rclone_remotes.length ?? 0) > 0
+                      ? 'ok'
+                      : 'warn'
               }
             >
               {!toolsReady
@@ -466,8 +542,8 @@ export const CloudSyncView: React.FC = () => {
                   ? 'Check failed'
                   : tools?.remotes_error
                     ? `Accounts check failed (${tools.remotes_error})`
-                    : tools?.rclone_config_exists
-                      ? `Accounts: ${tools.rclone_remotes.join(', ') || 'Connected'}`
+                    : (tools?.rclone_remotes.length ?? 0) > 0
+                      ? `Accounts: ${(tools?.rclone_remotes ?? []).join(', ')}`
                       : 'No cloud account connected yet'}
             </Badge>
             <Badge>Never Deletes · Duplicate Protection</Badge>
@@ -641,7 +717,10 @@ export const CloudSyncView: React.FC = () => {
                 <input
                   className="text-input mono"
                   value={editing.remote_name}
-                  onChange={(e) => setEditing({ ...editing, remote_name: e.target.value })}
+                  onChange={(e) => {
+                    remoteTouchedRef.current = true;
+                    setEditing({ ...editing, remote_name: e.target.value });
+                  }}
                 />
               </div>
               <div className="settings-field" style={{ marginBottom: 0 }}>
@@ -765,7 +844,7 @@ export const CloudSyncView: React.FC = () => {
       {/* Profile List & Freshness */}
       <SectionTitle>Google Drive Backup Folders</SectionTitle>
       {cloudProfiles.length === 0 ? (
-        !profilesLoadedFlag ? (
+        !cloudLoadedFlag ? (
           <EmptyState
             icon={<CloudUpload size={28} strokeWidth={1.4} />}
             title="Loading backup folders…"
@@ -785,7 +864,7 @@ export const CloudSyncView: React.FC = () => {
               <button
                 type="button"
                 className="button button-primary"
-                disabled={!toolsReady}
+                disabled={!toolsReady || savingProfile}
                 title={!toolsReady ? 'Waiting for connection check…' : undefined}
                 onClick={openNewProfile}
               >
@@ -888,7 +967,7 @@ export const CloudSyncView: React.FC = () => {
                     <button
                       type="button"
                       className="button button-quiet"
-                      disabled={isBusy}
+                      disabled={isBusy || savingProfile}
                       onClick={() => openEditor(p)}
                     >
                       Edit
@@ -1006,8 +1085,11 @@ export const CloudSyncView: React.FC = () => {
                         </table>
                         {reportRows.length > 150 && (
                           <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-                            Showing 150 of {reportRows.length.toLocaleString()} difference(s) —{' '}
-                            {reportRows.length - 150} more not shown. Run Sync Differences to apply them.
+                            Showing first 150 of {reportRows.length.toLocaleString()} difference(s) —{' '}
+                            {reportRows.length - 150} more not listed here.{' '}
+                            {isPushOnly
+                              ? 'Use Upload Now — it processes all differences, not just the listed rows.'
+                              : 'Use Sync Differences — it processes all differences, not just the listed rows.'}
                           </div>
                         )}
                       </div>

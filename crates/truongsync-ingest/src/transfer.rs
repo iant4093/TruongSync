@@ -16,8 +16,8 @@ use truongsync_db::models::{is_mac_metadata_path, normalize_rel_path, AppSetting
 use walkdir::WalkDir;
 
 use crate::coolpix_raw::{
-    convert_coolpix_raw_to_dng_writer, coolpix_dng_filename, find_companion_jpg,
-    probe_coolpix_raw_file,
+    convert_coolpix_raw_to_dng_writer, coolpix_dng_filename, find_companion_jpg_cached,
+    find_companion_jpg_cancellable, probe_coolpix_raw_file, CompanionListingCache,
 };
 use crate::template::{resolve_destination_dir, resolve_shoot_root_dir, TemplateContext};
 use crate::volumes::{disk_free_bytes, is_filesystem_readonly};
@@ -156,15 +156,48 @@ pub struct TransferProgress {
     pub current_file: String,
 }
 
+/// Normalized media extension for `path`: trailing dots/spaces are
+/// trimmed from the FILENAME first (DOS semantics: "IMG.JPG." /
+/// "IMG.JPG " still carry a JPG extension — `Path::extension` alone
+/// yields "" / "JPG "), then the extension itself is trimmed and
+/// lowercased. Empty normalized extensions yield None.
+fn media_extension(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    let trimmed_name = name.trim_end_matches(['.', ' ']);
+    let ext = Path::new(trimmed_name).extension()?.to_string_lossy();
+    let ext = ext
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .trim_end()
+        .to_ascii_lowercase();
+    if ext.is_empty() {
+        None
+    } else {
+        Some(ext)
+    }
+}
+
+/// Settings-side extension normalization, mirroring `media_extension`:
+/// trim, strip leading dots, trim trailing dots/spaces; empty = no match.
+fn normalize_settings_extension(entry: &str) -> String {
+    entry
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .trim_end()
+        .to_ascii_lowercase()
+}
+
 pub fn classify_extension(path: &Path, settings: &AppSettings) -> Option<MediaKind> {
-    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
-    // Settings entries may be hand-edited with leading dots/whitespace (" .CR3"):
-    // normalize before comparing so they cannot silently exclude whole types.
+    let ext = media_extension(path)?;
+    // Settings entries may be hand-edited with leading dots/whitespace
+    // (" .CR3") or trailing dots ("cr3."): normalize before comparing
+    // so they cannot silently exclude whole types.
     let list_contains = |list: &[String]| {
         list.iter().any(|e| {
-            e.trim()
-                .trim_start_matches('.')
-                .eq_ignore_ascii_case(ext.as_str())
+            let n = normalize_settings_extension(e);
+            !n.is_empty() && n.eq_ignore_ascii_case(ext.as_str())
         })
     };
     // Always check video extensions FIRST so misconfigured settings can never classify a video as a photo.
@@ -531,19 +564,27 @@ pub fn scan_media_source_cancellable(
                     // `.raw` counts as media even when "raw" is absent from
                     // configured extensions (Coolpix probe path), and a
                     // link whose TARGET is media/dir also warns.
-                    let ext_is_raw = entry
-                        .path()
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("raw"));
+                    let ext_is_raw = media_extension(entry.path()).as_deref() == Some("raw");
                     let target_is_media = std::fs::read_link(entry.path())
                         .map(|t| {
                             classify_extension(&t, settings).is_some()
-                                || t.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"))
+                                || media_extension(&t).as_deref() == Some("raw")
+                        })
+                        .unwrap_or(false);
+                    // Chained symlinks (link -> link -> media): the one-hop
+                    // read_link target is itself a non-media link name, so
+                    // also classify the canonicalized ultimate target.
+                    let canonical_is_media = std::fs::canonicalize(entry.path())
+                        .map(|c| {
+                            classify_extension(&c, settings).is_some()
+                                || media_extension(&c).as_deref() == Some("raw")
+                                || c.is_dir()
                         })
                         .unwrap_or(false);
                     let is_media_link = classify_extension(entry.path(), settings).is_some()
                         || ext_is_raw
                         || target_is_media
+                        || canonical_is_media
                         || entry.path().is_dir();
                     if is_media_link {
                         symlink_warnings.push(format!(
@@ -567,7 +608,7 @@ pub fn scan_media_source_cancellable(
                     continue;
                 }
                 if let Some(kind) = classify_extension(p, settings) {
-                    let is_raw_ext = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
+                    let is_raw_ext = media_extension(p).as_deref() == Some("raw");
                     candidate_paths.push((
                         p.to_path_buf(),
                         kind,
@@ -575,7 +616,7 @@ pub fn scan_media_source_cancellable(
                         is_raw_ext,
                         false,
                     ));
-                } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw")) {
+                } else if media_extension(p).as_deref() == Some("raw") {
                     // Probe `.RAW` files for the verified Coolpix S9300 footer signature even when
                     // `"raw"` is not in `settings.raw_extensions` (unrelated `.raw` files are ignored).
                     candidate_paths.push((
@@ -596,6 +637,10 @@ pub fn scan_media_source_cancellable(
 
     // Count top-level skipped macOS metadata files inside scanned directories for display transparency
     let unreadable: Mutex<Vec<String>> = Mutex::new(walk_errors);
+    // Per-parent companion listing cache shared across scan workers: a
+    // folder of RAWs lists its directory once, not once per RAW.
+    let companion_cache: Arc<CompanionListingCache> =
+        Arc::new(CompanionListingCache::new(HashMap::new()));
     let scanned: Vec<ScannedMediaFile> = candidate_paths
         .par_iter()
         .map_init(
@@ -644,7 +689,7 @@ pub fn scan_media_source_cancellable(
                 let is_coolpix_raw = coolpix_info.is_some();
                 let estimated_dng_bytes = coolpix_info.map(|c| c.estimated_dng_size());
                 let companion_jpg = if is_coolpix_raw {
-                    find_companion_jpg(path)
+                    find_companion_jpg_cached(path, &companion_cache, cancel)
                 } else {
                     None
                 };
@@ -799,7 +844,7 @@ pub fn run_preflight_checks(
     dest_root: &Path,
     is_move: bool,
 ) -> PreflightReport {
-    run_preflight_checks_inner(scan, dest_root, is_move, None, true)
+    run_preflight_checks_inner(scan, dest_root, is_move, None, true, None)
 }
 
 /// Preflight with the writable-probe file: the standalone preview command must
@@ -809,7 +854,7 @@ pub fn run_preflight_checks_no_probe(
     dest_root: &Path,
     is_move: bool,
 ) -> PreflightReport {
-    run_preflight_checks_inner(scan, dest_root, is_move, None, false)
+    run_preflight_checks_inner(scan, dest_root, is_move, None, false, None)
 }
 
 /// Plan-based preflight: required space comes from the actual import plan
@@ -822,7 +867,23 @@ pub fn run_preflight_checks_for_plan(
 ) -> PreflightReport {
     // Plan-based: writability probes and required space derive from the
     // PLAN (selected items only), not the whole scan.
-    run_preflight_checks_inner(scan, dest_root, is_move, Some(plan), true)
+    let cancel = CancellationToken::new();
+    run_preflight_checks_for_plan_cancellable(scan, plan, dest_root, is_move, &cancel)
+}
+
+/// Cancellable plan-based preflight: the REAL run token drives the
+/// space-accounting hashes and is checked before/inside the writability
+/// probes and accounting loops. Cancellation surfaces as an
+/// "Import cancelled." blocker with `space_ok == false` (this API
+/// returns a report, not a Result).
+pub fn run_preflight_checks_for_plan_cancellable(
+    scan: &CardScanResult,
+    plan: &[ImportPlanItem],
+    dest_root: &Path,
+    is_move: bool,
+    cancel: &CancellationToken,
+) -> PreflightReport {
+    run_preflight_checks_inner(scan, dest_root, is_move, Some(plan), true, Some(cancel))
 }
 
 fn run_preflight_checks_inner(
@@ -831,7 +892,9 @@ fn run_preflight_checks_inner(
     is_move: bool,
     plan: Option<&[ImportPlanItem]>,
     probe_writable: bool,
+    cancel: Option<&CancellationToken>,
 ) -> PreflightReport {
+    let mut cancelled = false;
     let source = Path::new(&scan.source_root);
     let source_readable = source.exists() && std::fs::read_dir(source).is_ok();
     let source_writable = if !source_readable {
@@ -869,7 +932,10 @@ fn run_preflight_checks_inner(
                 }
             }
         }
-        if parents.is_empty() {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            cancelled = true;
+            false
+        } else if parents.is_empty() {
             check_source_writable_for_move(source)
         } else {
             parents
@@ -891,10 +957,14 @@ fn run_preflight_checks_inner(
             // (resume/re-import must not false-block). Coolpix conversion
             // items stay counted (their DNG is produced, not copied).
             // Any hash error counts the item in full (conservative).
-            let token = CancellationToken::new();
+            let token = cancel.cloned().unwrap_or_default();
             let mut buf = vec![0u8; 1024 * 1024];
             let mut total: u64 = 0;
             for i in items {
+                if token.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 let already_there = !i.convert_coolpix_to_dng && {
                     let dst = Path::new(&i.dest_path);
                     match std::fs::metadata(dst) {
@@ -945,6 +1015,9 @@ fn run_preflight_checks_inner(
     let mut warnings = Vec::new();
     let mut blockers = Vec::new();
 
+    if cancelled {
+        blockers.push("Import cancelled.".into());
+    }
     if !source_readable {
         blockers.push("Source folder or SD card is not readable.".into());
     }
@@ -963,7 +1036,7 @@ fn run_preflight_checks_inner(
         );
     }
 
-    let (dest_free_bytes, space_ok) = match dest_free_res {
+    let (dest_free_bytes, mut space_ok) = match dest_free_res {
         Some(Ok(free)) => {
             if free < required_bytes {
                 blockers.push(format!(
@@ -993,6 +1066,9 @@ fn run_preflight_checks_inner(
             (None, false)
         }
     };
+    if cancelled {
+        space_ok = false;
+    }
 
     if !scan.zero_byte_files.is_empty() {
         warnings.push(format!(
@@ -1083,6 +1159,24 @@ fn normalized_abs_components(p: &Path) -> Vec<String> {
             p.parent().map(|par| par.join(&target)).unwrap_or(target)
         }
     }
+    /// Lexically resolves `.`/`..` segments (pop the previous Normal
+    /// component, clamped at root/prefix) so a followed dangling target
+    /// like `../outside` anchors at its real parent instead of breaking
+    /// the tail walk on a `..`-ending path (`file_name()` is None there).
+    fn lexical_resolve(p: &Path) -> PathBuf {
+        use std::path::Component;
+        let mut out = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
     let mut lex = PathBuf::new();
     for comp in abs.components() {
         match comp {
@@ -1098,7 +1192,7 @@ fn normalized_abs_components(p: &Path) -> Vec<String> {
                     if !md.file_type().is_symlink() || !visited.insert(lex.clone()) {
                         break;
                     }
-                    lex = follow_link(&lex);
+                    lex = lexical_resolve(&follow_link(&lex));
                     hops += 1;
                 }
                 if lex.exists() {
@@ -1114,12 +1208,24 @@ fn normalized_abs_components(p: &Path) -> Vec<String> {
     let resolved = match std::fs::canonicalize(&lex) {
         Ok(c) => c,
         Err(_) => {
+            // Walk up to the deepest existing ancestor, FOLLOWING dangling
+            // symlinks (their targets anchor the tail) and lexically
+            // resolving `..` in followed targets — a target like
+            // `../outside` otherwise ends the walk at a `..`-suffixed path
+            // (`file_name()` None) and the raw lex path mis-resolves,
+            // admitting a destination that is inside the source tree.
+            // The existing ancestor is canonicalized and the collected
+            // tail appended (no "found" gate: the lexically resolved
+            // ancestor is the base even when nothing exists).
             let mut tail: Vec<std::ffi::OsString> = Vec::new();
             let mut cur = lex.clone();
-            let mut found = false;
             let mut hops = 0;
             let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-            while !cur.exists() {
+            loop {
+                cur = lexical_resolve(&cur);
+                if cur.exists() {
+                    break;
+                }
                 // Dangling symlink at the current tail position: follow it
                 // (its target anchors the tail) instead of ascending past
                 // it to an unrelated ancestor.
@@ -1133,28 +1239,26 @@ fn normalized_abs_components(p: &Path) -> Vec<String> {
                     hops += 1;
                     continue;
                 }
-                let Some(name) = cur.file_name() else { break };
-                tail.push(name.to_os_string());
+                let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+                    break;
+                };
+                tail.push(name);
                 match cur.parent() {
                     Some(parent) if parent != cur && !parent.as_os_str().is_empty() => {
                         cur = parent.to_path_buf();
                     }
                     _ => break,
                 }
-                if cur.exists() {
-                    found = true;
-                    break;
-                }
             }
-            if found {
-                let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
-                for seg in tail.into_iter().rev() {
-                    base.push(seg);
-                }
-                base
+            let mut base = if cur.exists() {
+                std::fs::canonicalize(&cur).unwrap_or_else(|_| lexical_resolve(&cur))
             } else {
-                lex
+                lexical_resolve(&cur)
+            };
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
             }
+            base
         }
     };
     // Strip Windows verbatim prefix for stable comparison.
@@ -1385,6 +1489,45 @@ pub fn build_import_plan_with_options_and_map(
     convert_coolpix_to_dng: bool,
     geotagged_md5_post_to_pre: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<Vec<ImportPlanItem>> {
+    let cancel = CancellationToken::new();
+    build_import_plan_with_options_and_map_cancellable(
+        scan,
+        dest_root,
+        template,
+        date_format,
+        raw_folder,
+        jpeg_folder,
+        video_folder,
+        assignments,
+        convert_coolpix_to_dng,
+        geotagged_md5_post_to_pre,
+        &cancel,
+    )
+}
+
+/// Cancellable variant of [`build_import_plan_with_options_and_map`]:
+/// the REAL run token drives every seeding hash and is checked between
+/// scan files, seeding entries, and seeding items (Coolpix seeding
+/// conversions run between checks — the converter itself takes no
+/// token). Cancellation returns `Err("Import cancelled.")` instead of
+/// grinding through a large card's plan build.
+#[allow(clippy::too_many_arguments)]
+pub fn build_import_plan_with_options_and_map_cancellable(
+    scan: &CardScanResult,
+    dest_root: &Path,
+    template: &str,
+    date_format: &str,
+    raw_folder: &str,
+    jpeg_folder: &str,
+    video_folder: &str,
+    assignments: &[ShootAssignment],
+    convert_coolpix_to_dng: bool,
+    geotagged_md5_post_to_pre: Option<&std::collections::HashMap<String, String>>,
+    cancel: &CancellationToken,
+) -> Result<Vec<ImportPlanItem>> {
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Import cancelled."));
+    }
     let dest_trimmed = dest_root.to_string_lossy().trim().to_string();
     if dest_trimmed.is_empty() {
         return Err(anyhow!("Destination library root folder cannot be empty."));
@@ -1500,6 +1643,9 @@ pub fn build_import_plan_with_options_and_map(
     let first_scan_date = scan.date_groups.first().map(|g| g.date.as_str());
     let mut items = Vec::with_capacity(scan.files.len());
     for f in &scan.files {
+        if cancel.is_cancelled() {
+            return Err(anyhow!("Import cancelled."));
+        }
         let assignment = assignments
             .iter()
             .find(|a| a.dates.is_empty() || a.dates.iter().any(|d| d.trim() == f.captured_date));
@@ -1668,27 +1814,35 @@ pub fn build_import_plan_with_options_and_map(
                         .unwrap_or_default(),
                 )
             }
-            // Suffix n at which `entry_name` belongs to planned (stem, ext)'s
-            // family: 0 = canonical, n≥1 = `stem_n`, capped variants where the
-            // entry stem is a truncating prefix of a near-255-byte planned stem.
-            fn family_suffix(entry_name: &str, stem: &str, ext: &str) -> Option<usize> {
-                let (estem, eext) = split_stem_ext(entry_name);
-                if !eext.eq_ignore_ascii_case(ext) {
+            // Suffix n at which a directory entry belongs to planned
+            // (stem, ext)'s family: 0 = canonical, n≥1 = `stem_n`, capped
+            // variants where the entry stem is a truncating prefix of the
+            // planned stem. All comparisons are FOLDED (NFC + platform
+            // case fold, mirroring the executor's candidate enumeration)
+            // on precomputed folded splits — no length gate on the capped
+            // prefix (hash identity downstream gates false positives).
+            fn family_suffix(
+                estem_f: &str,
+                eext_f: &str,
+                stem_f: &str,
+                ext_f: &str,
+            ) -> Option<usize> {
+                if eext_f != ext_f {
                     return None;
                 }
-                if estem == stem {
+                if estem_f == stem_f {
                     return Some(0);
                 }
-                let us = estem.rfind('_')?;
-                let digits = &estem[us + 1..];
+                let us = estem_f.rfind('_')?;
+                let digits = &estem_f[us + 1..];
                 if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                let base = &estem[..us];
-                if base == stem {
+                let base_f = &estem_f[..us];
+                if base_f == stem_f {
                     return digits.parse().ok();
                 }
-                if stem.len() >= 250 && base.len() < stem.len() && stem.starts_with(base) {
+                if !base_f.is_empty() && stem_f.len() > base_f.len() && stem_f.starts_with(base_f) {
                     return digits.parse().ok();
                 }
                 None
@@ -1704,8 +1858,25 @@ pub fn build_import_plan_with_options_and_map(
                     }
                 }
             }
+            // Precompute folded (stem, ext) per planned item once — the
+            // seeding loop must not re-split/re-fold per entry × item.
+            let item_families: Vec<(String, String)> = items
+                .iter()
+                .map(|item| {
+                    let dest_name = Path::new(&item.dest_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let (stem, ext) = split_stem_ext(&dest_name);
+                    (fold_component(&stem), fold_component(&ext))
+                })
+                .collect();
+            // Per-item source hash caches (lazily populated): regular-file
+            // seeding must not re-hash the source for every directory entry.
+            let mut src_blake_cache: HashMap<usize, Option<blake3::Hash>> = HashMap::new();
+            let mut src_md5_cache: HashMap<usize, Option<String>> = HashMap::new();
             let mut hash_buf = vec![0u8; 256 * 1024];
-            let hash_token = tokio_util::sync::CancellationToken::new();
+            let hash_token = cancel.clone();
             // Fresh-conversion digests per Coolpix source: (blake3, md5hex, bytes)
             let mut fresh_cache: HashMap<String, Option<(blake3::Hash, String, u64)>> =
                 HashMap::new();
@@ -1715,19 +1886,28 @@ pub fn build_import_plan_with_options_and_map(
                 };
                 if let Ok(rd) = std::fs::read_dir(dir) {
                     for entry in rd.flatten() {
+                        if cancel.is_cancelled() {
+                            return Err(anyhow!("Import cancelled."));
+                        }
                         let entry_path = entry.path();
                         let entry_name = entry.file_name().to_string_lossy().into_owned();
                         let key = dest_key(&entry_path.to_string_lossy());
                         let entry_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
                         let mut identical_owner: Option<String> = None;
+                        // Folded entry split once per entry; per-entry
+                        // destination hashes computed lazily at most once.
+                        let (entry_stem, entry_ext) = split_stem_ext(&entry_name);
+                        let entry_stem_f = fold_component(&entry_stem);
+                        let entry_ext_f = fold_component(&entry_ext);
+                        let mut entry_blake: Option<Option<blake3::Hash>> = None;
+                        let mut entry_md5: Option<Option<String>> = None;
                         for &i in dir_items {
+                            if cancel.is_cancelled() {
+                                return Err(anyhow!("Import cancelled."));
+                            }
                             let item = &items[i];
-                            let dest_name = Path::new(&item.dest_path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            let (stem, ext) = split_stem_ext(&dest_name);
-                            if family_suffix(&entry_name, &stem, &ext).is_none() {
+                            let (stem_f, ext_f) = &item_families[i];
+                            if family_suffix(&entry_stem_f, &entry_ext_f, stem_f, ext_f).is_none() {
                                 continue;
                             }
                             let identical = if item.convert_coolpix_to_dng {
@@ -1767,46 +1947,67 @@ pub fn build_import_plan_with_options_and_map(
                                 match fresh {
                                     Some((fresh_blake, fresh_md5, fresh_bytes)) => {
                                         if entry_len == *fresh_bytes {
-                                            let dst_hash = hash_file_blake3(
-                                                &entry_path,
-                                                &hash_token,
-                                                false,
-                                                &mut hash_buf,
-                                            )
-                                            .ok()
-                                            .flatten();
-                                            if dst_hash.as_ref() == Some(fresh_blake) {
+                                            if entry_blake.is_none() {
+                                                entry_blake = Some(
+                                                    hash_file_blake3(
+                                                        &entry_path,
+                                                        &hash_token,
+                                                        false,
+                                                        &mut hash_buf,
+                                                    )
+                                                    .ok()
+                                                    .flatten(),
+                                                );
+                                            }
+                                            let dst_hash = entry_blake.as_ref().unwrap();
+                                            if dst_hash.is_some_and(|h| h == *fresh_blake) {
                                                 true
                                             } else if let Some(map) = geotagged_md5_post_to_pre {
                                                 // Geotagged landing: entry MD5 is a post-tag
                                                 // key whose pre-tag MD5 must equal the MD5 of
                                                 // the freshly converted (pre-tag) DNG. Tagging
                                                 // may resize, so no length gate on this branch.
-                                                match compute_file_md5_with_buf(
-                                                    &entry_path,
-                                                    &mut hash_buf,
-                                                ) {
-                                                    Ok(post) => map
+                                                if entry_md5.is_none() {
+                                                    entry_md5 = Some(
+                                                        md5_file_hex(
+                                                            &entry_path,
+                                                            cancel,
+                                                            &mut hash_buf,
+                                                        )
+                                                        .ok()
+                                                        .flatten(),
+                                                    );
+                                                }
+                                                match entry_md5.as_ref().unwrap() {
+                                                    Some(post) => map
                                                         .get(&post.to_ascii_lowercase())
                                                         .is_some_and(|v| {
                                                             v.eq_ignore_ascii_case(fresh_md5)
                                                         }),
-                                                    Err(_) => false,
+                                                    None => false,
                                                 }
                                             } else {
                                                 false
                                             }
                                         } else if let Some(map) = geotagged_md5_post_to_pre {
-                                            match compute_file_md5_with_buf(
-                                                &entry_path,
-                                                &mut hash_buf,
-                                            ) {
-                                                Ok(post) => {
+                                            if entry_md5.is_none() {
+                                                entry_md5 = Some(
+                                                    md5_file_hex(
+                                                        &entry_path,
+                                                        cancel,
+                                                        &mut hash_buf,
+                                                    )
+                                                    .ok()
+                                                    .flatten(),
+                                                );
+                                            }
+                                            match entry_md5.as_ref().unwrap() {
+                                                Some(post) => {
                                                     map.get(&post.to_ascii_lowercase()).is_some_and(
                                                         |v| v.eq_ignore_ascii_case(fresh_md5),
                                                     )
                                                 }
-                                                Err(_) => false,
+                                                None => false,
                                             }
                                         } else {
                                             false
@@ -1815,27 +2016,73 @@ pub fn build_import_plan_with_options_and_map(
                                     None => false,
                                 }
                             } else {
-                                if entry_len != item.size_bytes {
-                                    false
-                                } else {
-                                    let src_hash = hash_file_blake3(
-                                        Path::new(&item.source_path),
-                                        &hash_token,
-                                        false,
-                                        &mut hash_buf,
-                                    )
-                                    .ok()
-                                    .flatten();
-                                    let dst_hash = hash_file_blake3(
-                                        &entry_path,
-                                        &hash_token,
-                                        false,
-                                        &mut hash_buf,
-                                    )
-                                    .ok()
-                                    .flatten();
-                                    src_hash.is_some() && src_hash == dst_hash
+                                // Regular-file seeding mirrors the executor:
+                                // blake identity (length-gated), then the
+                                // geotagged MD5 map (NO length gate — tagging
+                                // may resize). Source hashes are cached per
+                                // item; entry hashes once per entry.
+                                let mut identical_regular = false;
+                                if entry_len == item.size_bytes {
+                                    if entry_blake.is_none() {
+                                        entry_blake = Some(
+                                            hash_file_blake3(
+                                                &entry_path,
+                                                &hash_token,
+                                                false,
+                                                &mut hash_buf,
+                                            )
+                                            .ok()
+                                            .flatten(),
+                                        );
+                                    }
+                                    let src_hash = src_blake_cache.entry(i).or_insert_with(|| {
+                                        hash_file_blake3(
+                                            Path::new(&item.source_path),
+                                            &hash_token,
+                                            false,
+                                            &mut hash_buf,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                    });
+                                    identical_regular = src_hash.is_some()
+                                        && src_hash == entry_blake.as_ref().unwrap();
                                 }
+                                if !identical_regular {
+                                    if let Some(map) = geotagged_md5_post_to_pre {
+                                        let src_md5_cached =
+                                            src_md5_cache.entry(i).or_insert_with(|| {
+                                                md5_file_hex(
+                                                    Path::new(&item.source_path),
+                                                    cancel,
+                                                    &mut hash_buf,
+                                                )
+                                                .ok()
+                                                .flatten()
+                                            });
+                                        if let Some(src_md5_str) = src_md5_cached {
+                                            if entry_md5.is_none() {
+                                                entry_md5 = Some(
+                                                    md5_file_hex(
+                                                        &entry_path,
+                                                        cancel,
+                                                        &mut hash_buf,
+                                                    )
+                                                    .ok()
+                                                    .flatten(),
+                                                );
+                                            }
+                                            if let Some(cand_md5) = entry_md5.as_ref().unwrap() {
+                                                identical_regular = map
+                                                    .get(&cand_md5.to_ascii_lowercase())
+                                                    .is_some_and(|pre| {
+                                                        pre.eq_ignore_ascii_case(src_md5_str)
+                                                    });
+                                            }
+                                        }
+                                    }
+                                }
+                                identical_regular
                             };
                             if identical {
                                 identical_owner = Some(item_group[i].clone());
@@ -1916,6 +2163,9 @@ pub fn build_import_plan_with_options_and_map(
             }
         }
     }
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Import cancelled."));
+    }
     Ok(items)
 }
 
@@ -1955,30 +2205,65 @@ fn unlink_still_valid(
 /// Hash-bound unlink validation: len/mtime (above) AND blake3 anchors —
 /// either side rewritten in the outcome→drain window (even same-size,
 /// mtime-preserved) keeps the source. Hash errors (unreadable/locked)
-/// fail closed. A None anchor skips that side's hash (legacy paths).
+/// fail closed, and a None anchor FAILS CLOSED too (same-file producers
+/// now hash their anchors; no legacy unanchored drain remains).
+///
+/// Tri-state: `Some(true)` still valid, `Some(false)` changed/invalid,
+/// `None` cancelled (callers credit the destination and keep the source
+/// instead of misreporting a verification failure).
+///
+/// Ordering (loop until a stable epoch): the DESTINATION is hashed
+/// first and the source stat+hash runs LAST, immediately before the
+/// caller removes it — a source rewrite during the long destination
+/// hash is then caught. The source stat is re-read after its hash; if
+/// it moved during hashing the epoch retries (bounded, then fail closed).
 fn unlink_still_valid_hashed(
     src: &Path,
     dst: &Path,
     snap: &UnlinkSnap,
     cancel: &CancellationToken,
     buf: &mut [u8],
-) -> bool {
-    if !unlink_still_valid(src, dst, snap.src_len, snap.src_mtime, snap.dst_len) {
-        return false;
-    }
-    if let Some(expected) = &snap.src_hash {
-        match hash_file_blake3(src, cancel, false, buf) {
-            Ok(Some(h)) if h == *expected => {}
-            _ => return false,
+) -> Option<bool> {
+    let (Some(src_expected), Some(dst_expected)) = (&snap.src_hash, &snap.dst_hash) else {
+        return Some(false);
+    };
+    for _epoch in 0..3 {
+        if !unlink_still_valid(src, dst, snap.src_len, snap.src_mtime, snap.dst_len) {
+            return Some(false);
         }
-    }
-    if let Some(expected) = &snap.dst_hash {
+        // Destination hash first.
         match hash_file_blake3(dst, cancel, false, buf) {
-            Ok(Some(h)) if h == *expected => {}
-            _ => return false,
+            Ok(Some(h)) if h == *dst_expected => {}
+            Ok(Some(_)) => return Some(false),
+            Ok(None) => return None,
+            Err(_) => return Some(false),
         }
+        // Source stat + hash LAST (stable across the hash itself).
+        let pre = std::fs::metadata(src).ok();
+        let (pre_len, pre_mtime) = match &pre {
+            Some(m) => (Some(m.len()), m.modified().ok()),
+            None => (None, None),
+        };
+        if pre_len != Some(snap.src_len) || pre_mtime != snap.src_mtime {
+            return Some(false);
+        }
+        match hash_file_blake3(src, cancel, false, buf) {
+            Ok(Some(h)) if h == *src_expected => {}
+            Ok(Some(_)) => return Some(false),
+            Ok(None) => return None,
+            Err(_) => return Some(false),
+        }
+        let post_ok = std::fs::metadata(src).is_ok_and(|m| {
+            m.is_file() && m.len() == snap.src_len && m.modified().ok() == snap.src_mtime
+        });
+        if !post_ok {
+            // Source moved while hashing: retry a fresh epoch (the next
+            // iteration re-stats both sides and re-hashes dst first).
+            continue;
+        }
+        return Some(true);
     }
-    true
+    Some(false)
 }
 
 /// Executes a multithreaded two-phase verified move (or copy) across `plan`.
@@ -2067,6 +2352,7 @@ where
     // Map companion -> its RAW item so deferred unlink can be gated on that RAW's outcome.
     // Effective companion (planned or discovered sibling) — gating must
     // cover the JPEG the converter actually uses, not only planned ones.
+    let companion_cache = CompanionListingCache::new(HashMap::new());
     let companion_to_raw: std::collections::HashMap<String, String> = plan
         .iter()
         .filter(|item| item.convert_coolpix_to_dng)
@@ -2075,7 +2361,13 @@ where
                 .companion_source_path
                 .as_deref()
                 .map(PathBuf::from)
-                .or_else(|| find_companion_jpg(Path::new(&item.source_path)));
+                .or_else(|| {
+                    find_companion_jpg_cached(
+                        Path::new(&item.source_path),
+                        &companion_cache,
+                        cancel,
+                    )
+                });
             effective.map(|c| {
                 (
                     normalize_reservation_key(&c),
@@ -2103,6 +2395,16 @@ where
         Option<blake3::Hash>,
     );
     let mut deferred_companion_unlinks: Vec<DeferredCompanionUnlink> = Vec::new();
+
+    // Shared RAW-credit revocation: any drain branch that invalidates the
+    // destination (fsync failure, same-file alias, failed revalidation)
+    // must revoke the companion-gating credit so the companion JPEG is
+    // not deleted into the void.
+    let revoke_raw_credit = |src: &Path| {
+        succeeded_raws
+            .lock()
+            .remove(&normalize_reservation_key(src));
+    };
 
     // Process in chunks of 64 so Move mode batches `sync_parent_dir` ONCE per unique dirty
     // destination directory per chunk before unlinking verified SD sources (up to 64x fewer
@@ -2308,6 +2610,7 @@ where
                     }
                     let parent = final_dst.parent().unwrap_or_else(|| Path::new("."));
                     if let Some(Err(sync_err)) = synced_dirs.get(parent) {
+                        revoke_raw_credit(&src);
                         if is_photo {
                             dest_photos
                                 .lock()
@@ -2331,6 +2634,7 @@ where
                             .push(final_dst.to_string_lossy().to_string());
                     }
                     if is_same_file_path(&src, &final_dst) {
+                        revoke_raw_credit(&src);
                         if is_dup {
                             files_skipped.fetch_sub(1, Ordering::Relaxed);
                         }
@@ -2360,25 +2664,38 @@ where
                         dst_hash: dst_blake,
                     };
                     let mut drain_buf = vec![0u8; 1024 * 1024];
-                    if !unlink_still_valid_hashed(&src, &final_dst, &snap, cancel, &mut drain_buf) {
-                        // Destination-invalidating failure: revoke any
-                        // companion-gating credit for this RAW so its
-                        // companion JPEG is not deleted into the void.
-                        succeeded_raws
-                            .lock()
-                            .remove(&normalize_reservation_key(&src));
-                        if is_dup {
-                            files_skipped.fetch_sub(1, Ordering::Relaxed);
+                    match unlink_still_valid_hashed(&src, &final_dst, &snap, cancel, &mut drain_buf)
+                    {
+                        Some(true) => {}
+                        Some(false) => {
+                            // Destination-invalidating failure: revoke any
+                            // companion-gating credit for this RAW so its
+                            // companion JPEG is not deleted into the void.
+                            revoke_raw_credit(&src);
+                            if is_dup {
+                                files_skipped.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            files_failed.fetch_add(1, Ordering::Relaxed);
+                            failures.lock().push((
+                                src.to_string_lossy().to_string(),
+                                format!(
+                                    "Source or destination changed after copy verification (source kept safely): {}",
+                                    final_dst.display()
+                                ),
+                            ));
+                            continue;
                         }
-                        files_failed.fetch_add(1, Ordering::Relaxed);
-                        failures.lock().push((
-                            src.to_string_lossy().to_string(),
-                            format!(
-                                "Source or destination changed after copy verification (source kept safely): {}",
-                                final_dst.display()
-                            ),
-                        ));
-                        continue;
+                        None => {
+                            // Cancelled during drain hashing: credit the
+                            // verified destination (source retained) like
+                            // the per-entry cancel branch above — never a
+                            // verification failure.
+                            if !is_dup {
+                                files_moved.fetch_add(1, Ordering::Relaxed);
+                                bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
                     }
                     if let Err(err) = remove_source_file(&src) {
                         if is_dup {
@@ -2417,30 +2734,48 @@ where
             // The credit is also REVALIDATED here: the credited DNG must
             // still exist at its recorded length (and hash, when anchored)
             // — a DNG deleted/resized after the outcome revokes the gate.
+            let mut gate_cancelled = false;
             let raw_ok = companion_to_raw
                 .get(&normalize_reservation_key(&src))
                 .is_none_or(|raw_key| {
                     let credits = succeeded_raws.lock();
                     match credits.get(raw_key) {
                         Some((raw_dst, raw_len, raw_hash)) => {
-                            std::fs::metadata(raw_dst)
+                            let len_ok = std::fs::metadata(raw_dst)
                                 .map(|m| m.is_file() && m.len() == *raw_len)
-                                .unwrap_or(false)
-                                && match raw_hash {
-                                    Some(expected) => {
-                                        let token = CancellationToken::new();
-                                        let mut b = vec![0u8; 1024 * 1024];
-                                        matches!(
-                                            hash_file_blake3(raw_dst, &token, false, &mut b),
-                                            Ok(Some(h)) if h == *expected
-                                        )
+                                .unwrap_or(false);
+                            if !len_ok {
+                                return false;
+                            }
+                            match raw_hash {
+                                // Final-gate hash runs on the RUN token (a
+                                // fresh token made this uninterruptible and
+                                // misreported cancels as RAW failures). An
+                                // unanchored credit fails closed.
+                                Some(expected) => {
+                                    let mut b = vec![0u8; 1024 * 1024];
+                                    match hash_file_blake3(raw_dst, cancel, false, &mut b) {
+                                        Ok(Some(h)) => h == *expected,
+                                        Ok(None) => {
+                                            gate_cancelled = true;
+                                            false
+                                        }
+                                        Err(_) => false,
                                     }
-                                    None => true,
                                 }
+                                None => false,
+                            }
                         }
                         None => false,
                     }
                 });
+            if gate_cancelled {
+                if !is_dup {
+                    files_moved.fetch_add(1, Ordering::Relaxed);
+                    bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
+                }
+                continue;
+            }
             if !raw_ok {
                 if is_dup {
                     files_skipped.fetch_sub(1, Ordering::Relaxed);
@@ -2461,19 +2796,29 @@ where
                 dst_hash: dst_blake,
             };
             let mut drain_buf = vec![0u8; 1024 * 1024];
-            if !unlink_still_valid_hashed(&src, &final_dst, &snap, cancel, &mut drain_buf) {
-                if is_dup {
-                    files_skipped.fetch_sub(1, Ordering::Relaxed);
+            match unlink_still_valid_hashed(&src, &final_dst, &snap, cancel, &mut drain_buf) {
+                Some(true) => {}
+                Some(false) => {
+                    if is_dup {
+                        files_skipped.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    files_failed.fetch_add(1, Ordering::Relaxed);
+                    failures.lock().push((
+                        src.to_string_lossy().to_string(),
+                        format!(
+                            "Companion source or destination changed after copy verification (source kept safely): {}",
+                            final_dst.display()
+                        ),
+                    ));
+                    continue;
                 }
-                files_failed.fetch_add(1, Ordering::Relaxed);
-                failures.lock().push((
-                    src.to_string_lossy().to_string(),
-                    format!(
-                        "Companion source or destination changed after copy verification (source kept safely): {}",
-                        final_dst.display()
-                    ),
-                ));
-                continue;
+                None => {
+                    if !is_dup {
+                        files_moved.fetch_add(1, Ordering::Relaxed);
+                        bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
+                    }
+                    continue;
+                }
             }
             if let Err(err) = remove_source_file(&src) {
                 if is_dup {
@@ -2704,6 +3049,47 @@ fn is_same_file_path(a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Identity of a just-placed destination file, captured immediately
+/// after atomic placement so post-placement cleanup can prove the file
+/// at the destination is still OURS before removing it (a racer's
+/// replacement at the same path must never be deleted).
+struct PlacedIdentity {
+    canon: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    dev_ino: Option<(u64, u64)>,
+}
+
+fn placed_identity(p: &Path) -> Option<PlacedIdentity> {
+    let canon = std::fs::canonicalize(p).ok()?;
+    let dev_ino: Option<(u64, u64)> = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    Some(PlacedIdentity { canon, dev_ino })
+}
+
+fn placed_identity_matches(p: &Path, id: &Option<PlacedIdentity>) -> bool {
+    let Some(id) = id else { return false };
+    if std::fs::canonicalize(p).ok().as_ref() != Some(&id.canon) {
+        return false;
+    }
+    #[cfg(unix)]
+    if let Some(expected) = id.dev_ino {
+        use std::os::unix::fs::MetadataExt;
+        return std::fs::metadata(p)
+            .map(|m| (m.dev(), m.ino()) == expected)
+            .unwrap_or(false);
+    }
+    true
+}
+
 #[cfg(unix)]
 static EXFAT_RENAME_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2801,26 +3187,62 @@ pub fn compute_file_md5(path: &Path) -> Result<String> {
     compute_file_md5_with_buf(path, &mut buf)
 }
 
-/// Streaming MD5 (hex lowercase) with cancellation polling; None = cancelled.
-fn md5_file_hex(path: &Path, cancel: &CancellationToken, buf: &mut [u8]) -> Option<String> {
+/// Streaming MD5 (hex lowercase) with cancellation polling, tri-state:
+/// `Ok(Some(hex))` hashed, `Ok(None)` cancelled, `Err` I/O failure.
+/// (The old `Option` shape conflated cancel/error with no-match, so a
+/// placement could proceed after a cancellation.)
+fn md5_file_hex(path: &Path, cancel: &CancellationToken, buf: &mut [u8]) -> Result<Option<String>> {
     use md5::{Digest, Md5};
     if buf.is_empty() {
-        return None;
+        anyhow::bail!("md5 buffer must not be empty");
     }
-    let mut f = File::open(path).ok()?;
+    let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut hasher = Md5::new();
     loop {
         if cancel.is_cancelled() {
-            return None;
+            return Ok(None);
         }
         match f.read(buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(e) => return Err(e.into()),
         }
     }
-    Some(hex::encode(hasher.finalize()))
+    Ok(Some(hex::encode(hasher.finalize())))
+}
+
+/// Single-pass BLAKE3 + MD5 over the same bytes (one open, one read
+/// loop): anchors/decisions made from the pair can never straddle a
+/// mid-hash mutation the way two passes would. Tri-state like
+/// `md5_file_hex`: `Ok(Some((blake, md5hex)))`, `Ok(None)` cancelled.
+fn hash_file_blake3_and_md5(
+    path: &Path,
+    cancel: &CancellationToken,
+    buf: &mut [u8],
+) -> Result<Option<(blake3::Hash, String)>> {
+    use md5::{Digest, Md5};
+    if buf.is_empty() {
+        anyhow::bail!("hash buffer must not be empty");
+    }
+    let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut blake = blake3::Hasher::new();
+    let mut md5 = Md5::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        match f.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                blake.update(&buf[..n]);
+                md5.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some((blake.finalize(), hex::encode(md5.finalize()))))
 }
 
 /// Re-hashes `src` and compares to `expected`: Ok(Some(true)) unchanged,
@@ -2850,29 +3272,40 @@ fn existing_suffixed_candidates(dst: &Path) -> Vec<PathBuf> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let ext = dst.extension().map(|e| e.to_string_lossy().into_owned());
+    // Hoisted folds: computed once, not per directory entry.
+    let stem_f = fold_component(&stem);
+    let ext_f = ext.as_deref().map(fold_component);
     let mut indexed: Vec<(u32, PathBuf)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(parent) {
         for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(fstem) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            let fext = p.extension().map(|e| e.to_string_lossy().into_owned());
+            // Extension pre-filter by NAME first (cheap), then
+            // DirEntry::file_type (no per-entry stat via Path::is_file).
+            let name = entry.file_name();
+            let name_path = Path::new(&name);
+            let fext = name_path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned());
             // Folded comparisons: case/NFC variants on case-insensitive
             // filesystems must enumerate as the same family.
-            let ext_eq = match (&fext, &ext) {
-                (Some(a), Some(b)) => fold_component(a) == fold_component(b),
+            let ext_eq = match (&fext, &ext_f) {
+                (Some(a), Some(b)) => fold_component(a) == *b,
                 (None, None) => true,
                 _ => false,
             };
             if !ext_eq {
                 continue;
             }
+            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let p = entry.path();
+            let Some(fstem) = name_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
             let fstem_f = fold_component(&fstem);
-            let stem_f = fold_component(&stem);
             if fstem_f == stem_f {
                 indexed.push((0, p));
                 continue;
@@ -3038,8 +3471,36 @@ fn atomic_place_no_overwrite(part_path: &Path, final_dst: &Path) -> Result<bool>
     {
         match std::fs::hard_link(part_path, final_dst) {
             Ok(()) => {
-                let _ = std::fs::remove_file(part_path);
-                Ok(true)
+                // Destination is placed; the part unlink must not be
+                // silently swallowed (a leaked full-size .part would
+                // strand bytes with cleanup disarmed). Retry with
+                // backoff; still failing -> Err AFTER the link (the
+                // caller's armed PartCleanup retries, dst stays valid,
+                // source is retained).
+                let mut last_err: Option<std::io::Error> = None;
+                for attempt in 0..5u64 {
+                    match std::fs::remove_file(part_path) {
+                        Ok(()) => return Ok(true),
+                        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+                        Err(e) => {
+                            last_err = Some(e);
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                50 * (attempt + 1),
+                            ));
+                        }
+                    }
+                }
+                Err(last_err
+                    .map(|e| {
+                        anyhow::Error::new(e).context(format!(
+                            "linked {} but could not remove part file {}",
+                            final_dst.display(),
+                            part_path.display()
+                        ))
+                    })
+                    .unwrap_or_else(|| {
+                        anyhow!("could not remove part file {}", part_path.display())
+                    }))
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
             Err(e) => {
@@ -3068,10 +3529,33 @@ fn atomic_place_no_overwrite(part_path: &Path, final_dst: &Path) -> Result<bool>
                         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
                         Err(e) => return Err(e.into()),
                     };
-                    let placeholder_id = ph.metadata().ok().map(|m| {
-                        use std::os::unix::fs::MetadataExt;
-                        (m.dev(), m.ino())
-                    });
+                    // Bounded-retry handle metadata: a single transient
+                    // stat failure used to leave placeholder_id None, in
+                    // which case still_ours could never succeed and the
+                    // empty placeholder orphaned the canonical name.
+                    let placeholder_id = {
+                        let mut id = None;
+                        for _attempt in 0..5 {
+                            match ph.metadata() {
+                                Ok(m) => {
+                                    use std::os::unix::fs::MetadataExt;
+                                    id = Some((m.dev(), m.ino()));
+                                    break;
+                                }
+                                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                            }
+                        }
+                        id
+                    };
+                    if placeholder_id.is_none() {
+                        // Never rename over / identity-delete a placeholder
+                        // we cannot fingerprint: fail the placement (the
+                        // caller's part cleanup still runs).
+                        return Err(anyhow!(
+                            "could not stat placeholder file {} for identity check",
+                            final_dst.display()
+                        ));
+                    }
                     let still_ours = |id: &Option<(u64, u64)>| -> bool {
                         // Brief retry rides out transient stat failures on
                         // flaky media instead of leaking/orphaning.
@@ -3239,10 +3723,17 @@ fn transfer_single_file(
     md5_post_to_pre: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<SingleOutcome> {
     if is_same_file_path(src, dst) {
-        return Ok(SingleOutcome::SkippedDuplicate(
-            dst.to_path_buf(),
-            unlink_snap_now(src, dst, None, None),
-        ));
+        // Hash-or-fail-closed anchors: drain validation rejects None
+        // anchors, so a same-file duplicate must carry real hashes
+        // (hash errors fail the file rather than minting an anchorless
+        // snapshot that could later authorize an unverified unlink).
+        return match hash_file_blake3(src, cancel, false, buf)? {
+            Some(h) => Ok(SingleOutcome::SkippedDuplicate(
+                dst.to_path_buf(),
+                unlink_snap_now(src, dst, Some(h), Some(h)),
+            )),
+            None => Ok(SingleOutcome::Cancelled),
+        };
     }
 
     let src_meta = std::fs::metadata(src)
@@ -3299,17 +3790,21 @@ fn transfer_single_file(
                 // post-tag → pre-tag MD5 map instead of duplicating.
                 if let Some(map) = md5_post_to_pre {
                     if src_md5.is_none() {
-                        src_md5 = Some(md5_file_hex(src, cancel, buf));
+                        src_md5 = Some(md5_file_hex(src, cancel, buf)?);
                     }
-                    if let Some(src_md5_str) = src_md5.as_ref().unwrap() {
-                        if let Some(cand_md5) = md5_file_hex(&cand, cancel, buf) {
-                            if map
-                                .get(&cand_md5.to_ascii_lowercase())
-                                .is_some_and(|pre| pre.eq_ignore_ascii_case(src_md5_str))
-                            {
-                                is_duplicate = true;
+                    match src_md5.as_ref().unwrap() {
+                        Some(src_md5_str) => match md5_file_hex(&cand, cancel, buf)? {
+                            Some(cand_md5) => {
+                                if map
+                                    .get(&cand_md5.to_ascii_lowercase())
+                                    .is_some_and(|pre| pre.eq_ignore_ascii_case(src_md5_str))
+                                {
+                                    is_duplicate = true;
+                                }
                             }
-                        }
+                            None => return Ok(SingleOutcome::Cancelled),
+                        },
+                        None => return Ok(SingleOutcome::Cancelled),
                     }
                 }
             }
@@ -3515,13 +4010,21 @@ fn transfer_single_file(
     }
 
     // Verify final destination exists with exact expected size before ever removing source!
-    // On mismatch, remove our just-placed file so a corrupt copy never shadows
-    // the canonical destination name (retry would otherwise land on `_1`).
-    let verified = std::fs::metadata(&final_dst)
-        .map(|m| m.len() == src_len)
-        .unwrap_or(false);
+    // On mismatch, remove ONLY our just-placed file (identity-matched —
+    // never a racer's replacement at the same path) so a corrupt copy
+    // never shadows the canonical destination name (retry would
+    // otherwise land on `_1`), and release the reservation (it was
+    // disarmed at placement, so the guard would otherwise leak it).
+    let placed_id = placed_identity(&final_dst);
+    let verified = placed_id.is_some()
+        && std::fs::metadata(&final_dst)
+            .map(|m| m.len() == src_len)
+            .unwrap_or(false);
     if !verified {
-        let _ = std::fs::remove_file(&final_dst);
+        if placed_identity_matches(&final_dst, &placed_id) {
+            let _ = std::fs::remove_file(&final_dst);
+        }
+        release_reservation(reserved_dests, &final_dst);
         return Err(anyhow!(
             "post-rename verification failed for {}",
             final_dst.display()
@@ -3565,21 +4068,49 @@ fn convert_single_coolpix_raw(
         return Ok(SingleOutcome::Cancelled);
     }
     if is_same_file_path(src, dst) {
-        return Ok(SingleOutcome::SkippedDuplicate(
-            dst.to_path_buf(),
-            unlink_snap_now(src, dst, None, None),
-        ));
+        // Hash-or-fail-closed anchors (see transfer_single_file).
+        return match hash_file_blake3(src, cancel, false, buf)? {
+            Some(h) => Ok(SingleOutcome::SkippedDuplicate(
+                dst.to_path_buf(),
+                unlink_snap_now(src, dst, Some(h), Some(h)),
+            )),
+            None => Ok(SingleOutcome::Cancelled),
+        };
     }
     // Resolve the EFFECTIVE companion up front (planned, else discovered
     // sibling — exactly what the converter will use) so the snapshot and
     // hash revalidation cover the file actually read.
     let discovered_companion;
-    let companion_jpg: Option<&Path> = match companion_jpg_in {
+    let mut companion_jpg: Option<&Path> = match companion_jpg_in {
         Some(p) => Some(p),
         None => {
-            discovered_companion = find_companion_jpg(src);
+            discovered_companion = find_companion_jpg_cancellable(src, cancel);
             discovered_companion.as_deref()
         }
+    };
+
+    // Snapshot source hashes BEFORE conversion: Move mode deletes src (and
+    // gated companion) afterwards, so any rewrite during conversion must be
+    // detected by hash identity before placement/returns.
+    let src_hash0 = match hash_file_blake3(src, cancel, false, buf)? {
+        Some(h) => h,
+        None => return Ok(SingleOutcome::Cancelled),
+    };
+    // Companion-only hash failure DEGRADES instead of hard-failing: drop
+    // the companion (effective candidates become empty) and let the
+    // converter's degrade path (fallback WB/EXIF, buffered warnings)
+    // handle it. The RAW hash above still propagates errors. A cancel
+    // during the companion hash stays a cancellation.
+    let companion_hash0 = match companion_jpg {
+        Some(cpath) => match hash_file_blake3(cpath, cancel, false, buf) {
+            Ok(Some(h)) => Some(h),
+            Ok(None) => return Ok(SingleOutcome::Cancelled),
+            Err(_) => {
+                companion_jpg = None;
+                None
+            }
+        },
+        None => None,
     };
 
     let companion_candidates: Vec<PathBuf> = companion_jpg
@@ -3592,21 +4123,6 @@ fn convert_single_coolpix_raw(
         .and_then(|p| std::fs::metadata(p).ok())
         .and_then(|m| m.modified().ok())
         .or_else(|| std::fs::metadata(src).ok().and_then(|m| m.modified().ok()));
-
-    // Snapshot source hashes BEFORE conversion: Move mode deletes src (and
-    // gated companion) afterwards, so any rewrite during conversion must be
-    // detected by hash identity before placement/returns.
-    let src_hash0 = match hash_file_blake3(src, cancel, false, buf)? {
-        Some(h) => h,
-        None => return Ok(SingleOutcome::Cancelled),
-    };
-    let companion_hash0 = match companion_jpg {
-        Some(cpath) => match hash_file_blake3(cpath, cancel, false, buf)? {
-            Some(h) => Some(h),
-            None => return Ok(SingleOutcome::Cancelled),
-        },
-        None => None,
-    };
     let src_still_original = |buf: &mut [u8]| -> Result<Option<bool>> {
         let src_ok = source_hash_matches(src, &src_hash0, cancel, buf)?;
         let comp_ok = match (companion_jpg, &companion_hash0) {
@@ -3665,12 +4181,16 @@ fn convert_single_coolpix_raw(
         Err(e) => return Err(e),
     }
 
-    // Degradation warnings ONLY after cancel/source validation passes (no
-    // spurious warnings on failed/cancelled conversions). The EXIF warning
-    // is an independent check on the EXIF-present signal — the old
-    // `else if` was dead because companion WB implies status "full".
+    // Degradation warnings are BUFFERED locally and pushed into the
+    // shared list only on a successful return (duplicate acceptance or
+    // placed transfer, after final revalidation) — later failure/cancel
+    // points (sync, walk, verify, placement) must not surface spurious
+    // degradation warnings for a conversion that did not land. The EXIF
+    // warning is an independent check on the EXIF-present signal — the
+    // old `else if` was dead because companion WB implies status "full".
+    let mut pending_warnings: Vec<(String, String)> = Vec::new();
     if stats.wb_source != "companion" {
-        warnings.lock().push((
+        pending_warnings.push((
             src.to_string_lossy().to_string(),
             format!(
                 "Coolpix conversion used fallback white balance ({}) — colors may be off",
@@ -3679,7 +4199,7 @@ fn convert_single_coolpix_raw(
         ));
     }
     if !stats.has_exif {
-        warnings.lock().push((
+        pending_warnings.push((
             src.to_string_lossy().to_string(),
             format!(
                 "Coolpix conversion has no companion EXIF (status {}); DNG metadata will be minimal",
@@ -3715,12 +4235,49 @@ fn convert_single_coolpix_raw(
             if !cm.is_file() {
                 continue;
             }
-            // Blake branch (length-gated); hash errors propagate except
-            // NotFound (vanished candidate) — a locked existing DNG must
-            // fail the file, not silently place a duplicate `_1`.
+            // Anchor BEFORE acceptance, over ONE pass of the candidate
+            // bytes: blake+md5 are computed together (map path) so the
+            // decision and the drain anchor describe the same bytes — a
+            // candidate mutated after the decision can never be adopted
+            // via a post-decision re-hash. Hash errors propagate except
+            // NotFound (vanished candidate -> next); a locked existing
+            // DNG must fail the file, not silently place a duplicate `_1`.
             let mut is_dup = false;
             let mut cand_blake: Option<blake3::Hash> = None;
-            if cm.len() == stats.bytes_written {
+            if let Some(map) = md5_post_to_pre {
+                match hash_file_blake3_and_md5(&cand, cancel, buf) {
+                    Ok(Some((cand_hash, cand_md5))) => {
+                        cand_blake = Some(cand_hash);
+                        is_dup = cand_hash == stats.blake3_hash;
+                        if !is_dup {
+                            // Geotagged fallback: NOT length-gated (tagging
+                            // may resize) and compared against the PART's MD5.
+                            if part_md5.is_none() {
+                                part_md5 = Some(md5_file_hex(&part_path, cancel, buf)?);
+                            }
+                            match part_md5.as_ref().unwrap() {
+                                Some(part_md5_str) => {
+                                    is_dup = map
+                                        .get(&cand_md5.to_ascii_lowercase())
+                                        .is_some_and(|pre| pre.eq_ignore_ascii_case(part_md5_str));
+                                }
+                                None => return Ok(SingleOutcome::Cancelled),
+                            }
+                        }
+                    }
+                    Ok(None) => return Ok(SingleOutcome::Cancelled),
+                    Err(e) => {
+                        let kind = e
+                            .chain()
+                            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                            .map(|io| io.kind());
+                        if kind != Some(ErrorKind::NotFound) {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                }
+            } else if cm.len() == stats.bytes_written {
                 match hash_file_blake3(&cand, cancel, false, buf) {
                     Ok(Some(h)) => {
                         cand_blake = Some(h);
@@ -3734,25 +4291,6 @@ fn convert_single_coolpix_raw(
                             .map(|io| io.kind());
                         if kind != Some(ErrorKind::NotFound) {
                             return Err(e);
-                        }
-                    }
-                }
-            }
-            if !is_dup {
-                // Geotagged fallback: NOT length-gated (tagging may resize)
-                // and compared against the PART's MD5.
-                if let Some(map) = md5_post_to_pre {
-                    if part_md5.is_none() {
-                        part_md5 = Some(md5_file_hex(&part_path, cancel, buf));
-                    }
-                    if let Some(part_md5_str) = part_md5.as_ref().unwrap() {
-                        if let Some(cand_md5) = md5_file_hex(&cand, cancel, buf) {
-                            if map
-                                .get(&cand_md5.to_ascii_lowercase())
-                                .is_some_and(|pre| pre.eq_ignore_ascii_case(part_md5_str))
-                            {
-                                is_dup = true;
-                            }
                         }
                     }
                 }
@@ -3773,12 +4311,22 @@ fn convert_single_coolpix_raw(
                     Ok(None) => return Ok(SingleOutcome::Cancelled),
                     Err(e) => return Err(e),
                 }
-                if cand_blake.is_none() {
-                    cand_blake = hash_file_blake3(&cand, cancel, false, buf).ok().flatten();
-                }
+                // Fail closed when no anchor was captured for an accepted
+                // duplicate (drain validation rejects None anchors).
+                let cand_anchor = match cand_blake {
+                    Some(h) => h,
+                    None => {
+                        return Err(anyhow!(
+                            "could not anchor duplicate candidate {} for conversion of {}",
+                            cand.display(),
+                            src.display()
+                        ));
+                    }
+                };
+                warnings.lock().extend(pending_warnings.drain(..));
                 return Ok(SingleOutcome::SkippedDuplicate(
                     cand.clone(),
-                    unlink_snap_now(src, &cand, Some(src_hash0), cand_blake),
+                    unlink_snap_now(src, &cand, Some(src_hash0), Some(cand_anchor)),
                 ));
             }
         }
@@ -3797,6 +4345,9 @@ fn convert_single_coolpix_raw(
         }
     }
 
+    if cancel.is_cancelled() {
+        return Ok(SingleOutcome::Cancelled);
+    }
     let mut final_dst = reserve_unique_dest(dst, reserved_dests)?;
     let mut reservation = ReservationGuard::new(reserved_dests, final_dst.clone());
     for _ in 0..32 {
@@ -3812,6 +4363,7 @@ fn convert_single_coolpix_raw(
                 match hash_file_blake3(&final_dst, cancel, false, buf) {
                     Ok(Some(h)) if h == stats.blake3_hash => match src_still_original(buf) {
                         Ok(Some(true)) => {
+                            warnings.lock().extend(pending_warnings.drain(..));
                             return Ok(SingleOutcome::SkippedDuplicate(
                                 final_dst.clone(),
                                 unlink_snap_now(src, &final_dst, Some(src_hash0), Some(h)),
@@ -3851,12 +4403,16 @@ fn convert_single_coolpix_raw(
     }
 
     // Post-rename verification: confirm exact byte length and valid TIFF/DNG magic (`II\x2A\x00`).
-    // On failure remove our just-placed DNG so a corrupt file never shadows the
-    // canonical destination name.
+    // On failure remove ONLY our just-placed DNG (identity-matched) so a
+    // corrupt file never shadows the canonical destination name, and
+    // release the reservation leaked by the placement-time disarm.
+    let placed_id = placed_identity(&final_dst);
     let verified_len = std::fs::metadata(&final_dst).map(|m| m.len()).unwrap_or(0);
     if verified_len != stats.bytes_written {
         release_reservation(reserved_dests, &final_dst);
-        let _ = std::fs::remove_file(&final_dst);
+        if placed_identity_matches(&final_dst, &placed_id) {
+            let _ = std::fs::remove_file(&final_dst);
+        }
         return Err(anyhow!(
             "post-rename size verification failed for converted DNG {}",
             final_dst.display()
@@ -3869,7 +4425,9 @@ fn convert_single_coolpix_raw(
         && &magic == b"II\x2A\x00";
     if !magic_ok {
         release_reservation(reserved_dests, &final_dst);
-        let _ = std::fs::remove_file(&final_dst);
+        if placed_identity_matches(&final_dst, &placed_id) {
+            let _ = std::fs::remove_file(&final_dst);
+        }
         return Err(anyhow!(
             "post-rename header verification failed for converted DNG {}",
             final_dst.display()
@@ -3890,6 +4448,7 @@ fn convert_single_coolpix_raw(
         Err(e) => return Err(e),
     }
 
+    warnings.lock().extend(pending_warnings.drain(..));
     let snap = unlink_snap_now(src, &final_dst, Some(src_hash0), Some(stats.blake3_hash));
     Ok(SingleOutcome::Transferred(
         final_dst,
@@ -3982,6 +4541,55 @@ mod tests {
 
         let err = scan_media_source_cancellable(src_dir.path(), &settings, &cancel).unwrap_err();
         assert!(err.to_string().to_lowercase().contains("cancelled"));
+    }
+
+    #[test]
+    fn overlap_follows_dangling_link_with_dotdot_target() {
+        fn make_link(link: &Path, target: &str) -> bool {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(target, link).is_ok()
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                let _ = (link, target);
+                false
+            }
+        }
+
+        let base = tempdir().unwrap();
+        let src_root = base.path().join("src");
+        // Deliberately NOT created: the link target dangles.
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&src_root).unwrap();
+        if !make_link(&src_root.join("link"), "../outside") {
+            return; // symlink creation unavailable on this host
+        }
+
+        // Dest via the dangling link is really inside the (not yet
+        // created) outside tree — the overlap guard must see through the
+        // followed `..` target instead of treating it as inside `src`.
+        let via_link = src_root.join("link").join("file.txt");
+        assert!(
+            paths_overlap(&outside, &via_link),
+            "dangling-link dest must resolve inside its target tree: {:?} vs {:?}",
+            normalized_abs_components(&outside),
+            normalized_abs_components(&via_link)
+        );
+        assert!(!paths_overlap(&src_root, &via_link));
+
+        // Trailing `..` in the user path resolves against the followed
+        // target's parent, not the link's textual parent.
+        let dotdot = src_root.join("link").join("..").join("evil.txt");
+        assert!(paths_overlap(base.path(), &dotdot));
+        assert_eq!(
+            normalized_abs_components(&dotdot),
+            normalized_abs_components(&base.path().join("evil.txt"))
+        );
     }
 
     fn make_test_coolpix_raw(w: u16, h: u16, stride: u16) -> Vec<u8> {
