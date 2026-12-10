@@ -67,7 +67,7 @@ impl FollowupSpec {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum LockKind {
+pub(crate) enum LockKind {
     Cloud,
     External,
 }
@@ -144,7 +144,12 @@ impl ProfileLockGuard {
     }
 }
 
-async fn run_followup_spec(app: AppHandle, pid: String, kind: LockKind, spec: FollowupSpec) {
+pub(crate) async fn run_followup_spec(
+    app: AppHandle,
+    pid: String,
+    kind: LockKind,
+    spec: FollowupSpec,
+) {
     match kind {
         LockKind::Cloud => {
             if spec.restore_mode {
@@ -436,7 +441,7 @@ impl AppState {
         // behind hung removable/network paths. Snapshot, check unlocked,
         // then insert only if the table is unchanged; retry on change.
         let cand_canons: Vec<PathBuf> = candidates.iter().map(|c| canonical_or_norm(c)).collect();
-        for _ in 0..16 {
+        for attempt in 0..64 {
             let snapshot: Vec<(u64, PathBuf)> = self.active_write_roots.lock().clone();
             let overlap = snapshot.iter().any(|(_, active)| {
                 let ca = canonical_or_norm(active);
@@ -455,7 +460,14 @@ impl AppState {
                     id,
                 });
             }
+            // Table churned under us: brief backoff, then retry on a fresh
+            // snapshot (attempt budget is generous; exhaustion is logged so
+            // it is distinguishable from a real overlap refusal).
+            drop(guard);
+            let _ = attempt;
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        tracing::warn!("try_register_write_roots: snapshot retry budget exhausted under churn");
         None
     }
 
@@ -516,18 +528,18 @@ impl AppState {
     }
 
     pub fn try_lock_update(&self) -> Option<FlagLockGuard> {
+        // CAS UNDER shutdown_lock: a quit claim (claim_shutdown, same lock)
+        // and an update claim can never both win, and no phantom transient
+        // `update_running=true` is ever observable by a concurrent quit.
+        let _lk = self.shutdown_lock.lock();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return None;
+        }
         if self
             .update_running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            // Cross-check under the shutdown lock: a quit claim that won
-            // first must refuse the update (and vice versa in quit_app_cmd).
-            let _lk = self.shutdown_lock.lock();
-            if self.shutting_down.load(Ordering::SeqCst) {
-                self.update_running.store(false, Ordering::SeqCst);
-                return None;
-            }
             Some(FlagLockGuard {
                 flag: Arc::clone(&self.update_running),
             })
@@ -630,6 +642,43 @@ impl AppState {
         true
     }
 
+    pub fn is_conf_busy(&self) -> bool {
+        self.conf_busy.load(Ordering::SeqCst)
+    }
+
+    /// Drains queued follow-ups that are runnable NOW (profile not active,
+    /// no conf operation in flight, not cancellation-suppressed). Used by
+    /// the scheduler tick so conf-blocked queued passes are not stranded
+    /// when the conf lock releases without any profile guard dropping.
+    pub(crate) fn drain_queued_followups(&self, kind: LockKind) -> Vec<(String, FollowupSpec)> {
+        let table = match kind {
+            LockKind::Cloud => &self.cloud_locks,
+            LockKind::External => &self.external_locks,
+        };
+        let mut guard = table.lock();
+        if matches!(kind, LockKind::Cloud) && self.is_conf_busy() {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, FollowupSpec)> = Vec::new();
+        let keys: Vec<String> = guard.followup.keys().cloned().collect();
+        for key in keys {
+            if guard.active.contains(&key) {
+                continue;
+            }
+            let entry_seq = guard.entry_seq.get(&key).copied().unwrap_or(0);
+            let suppressed_up_to = guard.suppressed_seq.get(&key).copied();
+            let spec = guard.followup.get(&key).copied();
+            guard.remove_followup(&key);
+            if suppressed_up_to.is_some_and(|b| entry_seq <= b) {
+                continue;
+            }
+            if let Some(spec) = spec {
+                out.push((key, spec));
+            }
+        }
+        out
+    }
+
     pub fn try_lock_cloud(
         &self,
         profile_id: &str,
@@ -644,9 +693,12 @@ impl AppState {
             return None;
         }
         if self.conf_busy.load(Ordering::SeqCst) {
-            // Blocker is ONLY the conf lock: nothing will drain a queued
-            // entry when it clears (FlagLockGuard drop only resets the
-            // flag), so queueing here would strand the follow-up forever.
+            // Blocker is ONLY the conf lock. Queue the follow-up anyway:
+            // the scheduler's periodic drain (watcher tick) runs it once
+            // the conf operation releases, so the "queued" promise holds.
+            if let Some(spec) = followup_if_busy {
+                guard.queue_followup(profile_id, spec);
+            }
             return None;
         }
         guard.active.insert(profile_id.to_string());
@@ -2222,15 +2274,21 @@ pub async fn run_import_pipeline(
             "Cannot start an SD card import while an EXIF GPS geotag batch is running.".into(),
         );
     }
-    if state.overlaps_active_write_root(Path::new(req.source_root.trim())) {
-        return Err("Cannot import while this volume is being ejected.".into());
-    }
     let settings = state.db.load_settings().map_err(map_err)?;
     let dest_target = PathBuf::from(req.dest_root.trim());
     // Register the SOURCE root too: eject claims its mount via
     // try_register_write_roots, which must fail while we read the card.
     let source_target = PathBuf::from(req.source_root.trim());
-    let _write_roots_guard = state.register_write_roots(&[dest_target.clone(), source_target]);
+    // Atomic claim: an eject winning the mount first must refuse the import
+    // (advisory check-then-register left a TOCTOU window).
+    let Some(_write_roots_guard) =
+        state.try_register_write_roots(&[dest_target.clone(), source_target])
+    else {
+        return Err(
+            "Cannot import while another job is modifying the source or destination folder (or the card is being ejected)."
+                .into(),
+        );
+    };
     let (mut held_cloud_locks, mut held_ext_locks) =
         lock_overlapping_profiles(&state, &app, &[dest_target], "start SD card import")?;
 
@@ -3314,17 +3372,18 @@ pub async fn run_geotag(
         set.into_iter().collect()
     };
     let settings = state.db.load_settings().map_err(map_err)?;
-    let _write_roots_guard = state.register_write_roots(&unique_dirs);
     let (held_cloud_locks, held_ext_locks) =
         lock_overlapping_profiles(&state, &app, &unique_dirs, "write GPS EXIF")?;
 
-    // Refuse to write under a mount currently claimed by an eject.
+    // Refuse to write under a mount currently claimed by an eject. This MUST
+    // run before registering our own dirs (own entries would self-overlap).
     if unique_dirs
         .iter()
         .any(|d| state.overlaps_active_write_root(d))
     {
         return Err("Cannot geotag while this volume is being ejected.".into());
     }
+    let _write_roots_guard = state.register_write_roots(&unique_dirs);
     let db = state.db.clone();
     let cancel = cancel_reg.token.clone();
     let shared_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -3780,6 +3839,7 @@ pub async fn sync_cloud_cmd(
                 .into(),
         );
     };
+    let lock_guard = Arc::new(lock_guard);
 
     let cancel_suppress = |lk: &ProfileLockGuard| {
         if cancel_reg.token.is_cancelled() {
@@ -3820,6 +3880,7 @@ pub async fn sync_cloud_cmd(
     let cancel = cancel_reg.token.clone();
     let shared_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let shared_job_id_inner = Arc::clone(&shared_job_id);
+    let lock_guard_inner = Arc::clone(&lock_guard);
     let app_join = app.clone();
 
     let join_result = tokio::task::spawn_blocking(move || -> anyhow::Result<CloudSyncResult> {
@@ -3838,6 +3899,10 @@ pub async fn sync_cloud_cmd(
         };
         let job_id = db.create_job(kind, &title, 0, 0)?;
         *shared_job_id.lock() = Some(job_id.clone());
+        if !restore_mode {
+            // This run satisfies any queued normal-sync follow-up.
+            lock_guard_inner.clear_pending_normal_sync();
+        }
         let _exact_cancel = app
             .try_state::<AppState>()
             .map(|st| st.register_cancel_exact(job_id.clone(), cancel.clone()));
@@ -4201,6 +4266,7 @@ pub async fn sync_external_cmd(
                 .into(),
         );
     };
+    let lock_guard = Arc::new(lock_guard);
 
     let cancel_suppress = |lk: &ProfileLockGuard| {
         if cancel_reg.token.is_cancelled() {
@@ -4254,6 +4320,7 @@ pub async fn sync_external_cmd(
     let claimed_ext_root = write_roots.get(1).cloned();
     let shared_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let shared_job_id_inner = Arc::clone(&shared_job_id);
+    let lock_guard_inner = Arc::clone(&lock_guard);
     let app_join = app.clone();
 
     let join_result = tokio::task::spawn_blocking(move || -> anyhow::Result<ExternalSyncResult> {
@@ -4283,6 +4350,9 @@ pub async fn sync_external_cmd(
         };
         let job_id = db.create_job(kind, &title, 0, 0)?;
         *shared_job_id.lock() = Some(job_id.clone());
+        if !restore_mode {
+            lock_guard_inner.clear_pending_normal_sync();
+        }
         let _exact_cancel = app
             .try_state::<AppState>()
             .map(|st| st.register_cancel_exact(job_id.clone(), cancel.clone()));

@@ -12,8 +12,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use truongsync_ingest::volumes::{list_mounted_volumes, DetectedVolume};
 
 use crate::commands::{
-    run_locked_cloud_sync_background, run_locked_external_sync_background,
-    run_locked_external_sync_background_inner, AppState,
+    run_followup_spec, run_locked_cloud_sync_background, run_locked_external_sync_background,
+    run_locked_external_sync_background_inner, AppState, LockKind,
 };
 use crate::power::on_battery;
 use crate::tray::show_main_window;
@@ -519,6 +519,23 @@ pub fn start_background_scheduler(app: AppHandle) {
                 let battery_blocked = !settings.sync_on_battery && on_batt != Some(false);
 
                 if !battery_blocked && !quiescing {
+                    // Drain queued follow-ups stranded by transient refusals
+                    // (conf lock, quiesce-at-drop): runnable entries run now
+                    // instead of waiting for a guard drop that may never come.
+                    if let Some(st) = app.try_state::<AppState>() {
+                        for (pid, spec) in st.drain_queued_followups(LockKind::Cloud) {
+                            let app_d = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                run_followup_spec(app_d, pid, LockKind::Cloud, spec).await;
+                            });
+                        }
+                        for (pid, spec) in st.drain_queued_followups(LockKind::External) {
+                            let app_d = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                run_followup_spec(app_d, pid, LockKind::External, spec).await;
+                            });
+                        }
+                    }
                     let now_utc = Utc::now();
                     let now_local = Local::now();
                     let today_str = now_local.format("%Y-%m-%d").to_string();
