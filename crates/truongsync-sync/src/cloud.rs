@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -382,7 +382,146 @@ fn new_rclone_cmd(bin: &Path) -> Command {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd
+}
+
+/// Job Object (Windows) / process-group (Unix) guard mirroring the geo
+/// crate's ChildJobGuard: killing/closing it terminates descendants that
+/// inherited our stdout/stderr pipes, so detached drainers reach EOF
+/// instead of leaking threads holding the pipes open.
+#[cfg(windows)]
+struct RcloneJobGuard(Option<windows::Win32::Foundation::HANDLE>);
+
+#[cfg(windows)]
+impl RcloneJobGuard {
+    fn attach(pid: u32) -> Self {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+        let Ok(job) = (unsafe { CreateJobObjectW(None, PCWSTR::null()) }) else {
+            return Self(None);
+        };
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .is_err()
+        {
+            let _ = unsafe { CloseHandle(job) };
+            return Self(None);
+        }
+        let Ok(proc_handle) =
+            (unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) })
+        else {
+            let _ = unsafe { CloseHandle(job) };
+            return Self(None);
+        };
+        let assigned = unsafe { AssignProcessToJobObject(job, proc_handle) };
+        let _ = unsafe { CloseHandle(proc_handle) };
+        if assigned.is_err() {
+            let _ = unsafe { CloseHandle(job) };
+            return Self(None);
+        }
+        Self(Some(job))
+    }
+
+    fn terminate_and_close(&mut self) {
+        if let Some(job) = self.0.take() {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(job) };
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RcloneJobGuard {
+    fn drop(&mut self) {
+        self.terminate_and_close();
+    }
+}
+
+#[cfg(not(windows))]
+struct RcloneJobGuard(Option<i32>);
+
+#[cfg(not(windows))]
+impl RcloneJobGuard {
+    fn attach(pid: u32) -> Self {
+        Self(Some(pid as i32))
+    }
+
+    fn terminate_and_close(&mut self) {
+        if let Some(pid) = self.0.take() {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for RcloneJobGuard {
+    fn drop(&mut self) {
+        self.terminate_and_close();
+    }
+}
+
+/// Drains `reader` to EOF (never stops early — a synthesized EOF would
+/// truncate listings and EPIPE the child), retaining at most `cap` bytes
+/// and reporting whether anything was discarded.
+fn spawn_drain_capped<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+    name: &str,
+) -> Result<std::sync::mpsc::Receiver<(Vec<u8>, bool)>> {
+    let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut truncated = false;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if buf.len() < cap {
+                            let take = (cap - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send((buf, truncated));
+        })
+        .context("failed to spawn rclone drainer thread")?;
+    Ok(rx)
 }
 
 struct CmdOutput {
@@ -405,35 +544,49 @@ fn run_rclone_cancellable_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("failed to spawn rclone")?;
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let mut job_guard = RcloneJobGuard::attach(child.id());
 
-    // Detached capped drainers feeding channels: a descendant inheriting the
-    // pipes must never wedge this runner via join() after child exit.
-    const DRAIN_CAP: usize = 256 * 1024;
-    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let _ = std::thread::Builder::new()
-        .name("ts-rclone-stdout".into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut p) = out_pipe {
-                use std::io::Read as _;
-                let _ = p.by_ref().take(DRAIN_CAP as u64).read_to_end(&mut buf);
-            }
-            let _ = out_tx.send(buf);
-        });
-    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let _ = std::thread::Builder::new()
-        .name("ts-rclone-stderr".into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut p) = err_pipe {
-                use std::io::Read as _;
-                let _ = p.by_ref().take(DRAIN_CAP as u64).read_to_end(&mut buf);
-            }
-            let _ = err_tx.send(buf);
-        });
-    let collect = |rx: &std::sync::mpsc::Receiver<Vec<u8>>| -> Vec<u8> {
+    // Detached drainers feeding channels: always drain to EOF (retention
+    // capped, excess discarded) — a `take()`-synthesized EOF would truncate
+    // `lsjson` listings and EPIPE the child mid-transfer. Spawn failures
+    // are fatal (explicit error), never silent empty results.
+    const STDOUT_CAP: usize = 256 * 1024 * 1024;
+    const STDERR_CAP: usize = 256 * 1024;
+    let out_rx = match out_pipe {
+        Some(p) => spawn_drain_capped(p, STDOUT_CAP, "ts-rclone-stdout"),
+        None => {
+            let _ = child.kill();
+            return Err(anyhow!("rclone stdout pipe unavailable"));
+        }
+    };
+    let out_rx = match out_rx {
+        Ok(rx) => rx,
+        Err(e) => {
+            job_guard.terminate_and_close();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let err_rx = match err_pipe {
+        Some(p) => spawn_drain_capped(p, STDERR_CAP, "ts-rclone-stderr"),
+        None => {
+            job_guard.terminate_and_close();
+            return Err(anyhow!("rclone stderr pipe unavailable"));
+        }
+    };
+    let err_rx = match err_rx {
+        Ok(rx) => rx,
+        Err(e) => {
+            job_guard.terminate_and_close();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let collect = |rx: &std::sync::mpsc::Receiver<(Vec<u8>, bool)>| -> (Vec<u8>, bool) {
         rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
     };
 
@@ -446,18 +599,21 @@ fn run_rclone_cancellable_with_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {}
             Err(e) => {
+                job_guard.terminate_and_close();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e).context("failed to poll rclone process status");
             }
         }
         if cancel.is_cancelled() {
+            job_guard.terminate_and_close();
             let _ = child.kill();
             let _ = child.wait();
             return Err(anyhow!("Sync cancelled."));
         }
         if let Some(limit) = timeout {
             if started.elapsed() >= limit {
+                job_guard.terminate_and_close();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(anyhow!("Operation timed out waiting for browser/rclone."));
@@ -471,8 +627,13 @@ fn run_rclone_cancellable_with_timeout(
         };
     };
 
-    let stdout = collect(&out_rx);
-    let stderr = collect(&err_rx);
+    let (stdout, stdout_truncated) = collect(&out_rx);
+    if stdout_truncated {
+        return Err(anyhow!(
+            "rclone output exceeded the retention cap; refusing to act on truncated results"
+        ));
+    }
+    let (stderr, _) = collect(&err_rx);
     Ok(CmdOutput {
         success: status.success(),
         stdout,
@@ -549,47 +710,76 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("failed to spawn rclone")?;
-    let mut out_pipe = child.stdout.take();
+    let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
+    let mut job_guard = RcloneJobGuard::attach(child.id());
 
     // Detached channel drainers (never joined): a descendant holding the
     // pipes open must not wedge the runner after the child exits.
-    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let _ = std::thread::Builder::new()
-        .name("ts-rclone-stdout".into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut p) = out_pipe {
-                use std::io::Read as _;
-                let _ = p.by_ref().take(256 * 1024).read_to_end(&mut buf);
+    let out_rx = match out_pipe {
+        Some(p) => match spawn_drain_capped(p, 256 * 1024, "ts-rclone-stdout") {
+            Ok(rx) => rx,
+            Err(e) => {
+                job_guard.terminate_and_close();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
             }
-            let _ = out_tx.send(buf);
-        });
-    // Stderr reader forwards RAW lines to this thread; stats parsing and the
-    // caller's on_stats callback run HERE (borrowing callers stay valid, and
-    // a callback panic is isolated via catch_unwind without stopping drain).
-    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let _ = std::thread::Builder::new()
-        .name("ts-rclone-stderr".into())
-        .spawn(move || {
-            use std::io::BufRead as _;
-            if let Some(p) = err_pipe {
-                let mut reader = BufReader::new(p);
+        },
+        None => {
+            job_guard.terminate_and_close();
+            return Err(anyhow!("rclone stdout pipe unavailable"));
+        }
+    };
+    // Stderr reader forwards capped RAW lines over a BOUNDED channel
+    // (drop-on-full, pipe always drained): stats parsing and the caller's
+    // on_stats callback run on THIS thread (borrowing callers stay valid,
+    // and a callback panic is isolated via catch_unwind without stopping
+    // drain). Per-line retention is capped — a newline-less flood cannot
+    // accumulate unboundedly in the reader.
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    {
+        let spawn_res = std::thread::Builder::new()
+            .name("ts-rclone-stderr".into())
+            .spawn(move || {
+                use std::io::Read as _;
+                let Some(mut p) = err_pipe else { return };
+                let mut line: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 8192];
                 loop {
-                    let mut raw_line = Vec::new();
-                    match reader.read_until(b'\n', &mut raw_line) {
+                    match p.read(&mut chunk) {
                         Ok(0) => break,
-                        Ok(_) => {
-                            if err_tx.send(raw_line).is_err() {
-                                break;
+                        Ok(n) => {
+                            for &b in &chunk[..n] {
+                                if b == b'\n' {
+                                    line.push(b);
+                                    match err_tx.try_send(std::mem::take(&mut line)) {
+                                        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                            return;
+                                        }
+                                    }
+                                } else if line.len() < 16 * 1024 {
+                                    line.push(b);
+                                }
+                                // else: discard until newline (capped line)
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
-            }
-        });
+                if !line.is_empty() {
+                    let _ = err_tx.try_send(line);
+                }
+            });
+        if let Err(e) = spawn_res {
+            job_guard.terminate_and_close();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e).context("failed to spawn rclone stderr drainer thread");
+        }
+    }
     let mut err_msgs: Vec<String> = Vec::new();
     let mut retained_bytes: usize = 0;
     let mut process_stderr_line = |raw_line: &[u8]| {
@@ -629,18 +819,29 @@ where
             Ok(Some(st)) => break st,
             Ok(None) => {}
             Err(e) => {
+                job_guard.terminate_and_close();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e).context("failed to poll rclone process status");
             }
         }
         if cancel.is_cancelled() {
+            job_guard.terminate_and_close();
             let _ = child.kill();
             let _ = child.wait();
             return Err(anyhow!("Sync cancelled."));
         }
-        while let Ok(raw_line) = err_rx.try_recv() {
-            process_stderr_line(&raw_line);
+        // Bounded drain per poll: a stderr flood must never starve the
+        // try_wait/cancel checks above.
+        let mut drained = 0usize;
+        while drained < 64 {
+            match err_rx.try_recv() {
+                Ok(raw_line) => {
+                    process_stderr_line(&raw_line);
+                    drained += 1;
+                }
+                Err(_) => break,
+            }
         }
         std::thread::sleep(Duration::from_millis(poll_ms));
         poll_ms = match poll_ms {
@@ -660,11 +861,14 @@ where
             }
             match err_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
                 Ok(raw_line) => process_stderr_line(&raw_line),
-                Err(_) => break,
+                // Timeout != EOF: the reader may simply be lagging; keep
+                // draining until the deadline. Only Disconnected ends it.
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     }
-    let stdout = out_rx
+    let (stdout, _) = out_rx
         .recv_timeout(Duration::from_secs(2))
         .unwrap_or_default();
     let stderr = err_msgs.join("; ").into_bytes();
@@ -1399,15 +1603,37 @@ fn list_remote_tree(
     let stderr_text = String::from_utf8_lossy(&out.stderr).into_owned();
     let stderr_lower = stderr_text.to_ascii_lowercase();
     let entries: Vec<RcloneLsEntry> = match (out.success, &parsed) {
-        (true, Ok(entries)) => entries.clone(),
+        (true, Ok(entries)) => {
+            // Drive can exit 0 with an INCOMPLETE search (some results may
+            // be missing) — never treat that as the complete tree.
+            if stderr_lower.contains("search result incomplete") {
+                return Err(anyhow!(
+                    "rclone lsjson reported an incomplete Drive search (partial results discarded): {}",
+                    stderr_text.trim()
+                ));
+            }
+            entries.clone()
+        }
         (false, Ok(entries)) if !entries.is_empty() => {
-            // A failed walk can still stream a SUBSET and close the JSON
-            // array: never treat that as the complete tree. Accept only
-            // when stderr shows per-file hash failures, not listing errors.
-            let listing_failed = stderr_lower.contains("error listing")
-                || stderr_lower.contains("listjson")
-                || stderr_lower.contains("failed to list")
-                || stderr_lower.contains("error in list");
+            // Allowlist acceptance: a non-zero but CLOSED listing is trusted
+            // only when every ERROR line is a per-file hash-read failure.
+            // Any listing error (or an unexplained failure) rejects.
+            let error_lines: Vec<&str> = stderr_text
+                .lines()
+                .filter(|l| l.to_ascii_lowercase().contains("error"))
+                .collect();
+            let listing_failed = error_lines.is_empty()
+                || error_lines.iter().any(|l| {
+                    let ll = l.to_ascii_lowercase();
+                    ll.contains("error listing")
+                        || ll.contains("error in listjson")
+                        || ll.contains("couldn't list directory")
+                        || ll.contains("couldnt list directory")
+                        || ll.contains("directory not found")
+                        || ll.contains("search result incomplete")
+                        || ll.contains("failed to list")
+                        || !ll.contains("failed to read hash")
+                });
             if listing_failed {
                 return Err(anyhow!(
                     "rclone lsjson failed mid-listing (partial results discarded): {}",
@@ -1418,11 +1644,18 @@ fn list_remote_tree(
         }
         _ => {
             // "directory not found" counts as missing root ONLY when stdout
-            // parsed as a genuinely empty listing AND a stat of the exact
-            // remote root confirms it is missing (a subdirectory error or
-            // transient failure must not masquerade as an empty remote).
-            let parsed_empty = matches!(&parsed, Ok(es) if es.is_empty());
-            if parsed_empty && stderr_lower.contains("directory not found") {
+            // carries no entries (rclone streams `[` then errors BEFORE
+            // closing the array, so a missing root yields unparseable "[\n",
+            // not `[]`) AND a stat of the exact remote root confirms it is
+            // missing with the same not-found error (a subdirectory error,
+            // auth failure, or transient error must not masquerade as an
+            // empty/missing remote).
+            let stdout_trimmed = String::from_utf8_lossy(&out.stdout);
+            let stdout_trimmed = stdout_trimmed.trim();
+            let no_entries_stdout = matches!(&parsed, Ok(es) if es.is_empty())
+                || stdout_trimmed.is_empty()
+                || stdout_trimmed == "[";
+            if no_entries_stdout && stderr_lower.contains("directory not found") {
                 let root_missing = {
                     let mut stat_cmd = new_rclone_cmd(bin);
                     stat_cmd.arg("--config").arg(managed_conf).args([
@@ -1434,8 +1667,17 @@ fn list_remote_tree(
                         remote,
                     ]);
                     match run_rclone_cancellable(stat_cmd, cancel) {
-                        Ok(stat_out) => !stat_out.success,
-                        Err(_) => false,
+                        Ok(stat_out) => {
+                            let stat_stderr =
+                                String::from_utf8_lossy(&stat_out.stderr).to_ascii_lowercase();
+                            !stat_out.success && stat_stderr.contains("directory not found")
+                        }
+                        Err(e) => {
+                            if cancel.is_cancelled() {
+                                return Err(e);
+                            }
+                            false
+                        }
                     }
                 };
                 if root_missing {
@@ -1455,19 +1697,48 @@ fn list_remote_tree(
     let mut map: HashMap<String, RemoteFileMeta> = HashMap::new();
     let mut duplicates = Vec::new();
     let mut ignored_mac = 0usize;
+    // Seen-normalized rels registered BEFORE any type/size skip, keyed by a
+    // DOS+case-insensitive collision key: two physical copies whose paths
+    // collide under Win32 (case / trailing dot-space stripping) poison each
+    // other's retained meta, even when one copy is a dir/unknown-size entry.
+    let mut seen_groups: HashMap<String, String> = HashMap::new();
 
     for e in entries {
+        let rel = normalize_rel_path(&e.path);
+        let dos_key = rel
+            .split('/')
+            .map(|s| s.trim_end_matches(['.', ' ']).to_lowercase())
+            .collect::<Vec<_>>()
+            .join("/");
+        let already_seen = seen_groups.contains_key(&dos_key);
+        if already_seen {
+            let prev_rel = seen_groups[&dos_key].clone();
+            for dup_rel in [prev_rel.clone(), rel.clone()] {
+                if !duplicates.contains(&dup_rel) {
+                    duplicates.push(dup_rel);
+                }
+            }
+            if let Some(meta) = map.get_mut(&prev_rel) {
+                meta.md5 = None;
+                meta.size = 0;
+            }
+        }
         if e.is_dir || e.size < 0 {
+            if !already_seen && !rel.is_empty() {
+                seen_groups.insert(dos_key, rel.clone());
+            }
             ignored_mac += 1;
             continue;
         }
-        let rel = normalize_rel_path(&e.path);
-        // Quarantine traversal/empty keys: they can never match a local file
-        // and must not be fed to rclone as transfer paths.
+        // Quarantine traversal/empty/DOS-collapsing keys: they can never
+        // match a local file safely and must not be fed to rclone as
+        // transfer paths.
         if rel.is_empty()
-            || rel
-                .split('/')
-                .any(|s| s == ".." || s.trim_end_matches(['.', ' ']) == "..")
+            || rel.split('/').any(|s| {
+                s == ".."
+                    || s.trim_end_matches(['.', ' ']).is_empty()
+                    || s.trim_end_matches(['.', ' ']) == ".."
+            })
             || is_mac_metadata_path(&rel)
             || is_temp_partial_file(&rel)
             || matches_exclude_patterns(&rel, exclude_patterns)
@@ -1475,29 +1746,18 @@ fn list_remote_tree(
             ignored_mac += 1;
             continue;
         }
-        if map.contains_key(&rel) {
-            if !duplicates.contains(&rel) {
-                duplicates.push(rel.clone());
-            }
-            // Poison the retained meta: with two physical copies, neither
-            // size nor hash of an arbitrary listing winner may be trusted.
-            if let Some(meta) = map.get_mut(&rel) {
-                meta.md5 = None;
-                meta.size = 0;
-            }
+        if already_seen {
             continue;
         }
-        let md5 = e
-            .hashes
-            .as_ref()
-            .and_then(|h| {
-                h.get("md5")
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| h.get("MD5").filter(|s| !s.trim().is_empty()))
-                    .cloned()
+        seen_groups.insert(dos_key, rel.clone());
+        // First candidate (md5, then MD5) that passes validation wins: a
+        // malformed `md5` must not shadow a valid `MD5`.
+        let md5 = e.hashes.as_ref().and_then(|h| {
+            ["md5", "MD5"].iter().find_map(|k| {
+                let v = h.get(*k)?.trim().to_ascii_lowercase();
+                (v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit())).then_some(v)
             })
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        });
         map.insert(
             rel,
             RemoteFileMeta {
@@ -2456,6 +2716,53 @@ fn short_stderr(bytes: &[u8]) -> String {
     short_err(bytes, &[])
 }
 
+/// Hashes `path` through an opened handle and binds the result to
+/// `expected` (the metadata captured before hashing): identity/size/mtime
+/// must match before AND after, so a swap or in-place edit between capture
+/// and hashing cannot launder different bytes under the captured stat.
+fn hash_bound_file(path: &Path, expected: &std::fs::Metadata) -> Option<String> {
+    use md5::Digest as _;
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let before = f.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != expected.dev()
+            || before.ino() != expected.ino()
+            || before.len() != expected.len()
+        {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    if before.len() != expected.len() {
+        return None;
+    }
+    let mut hasher = md5::Md5::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let after = f.metadata().ok()?;
+    if after.len() != expected.len() || after.modified().ok() != expected.modified().ok() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if after.ino() != expected.ino() {
+            return None;
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
 fn cleanup_cancelled_cloud_parts(local_root: &Path, paths: &[String]) {
     // Rclone `--partial-suffix .truongsync.part` creates `<filename>.<rand8>.truongsync.part`,
     // so scan each affected parent directory for matching partial files.
@@ -2481,17 +2788,38 @@ fn cleanup_cancelled_cloud_parts(local_root: &Path, paths: &[String]) {
                 continue;
             }
             let matches_any = leaves.iter().any(|leaf| {
-                let Some(rest) = name.strip_prefix(leaf.as_str()) else {
-                    return false;
+                if let Some(rest) = name.strip_prefix(leaf.as_str()) {
+                    // Exact forms only: `<leaf>.truongsync.part` or rclone's
+                    // `<leaf>.<rand8>.truongsync.part` — never a sibling's
+                    // `<leaf>.<anything>.truongsync.part` partial.
+                    if rest == ".truongsync.part"
+                        || (rest.len() == 1 + 8 + ".truongsync.part".len()
+                            && rest.starts_with('.')
+                            && rest.ends_with(".truongsync.part")
+                            && rest[1..9].bytes().all(|b| b.is_ascii_alphanumeric()))
+                    {
+                        return true;
+                    }
+                }
+                // Truncated-stem form: rclone truncates the leaf when it
+                // exceeds ~100 chars, so the partial's stem is a strict
+                // PREFIX of the target leaf. Require a long (>=80) stem to
+                // avoid matching unrelated siblings sharing a short prefix.
+                let stem_full = match name.strip_suffix(".truongsync.part") {
+                    Some(s) => s,
+                    None => return false,
                 };
-                // Exact forms only: `<leaf>.truongsync.part` or rclone's
-                // `<leaf>.<rand8>.truongsync.part` — never a sibling's
-                // `<leaf>.<anything>.truongsync.part` partial.
-                rest == ".truongsync.part"
-                    || (rest.len() == 1 + 8 + ".truongsync.part".len()
-                        && rest.starts_with('.')
-                        && rest.ends_with(".truongsync.part")
-                        && rest[1..9].bytes().all(|b| b.is_ascii_alphanumeric()))
+                let stem = if stem_full.len() > 9
+                    && stem_full.as_bytes()[stem_full.len() - 9] == b'.'
+                    && stem_full[stem_full.len() - 8..]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric())
+                {
+                    &stem_full[..stem_full.len() - 9]
+                } else {
+                    stem_full
+                };
+                stem.len() >= 80 && stem.len() < leaf.len() && leaf.starts_with(stem)
             });
             if matches_any {
                 let _ = std::fs::remove_file(entry.path());
@@ -2950,7 +3278,16 @@ where
             }
             safe_dl_items.push(item);
             all_dl_raws.push(raw.to_string());
-            if raw.contains('\n') || raw.contains('\r') {
+            // MD5-less items always take the per-item copyto path: batch
+            // size-only acceptance cannot distinguish a genuine landing
+            // from a foreign same-size file (--immutable skip), and the
+            // existed_dl snapshot is stale by the time late batch items run.
+            let remote_md5_none = ctx
+                .remote_map
+                .get(&item.rel_path)
+                .and_then(|m| m.md5.as_deref())
+                .is_none();
+            if raw.contains('\n') || raw.contains('\r') || remote_md5_none {
                 single_dl.push((item, raw));
             } else {
                 batch_dl.push((item, raw));
@@ -3035,6 +3372,7 @@ where
             }
         }
 
+        let mut singles_ok: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (item, raw) in single_dl {
             if cancel.is_cancelled() {
                 cleanup_cancelled_cloud_parts(local_root, &all_dl_raws);
@@ -3042,6 +3380,12 @@ where
             }
             let rfile = join_remote_path(&remote, raw);
             let lfile = join_rel_path(local_root, raw);
+            // Existence recheck IMMEDIATELY before this copyto (the partition
+            // snapshot is stale across the batch window): a destination that
+            // appeared meanwhile must fail closed on MD5-less remotes.
+            if lfile.is_file() || join_rel_path(local_root, &item.rel_path).is_file() {
+                existed_dl.insert(item.rel_path.clone());
+            }
             if let Err(err) = ensure_no_symlink_ancestors(local_root, &lfile) {
                 download_failed += 1;
                 failed_dl_bytes.fetch_add(item.remote_bytes.unwrap_or(0), Ordering::Relaxed);
@@ -3077,6 +3421,8 @@ where
                     item.rel_path,
                     short_stderr(&out.stderr)
                 ));
+            } else {
+                singles_ok.insert(item.rel_path.clone());
             }
         }
 
@@ -3129,9 +3475,11 @@ where
                         (false, None)
                     } else {
                         match r_md5.as_deref() {
-                            Some(expected) => match compute_file_md5(&path) {
-                                Ok(actual) => (actual.eq_ignore_ascii_case(expected), Some(actual)),
-                                Err(_) => (false, None),
+                            Some(expected) => match hash_bound_file(&path, &m) {
+                                Some(actual) => {
+                                    (actual.eq_ignore_ascii_case(expected), Some(actual))
+                                }
+                                None => (false, None),
                             },
                             None => {
                                 if existed_dl.contains(&item.rel_path) {
@@ -3149,20 +3497,27 @@ where
                                         Ok(SingleRemoteState::Found {
                                             hash: Some(remote_hash),
                                             ..
-                                        }) => match compute_file_md5(&path) {
-                                            Ok(actual) => (
+                                        }) => match hash_bound_file(&path, &m) {
+                                            Some(actual) => (
                                                 actual.eq_ignore_ascii_case(&remote_hash),
                                                 Some(actual),
                                             ),
-                                            Err(_) => (false, None),
+                                            None => (false, None),
                                         },
                                         _ => (false, None),
                                     }
+                                } else if singles_ok.contains(&item.rel_path) {
+                                    // Genuinely new landing via a SUCCESSFUL
+                                    // per-item copyto at a path absent when
+                                    // that copyto started: size match against
+                                    // the listing + bound hash record. A hash
+                                    // failure fails closed (never seal).
+                                    match hash_bound_file(&path, &m) {
+                                        Some(h) => (true, Some(h)),
+                                        None => (false, None),
+                                    }
                                 } else {
-                                    // Genuinely new landing at a path absent
-                                    // at scan: size match against the listing
-                                    // is sufficient (record the local hash).
-                                    (true, compute_file_md5(&path).ok())
+                                    (false, None)
                                 }
                             }
                         }
@@ -3234,6 +3589,10 @@ where
     // Step 2: Pass 2 (Local -> Cloud) scoped strictly to `missing_on_remote` using raw local paths
     let mut uploaded_count = 0usize;
     let mut post_upload_dup_paths: Vec<String> = Vec::new();
+    // Manifest entries from batch+single uploads are sealed only after ONE
+    // final post-upload listing (duplicate gate over the whole window).
+    let mut pending_ul_entries: Vec<ManifestEntry> = Vec::new();
+    let mut final_listing_failed = false;
     let mut upload_failed = 0usize;
     if !restore_mode && !report.missing_on_remote.is_empty() {
         let ul_total_files = report.missing_on_remote.len();
@@ -3380,7 +3739,14 @@ where
                     &settings.backup_exclude_patterns,
                     cancel,
                 ) {
-                    post_upload_dup_paths = post_dups.clone();
+                    // Relevance-filter: only duplicates of files THIS batch
+                    // uploaded may gate the final claim (pre-existing
+                    // remote-only duplicates are push-only-irrelevant).
+                    post_upload_dup_paths = post_dups
+                        .iter()
+                        .filter(|d| batch_ul.iter().any(|(i, _)| &i.rel_path == *d))
+                        .cloned()
+                        .collect();
                     if exists {
                         for (item, loc_meta) in &batch_ul {
                             if post_dups.contains(&item.rel_path) {
@@ -3400,7 +3766,12 @@ where
                                             .is_ok_and(|actual| {
                                                 actual.eq_ignore_ascii_case(expected)
                                             }),
-                                        None => true,
+                                        // Failed batch + hash-less entry: size
+                                        // alone cannot distinguish our transfer
+                                        // from a same-size foreign landing that
+                                        // --immutable refused. Require the batch
+                                        // to have succeeded for size-only seal.
+                                        None => batch_ok,
                                     };
                                 if md5_match {
                                     verified_bytes += loc_meta.size;
@@ -3420,25 +3791,16 @@ where
                 }
                 let verified_count = verified_entries.len();
                 let unverified = batch_ul.len() - verified_count;
-                uploaded_count += verified_count;
                 upload_failed += unverified;
-                transferred_bytes.fetch_add(verified_bytes, Ordering::Relaxed);
                 if unverified > 0 {
                     notes.push(format!(
                         "{unverified} upload(s) could not be verified on Drive after transfer"
                     ));
                 }
-                if !verified_entries.is_empty() {
-                    if let Err(e) = db.upsert_manifest_entries(&verified_entries) {
-                        notes.push(format!(
-                            "Uploaded {} file(s) but recording them in the manifest failed: {e}",
-                            verified_entries.len()
-                        ));
-                        upload_failed += verified_count;
-                        uploaded_count = uploaded_count.saturating_sub(verified_count);
-                        transferred_bytes.fetch_sub(verified_bytes, Ordering::Relaxed);
-                    }
-                }
+                // Defer sealing/counting to the final post-upload listing
+                // gate below (covers the single-upload window too).
+                let _ = verified_bytes;
+                pending_ul_entries.extend(verified_entries);
             }
         }
 
@@ -3524,7 +3886,9 @@ where
                         ));
                         continue;
                     }
-                    match db.upsert_manifest_entries(&[ManifestEntry {
+                    // Defer sealing/counting to the final duplicate gate:
+                    // a stat-only check cannot see a same-path twin.
+                    pending_ul_entries.push(ManifestEntry {
                         profile_kind: "cloud".into(),
                         profile_id: profile.id.clone(),
                         rel_path: item.rel_path.clone(),
@@ -3532,25 +3896,92 @@ where
                         md5_hash: local_md5,
                         mtime_unix: loc_meta.mtime_unix,
                         state: "synced".into(),
-                    }]) {
-                        Ok(()) => {
-                            uploaded_count += 1;
-                            transferred_bytes.fetch_add(loc_meta.size, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            upload_failed += 1;
-                            notes.push(format!(
-                                "Uploaded {} but recording it in the manifest failed: {e}",
-                                item.rel_path
-                            ));
-                        }
-                    }
+                    });
                 } else {
                     upload_failed += 1;
                     notes.push(format!(
                         "Upload failed for {}: {}",
                         item.rel_path,
                         short_stderr(&out.stderr)
+                    ));
+                }
+            }
+        }
+
+        // Final duplicate gate over BOTH batch and single uploads: one fresh
+        // listing after every transfer; entries whose rel gained a duplicate
+        // (exact or case-variant) during the window are withheld from the
+        // manifest. Listing failure withholds everything (fail closed).
+        if !pending_ul_entries.is_empty() {
+            match list_remote_tree(
+                &bin,
+                managed_conf,
+                &remote,
+                &settings.backup_exclude_patterns,
+                cancel,
+            ) {
+                Ok((rmap, post_dups, _, exists)) if exists => {
+                    let mut buckets: HashMap<String, usize> = HashMap::new();
+                    for rel in rmap.keys() {
+                        *buckets.entry(rel.to_lowercase()).or_insert(0) += 1;
+                    }
+                    let dup_set: HashSet<String> = post_dups.into_iter().collect();
+                    let mut withheld_count = 0usize;
+                    let mut sealed: Vec<ManifestEntry> = Vec::new();
+                    for entry in pending_ul_entries.drain(..) {
+                        let dup = dup_set.contains(&entry.rel_path)
+                            || buckets
+                                .get(&entry.rel_path.to_lowercase())
+                                .copied()
+                                .unwrap_or(0)
+                                > 1;
+                        if dup {
+                            withheld_count += 1;
+                            if !post_upload_dup_paths.contains(&entry.rel_path) {
+                                post_upload_dup_paths.push(entry.rel_path.clone());
+                            }
+                        } else {
+                            sealed.push(entry);
+                        }
+                    }
+                    if withheld_count > 0 {
+                        upload_failed += withheld_count;
+                        notes.push(format!(
+                            "{withheld_count} upload(s) withheld from the manifest: duplicate Drive copies appeared during the upload window"
+                        ));
+                    }
+                    if !sealed.is_empty() {
+                        match db.upsert_manifest_entries(&sealed) {
+                            Ok(()) => {
+                                uploaded_count += sealed.len();
+                                transferred_bytes.fetch_add(
+                                    sealed
+                                        .iter()
+                                        .map(|e| e.size_bytes.max(0) as u64)
+                                        .sum::<u64>(),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            Err(e) => {
+                                notes.push(format!(
+                                    "Uploaded {} file(s) but recording them in the manifest failed: {e}",
+                                    sealed.len()
+                                ));
+                                upload_failed += sealed.len();
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if cancel.is_cancelled() {
+                        return Err(anyhow!("Sync cancelled."));
+                    }
+                    final_listing_failed = true;
+                    let n = pending_ul_entries.len();
+                    upload_failed += n;
+                    pending_ul_entries.clear();
+                    notes.push(format!(
+                        "{n} upload(s) could not be verified against a fresh Drive listing; manifest entries withheld"
                     ));
                 }
             }
@@ -3580,11 +4011,26 @@ where
         0
     };
 
+    // A missing remote root with zero transfers must not read as a clean
+    // up_to_date/synced (mistyped remote path hiding behind a green badge).
+    // Successful uploads/downloads prove/create the root, so they exempt it.
+    let root_missing_gate = !report.remote_root_exists
+        && uploaded_count == 0
+        && downloaded_count == 0
+        && backfill_replaced == 0;
+    if root_missing_gate {
+        notes.push(
+            "Remote folder does not exist on Drive (check the remote path in this profile); nothing was transferred."
+                .into(),
+        );
+    }
     let final_status = if total_failures > 0 {
         "partial"
     } else if !report.conflicts.is_empty()
         || !report.cross_path_duplicates.is_empty()
         || !post_upload_dup_paths.is_empty()
+        || root_missing_gate
+        || final_listing_failed
         || ((two_way || restore_mode) && !report.duplicate_remote_paths.is_empty())
     {
         "needs_review"
@@ -3609,6 +4055,8 @@ where
         && report.conflicts.is_empty()
         && report.cross_path_duplicates.is_empty()
         && post_upload_dup_paths.is_empty()
+        && !root_missing_gate
+        && !final_listing_failed
         && (!two_way || report.duplicate_remote_paths.is_empty());
     db.update_cloud_freshness(
         &profile.id,
