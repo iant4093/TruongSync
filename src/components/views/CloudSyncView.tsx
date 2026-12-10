@@ -66,7 +66,7 @@ function cloudActionLabel(direction: string): string {
     case 'download':
       return 'Download';
     case 'backfill_replace':
-      return 'GPS Update';
+      return 'Update';
     case 'duplicate_elsewhere':
       return 'Duplicate';
     case 'tombstone_restore':
@@ -284,10 +284,10 @@ export const CloudSyncView: React.FC = () => {
       const summary =
         isPushOnly && !restoreMode
           ? `Uploaded "${profile.name}": ↑${res.uploaded_count} uploaded${
-              res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} GPS backfills updated` : ''
+              res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} files updated in place` : ''
             }`
           : `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.uploaded_count} uploaded, ↓${res.downloaded_count} downloaded${
-              res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} GPS backfills updated` : ''
+              res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} files updated in place` : ''
             }`;
       const dupSkipped = res.skipped_duplicates ?? 0;
       const dupNote =
@@ -792,7 +792,7 @@ export const CloudSyncView: React.FC = () => {
                           </Badge>
                         )}
                         {report.backfill_updates.length > 0 && (
-                          <Badge tone="ok">{report.backfill_updates.length} GPS updates</Badge>
+                          <Badge tone="ok">{report.backfill_updates.length} updates</Badge>
                         )}
                         {report.tombstoned_local.length > 0 && (
                           <Badge>{report.tombstoned_local.length} removed locally (can Restore)</Badge>

@@ -488,8 +488,16 @@ fn round2_external_sync_immutability_disconnected_guard_and_backfill() {
         .unwrap();
     assert_eq!(rep.conflicts.len(), 1);
     assert_eq!(rep.to_push.len(), 1);
-    assert_eq!(rep.to_pull.len(), 1);
+    // First two-way sync (no history): a drive-only file is kept on the drive, not pulled.
+    assert_eq!(rep.to_pull.len(), 0);
+    assert_eq!(rep.tombstoned_local.len(), 1);
     assert_eq!(rep.backfill_updates.len(), 1);
+    // Added to the drive after sync history exists -> a genuinely new file, pulled down.
+    std::fs::write(ext_root.join("pull_me_later.jpg"), b"travel-ext-photo").unwrap();
+    let rep = verify_external_roots(&profile, &local_root, &ext_root, &db, false, false, &cancel)
+        .unwrap();
+    assert_eq!(rep.to_pull.len(), 1);
+    assert_eq!(rep.tombstoned_local.len(), 1);
 
     let res = sync_external_roots(
         &profile,
@@ -524,9 +532,10 @@ fn round2_external_sync_immutability_disconnected_guard_and_backfill() {
         b"new-local-photo"
     );
     assert_eq!(
-        std::fs::read(local_root.join("pull_me.jpg")).unwrap(),
+        std::fs::read(local_root.join("pull_me_later.jpg")).unwrap(),
         b"travel-ext-photo"
     );
+    assert!(!local_root.join("pull_me.jpg").exists());
     assert_eq!(
         std::fs::read(&bf_ext).unwrap(),
         b"post-geotag-bytes-with-gps"
@@ -691,4 +700,166 @@ fn cloud_sync_skips_cross_path_duplicates_already_on_remote() {
         .join("2026/Hikes/New Shoot 12-01/RAW/IMG_0003.CR3")
         .exists());
     assert!(remote_root.join("empty_local.txt").exists());
+}
+
+fn external_test_profile(db: &DbHandle, local_root: &std::path::Path) -> ExternalProfile {
+    let id = db
+        .upsert_external_profile(&ExternalProfile {
+            id: "".into(),
+            name: "Edit SSD".into(),
+            local_root: local_root.to_string_lossy().to_string(),
+            volume_uuid: "UUID-EDIT".into(),
+            volume_label: "Edit SSD".into(),
+            relative_dest_path: "Backup".into(),
+            direction: "two_way_additive".into(),
+            enabled: true,
+            schedule_mode: "manual".into(),
+            schedule_value: "".into(),
+            schedule_action: "sync".into(),
+            write_marker_file: true,
+            last_sync_at: None,
+            last_verify_at: None,
+            last_status: "never".into(),
+            last_error: None,
+            pending_push_count: 0,
+            pending_pull_count: 0,
+            pending_bytes: 0,
+            stale_after_days: 14,
+        })
+        .unwrap();
+    db.get_external_profile(&id).unwrap().unwrap()
+}
+
+#[test]
+fn external_first_sync_keeps_drive_only_files_and_restore_brings_them_back() {
+    use truongsync_sync::external::sync_external_roots;
+    let dir = tempdir().unwrap();
+    let db = DbHandle::open(&dir.path().join("state.db")).unwrap();
+    let settings = AppSettings::default();
+    let cancel = CancellationToken::new();
+    let local_root = dir.path().join("local");
+    let ext_root = dir.path().join("ext/Backup");
+    std::fs::create_dir_all(&local_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+    std::fs::write(local_root.join("keep.jpg"), b"kept-photo").unwrap();
+    std::fs::write(ext_root.join("keep.jpg"), b"kept-photo").unwrap();
+    std::fs::write(ext_root.join("deleted_on_purpose.jpg"), b"blurry").unwrap();
+    let profile = external_test_profile(&db, &local_root);
+
+    let run = |restore: bool| {
+        sync_external_roots(
+            &profile,
+            &local_root,
+            &ext_root,
+            true,
+            Some(1024 * 1024 * 1024),
+            &db,
+            &settings,
+            restore,
+            &cancel,
+            |_, _, _, _| {},
+        )
+        .unwrap()
+    };
+    // First and second normal syncs never bring the deleted photo back.
+    assert_eq!(run(false).pulled_count, 0);
+    assert_eq!(run(false).pulled_count, 0);
+    assert!(!local_root.join("deleted_on_purpose.jpg").exists());
+    assert!(ext_root.join("deleted_on_purpose.jpg").exists());
+    // Restore pulls it back on request.
+    assert_eq!(run(true).pulled_count, 1);
+    assert_eq!(
+        std::fs::read(local_root.join("deleted_on_purpose.jpg")).unwrap(),
+        b"blurry"
+    );
+
+    // An empty local folder (new computer) still pulls everything on the first sync.
+    let fresh = dir.path().join("fresh_local");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let fresh_profile = external_test_profile(&db, &fresh);
+    let res = sync_external_roots(
+        &fresh_profile,
+        &fresh,
+        &ext_root,
+        true,
+        Some(1024 * 1024 * 1024),
+        &db,
+        &settings,
+        false,
+        &cancel,
+        |_, _, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(res.pulled_count, 2);
+}
+
+#[test]
+fn external_sync_updates_backup_copy_of_file_edited_on_pc() {
+    use truongsync_sync::external::{sync_external_roots, verify_external_roots};
+    let dir = tempdir().unwrap();
+    let db = DbHandle::open(&dir.path().join("state.db")).unwrap();
+    let settings = AppSettings::default();
+    let cancel = CancellationToken::new();
+    let local_root = dir.path().join("local");
+    let ext_root = dir.path().join("ext/Backup");
+    std::fs::create_dir_all(&local_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+    std::fs::write(local_root.join("IMG_1.xmp"), b"<x:rating>1</x:rating>").unwrap();
+    std::fs::write(local_root.join("IMG_2.xmp"), b"<x:rating>1</x:rating>").unwrap();
+    let profile = external_test_profile(&db, &local_root);
+    let run = || {
+        sync_external_roots(
+            &profile,
+            &local_root,
+            &ext_root,
+            true,
+            Some(1024 * 1024 * 1024),
+            &db,
+            &settings,
+            false,
+            &cancel,
+            |_, _, _, _| {},
+        )
+        .unwrap()
+    };
+    assert_eq!(run().pushed_count, 2);
+
+    // Edit IMG_1 on the PC (new size, newer date).
+    let set_mtime = |p: &std::path::Path, secs: u64| {
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    };
+    std::fs::write(
+        local_root.join("IMG_1.xmp"),
+        b"<x:rating>5</x:rating><x:label/>",
+    )
+    .unwrap();
+    set_mtime(&local_root.join("IMG_1.xmp"), 1_900_000_000);
+    // Change IMG_2 on BOTH sides differently: still a conflict, nothing overwritten.
+    std::fs::write(local_root.join("IMG_2.xmp"), b"<x:rating>3</x:rating>pc").unwrap();
+    std::fs::write(ext_root.join("IMG_2.xmp"), b"<x:rating>4</x:rating>drive!").unwrap();
+
+    let rep = verify_external_roots(&profile, &local_root, &ext_root, &db, false, false, &cancel)
+        .unwrap();
+    assert_eq!(rep.backfill_updates.len(), 1);
+    assert_eq!(rep.backfill_updates[0].rel_path, "IMG_1.xmp");
+    assert_eq!(rep.conflicts.len(), 1);
+
+    let res = run();
+    assert_eq!(res.backfill_replaced_count, 1);
+    assert_eq!(res.failed_count, 0);
+    assert_eq!(
+        std::fs::read(ext_root.join("IMG_1.xmp")).unwrap(),
+        b"<x:rating>5</x:rating><x:label/>"
+    );
+    assert_eq!(
+        std::fs::read(ext_root.join("IMG_2.xmp")).unwrap(),
+        b"<x:rating>4</x:rating>drive!"
+    );
+    // Next run is clean for the edited file.
+    let rep = verify_external_roots(&profile, &local_root, &ext_root, &db, false, false, &cancel)
+        .unwrap();
+    assert!(rep.backfill_updates.is_empty());
+    assert_eq!(rep.conflicts.len(), 1);
 }

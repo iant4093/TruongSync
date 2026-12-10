@@ -333,7 +333,7 @@ fn verify_external_roots_inner(
     let manifest = db.load_manifest_map("external", &profile.id)?;
     let pending_updates =
         db.list_pending_intentional_updates_for_target("external", &profile.id)?;
-    let intentional_by_rel = group_intentional_by_rel(pending_updates, local_root);
+    let mut intentional_by_rel = group_intentional_by_rel(pending_updates, local_root);
 
     // Group by lowercase on BOTH sides so same-side case variants are quarantined cleanly
     let mut local_lower_groups: HashMap<String, Vec<String>> = HashMap::new();
@@ -472,6 +472,10 @@ fn verify_external_roots_inner(
     };
 
     let two_way = profile.direction == "two_way_additive";
+    // First two-way sync of a folder that already has files: drive-only files are not pulled
+    // down automatically (they may be photos deliberately deleted here before the switch).
+    let first_two_way_sync = two_way && manifest.is_empty() && !local_map.is_empty();
+    let mut first_sync_tombstones: Vec<ManifestEntry> = Vec::new();
     let mut to_push = Vec::new();
     let mut to_pull = Vec::new();
     let mut tombstoned_local = Vec::new();
@@ -605,6 +609,28 @@ fn verify_external_roots_inner(
                                 .into(),
                         ),
                     });
+                } else if first_two_way_sync && !restore_mode {
+                    // No sync history yet, so we can't tell "new on the drive" from "deleted on
+                    // this PC before TruongSync tracked it". Keep it on the drive only.
+                    first_sync_tombstones.push(ManifestEntry {
+                        profile_kind: "external".into(),
+                        profile_id: profile.id.clone(),
+                        rel_path: rel.clone(),
+                        size_bytes: e.size as i64,
+                        md5_hash: None,
+                        mtime_unix: e.mtime_unix,
+                        state: "local_tombstone".into(),
+                    });
+                    tombstoned_local.push(SyncDiffItem {
+                        rel_path: rel.clone(),
+                        direction: "tombstone_restore".into(),
+                        local_bytes: None,
+                        remote_bytes: Some(e.size),
+                        note: Some(
+                            "Not on this PC at first sync; kept on external drive only (use Restore to pull back)"
+                                .into(),
+                        ),
+                    });
                 } else if two_way || restore_mode {
                     pending_bytes = pending_bytes.saturating_add(e.size);
                     to_pull.push(SyncDiffItem {
@@ -692,6 +718,45 @@ fn verify_external_roots_inner(
                         });
                     }
                 } else {
+                    // Edited on this PC since the last sync (an .xmp sidecar, an in-place metadata
+                    // edit) while the drive copy still has the size and date of the last synced
+                    // version: update it through the same verified replace path as GPS backfills.
+                    let edited_here = hash_error_note.is_none()
+                        && !restore_mode
+                        && !intentional_by_rel.contains_key(rel)
+                        && manifest.get(rel).is_some_and(|m| {
+                            m.state == "synced"
+                                && (m.size_bytes != l.size as i64 || m.mtime_unix != l.mtime_unix)
+                                && m.size_bytes == e.size as i64
+                                && (m.mtime_unix - e.mtime_unix).abs() <= 2
+                        });
+                    if edited_here {
+                        if let (Ok(lm), Ok(em)) = (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path))
+                        {
+                            if !lm.eq_ignore_ascii_case(&em) {
+                                intentional_by_rel.insert(
+                                    rel.clone(),
+                                    (
+                                        Vec::new(),
+                                        HashSet::from([em.to_ascii_lowercase()]),
+                                        lm.to_ascii_lowercase(),
+                                    ),
+                                );
+                                pending_bytes = pending_bytes.saturating_add(l.size);
+                                backfill_updates.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "backfill_replace".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(e.size),
+                                    note: Some(
+                                        "Edited on this PC since last sync; drive copy will be updated"
+                                            .into(),
+                                    ),
+                                });
+                                continue;
+                            }
+                        }
+                    }
                     conflicts.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "conflict".into(),
@@ -712,6 +777,9 @@ fn verify_external_roots_inner(
 
     if !confirmed_both.is_empty() {
         let _ = db.upsert_manifest_entries(&confirmed_both);
+    }
+    if !first_sync_tombstones.is_empty() {
+        let _ = db.upsert_manifest_entries(&first_sync_tombstones);
     }
     if !new_tombstones.is_empty() {
         let _ = db.mark_local_tombstones("external", &profile.id, &new_tombstones);
@@ -1157,7 +1225,7 @@ fn atomic_copy_preserve_mtime(
         let streamed = hex::encode(h.finalize());
         if !streamed.eq_ignore_ascii_case(exp_md5) {
             return Err(anyhow!(
-                "Aborted GPS backfill: source bytes changed mid-copy for {}",
+                "Aborted update: source bytes changed mid-copy for {}",
                 src.display()
             ));
         }
@@ -1166,7 +1234,7 @@ fn atomic_copy_preserve_mtime(
         let live_dst_md5 = compute_file_md5_with_buf(dst, buf)?;
         if !pre_set.contains(&live_dst_md5.to_ascii_lowercase()) {
             return Err(anyhow!(
-                "Aborted GPS backfill: destination changed before atomic replace for {}",
+                "Aborted update: destination changed before atomic replace for {}",
                 dst.display()
             ));
         }
@@ -1634,7 +1702,7 @@ where
                         applied_update_ids.lock().extend(ids.iter().cloned());
                         let b = bytes.fetch_add(n, Ordering::Relaxed) + n;
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        emit_progress(&format!("Updating geotagged {rel}"), d, b);
+                        emit_progress(&format!("Updating {rel}"), d, b);
                     }
                     Err(e) if !worker_cancel.is_cancelled() => {
                         if let Err(me) = maybe_check_mount(true) {

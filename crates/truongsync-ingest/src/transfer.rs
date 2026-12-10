@@ -218,7 +218,8 @@ fn read_capture_timestamp_with_parser(
             return (camera_date, Some(dt_utc), camera_model);
         }
     } else if matches!(kind, MediaKind::Video) {
-        if let Some((video_date, dt_utc)) = read_video_capture_time(path, parser) {
+        let file_mtime = mtime_fallback.or_else(|| std::fs::metadata(path).ok()?.modified().ok());
+        if let Some((video_date, dt_utc)) = read_video_capture_time(path, parser, file_mtime) {
             return (video_date, Some(dt_utc), None);
         }
     }
@@ -238,9 +239,26 @@ fn read_capture_timestamp_with_parser(
     )
 }
 
+/// MP4/MOV `CreateDate` should be UTC, but many cameras write their local clock time there
+/// instead. The camera also stamps the file's modified time when the clip ends, so take whichever
+/// reading of `CreateDate` (as UTC, or as this computer's local time) lands closer to it.
+fn pick_video_instant(
+    as_utc: DateTime<Utc>,
+    as_local: DateTime<Utc>,
+    file_mtime: Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    match file_mtime {
+        Some(m) if (as_local - m).num_seconds().abs() < (as_utc - m).num_seconds().abs() => {
+            as_local
+        }
+        _ => as_utc,
+    }
+}
+
 fn read_video_capture_time(
     path: &Path,
     parser: &mut MediaParser,
+    file_mtime: Option<SystemTime>,
 ) -> Option<(NaiveDate, DateTime<Utc>)> {
     use chrono::Datelike;
     let ms = MediaSource::open(path).ok()?;
@@ -254,12 +272,16 @@ fn read_video_capture_time(
             }
             // Per ISO 14496-12, raw `mvhd` creation_time is UTC (+00:00) without local TZ;
             // convert UTC-offset timestamps to local date so evening shoots match EXIF photo dates.
-            let local_date = if dt.offset().local_minus_utc() == 0 {
-                dt.with_timezone(&Local).date_naive()
+            if dt.offset().local_minus_utc() == 0 {
+                let instant = pick_video_instant(
+                    dt.with_timezone(&Utc),
+                    resolve_local_naive_to_utc(dt.naive_utc()),
+                    file_mtime.map(DateTime::<Utc>::from),
+                );
+                Some((instant.with_timezone(&Local).date_naive(), instant))
             } else {
-                dt.date_naive()
-            };
-            Some((local_date, dt.with_timezone(&Utc)))
+                Some((dt.date_naive(), dt.with_timezone(&Utc)))
+            }
         }
         EntryValue::NaiveDateTime(naive) => {
             if naive.year() < 1970 {
@@ -1740,6 +1762,24 @@ pub fn set_file_mtime(path: &Path, mtime: SystemTime) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_create_date_uses_reading_closest_to_file_time() {
+        let t = |h: u32, m: u32| Utc.with_ymd_and_hms(2026, 12, 6, h, m, 0).unwrap();
+        // Camera wrote UTC: 06:30 UTC start, file closed 06:35 UTC. Local reading would be +8h.
+        assert_eq!(
+            pick_video_instant(t(6, 30), t(14, 30), Some(t(6, 35))),
+            t(6, 30)
+        );
+        // Camera wrote local wall time 06:30 into the UTC field (real instant 14:30 UTC).
+        assert_eq!(
+            pick_video_instant(t(6, 30), t(14, 30), Some(t(14, 35))),
+            t(14, 30)
+        );
+        // No file time: keep the standard UTC reading.
+        assert_eq!(pick_video_instant(t(6, 30), t(14, 30), None), t(6, 30));
+    }
+
     use tempfile::tempdir;
 
     #[test]

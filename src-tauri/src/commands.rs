@@ -1393,7 +1393,8 @@ pub async fn run_import_pipeline(
             &plan,
             req.is_move,
             settings.import_threads,
-            settings.deep_verify_move,
+            // Move mode deletes the SD original, so always re-read and byte-check the copy first.
+            req.is_move || settings.deep_verify_move,
             &cancel,
             move |p| {
                 let _ = app_prog.emit(

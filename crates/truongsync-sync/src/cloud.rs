@@ -733,6 +733,31 @@ fn is_temp_partial_file(rel: &str) -> bool {
         || lower.ends_with("_exiftool_tmp")
 }
 
+/// Local MD5s keyed by path and checked against size + modified time, kept for the life of the
+/// app. Without it, every sync re-reads each pending upload that shares a size with a Drive file
+/// (common for RAWs), which during a multi-day first upload means re-reading hundreds of GB.
+/// Path -> (size, modified time, md5).
+type LocalMd5Cache = HashMap<PathBuf, (u64, i64, String)>;
+
+static LOCAL_MD5_CACHE: std::sync::LazyLock<Mutex<LocalMd5Cache>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_local_md5(path: &Path, size: u64, mtime_unix: i64) -> Option<String> {
+    LOCAL_MD5_CACHE
+        .lock()
+        .get(path)
+        .filter(|(s, m, _)| *s == size && *m == mtime_unix)
+        .map(|(_, _, h)| h.clone())
+}
+
+fn remember_local_md5(path: &Path, size: u64, mtime_unix: i64, md5: &str) {
+    let mut cache = LOCAL_MD5_CACHE.lock();
+    if cache.len() >= 500_000 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (size, mtime_unix, md5.to_string()));
+}
+
 #[derive(Debug, Clone)]
 struct LocalFileMeta {
     abs_path: PathBuf,
@@ -1125,7 +1150,7 @@ fn verify_cloud_inner(
 
     let manifest = db.load_manifest_map("cloud", &profile.id)?;
     let pending_updates = db.list_pending_intentional_updates_for_target("cloud", &profile.id)?;
-    let intentional_by_rel = group_intentional_by_rel(pending_updates, local_root);
+    let mut intentional_by_rel = group_intentional_by_rel(pending_updates, local_root);
 
     let dup_remote_set: HashSet<&String> = duplicate_remote_paths.iter().collect();
 
@@ -1203,7 +1228,28 @@ fn verify_cloud_inner(
             _ => {}
         }
     }
-    let precomputed_md5s: HashMap<PathBuf, Result<String, String>> = if md5_targets.len() > 1 {
+    let local_meta_by_path: HashMap<&Path, (u64, i64)> = local_map
+        .values()
+        .map(|l| (l.abs_path.as_path(), (l.size, l.mtime_unix)))
+        .collect();
+    let mut cached_md5s: HashMap<PathBuf, Result<String, String>> = HashMap::new();
+    // A deep check re-reads every file on purpose, so it never uses the cache.
+    md5_targets.retain(|p| {
+        if deep_md5 {
+            return true;
+        }
+        let hit = local_meta_by_path
+            .get(p)
+            .and_then(|&(size, mtime)| cached_local_md5(p, size, mtime));
+        match hit {
+            Some(h) => {
+                cached_md5s.insert(p.to_path_buf(), Ok(h));
+                false
+            }
+            None => true,
+        }
+    });
+    let mut precomputed_md5s: HashMap<PathBuf, Result<String, String>> = if md5_targets.len() > 1 {
         let targets: Vec<PathBuf> = md5_targets.into_iter().map(Path::to_path_buf).collect();
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1249,6 +1295,12 @@ fn verify_cloud_inner(
     } else {
         HashMap::new()
     };
+    for (p, res) in &precomputed_md5s {
+        if let (Ok(h), Some(&(size, mtime))) = (res, local_meta_by_path.get(p.as_path())) {
+            remember_local_md5(p, size, mtime, h);
+        }
+    }
+    precomputed_md5s.extend(cached_md5s);
     if cancel.is_cancelled() {
         return Err(anyhow!("Sync cancelled."));
     }
@@ -1272,6 +1324,10 @@ fn verify_cloud_inner(
     }
 
     let two_way = profile.direction != "push_only";
+    // First two-way sync of a folder that already has files: Drive-only files are not pulled
+    // down automatically (they may be photos deliberately deleted here before the switch).
+    let first_two_way_sync = two_way && manifest.is_empty() && !local_map.is_empty();
+    let mut first_sync_tombstones: Vec<ManifestEntry> = Vec::new();
     let mut missing_on_remote = Vec::new();
     let mut missing_on_local = Vec::new();
     let mut tombstoned_local = Vec::new();
@@ -1372,7 +1428,18 @@ fn verify_cloud_inner(
                 if remote_content_index.has_candidate_size(l.size) {
                     match lookup_local_md5(&l.abs_path) {
                         Ok(lm) => {
-                            if let Some(matches) = remote_content_index.find_matches(l.size, &lm) {
+                            // A folder moved or renamed on this PC leaves its Drive copies only at
+                            // old paths this PC synced before and no longer has. That's a move, not a
+                            // duplicate shoot, so back it up at the new path (old copies stay).
+                            let moved_here = |matches: &[String]| {
+                                matches
+                                    .iter()
+                                    .all(|m| manifest.contains_key(m) && !local_map.contains_key(m))
+                            };
+                            if let Some(matches) = remote_content_index
+                                .find_matches(l.size, &lm)
+                                .filter(|m| !moved_here(m))
+                            {
                                 cross_path_duplicates.push(SyncDiffItem {
                                     rel_path: rel.clone(),
                                     direction: "duplicate_elsewhere".into(),
@@ -1449,6 +1516,28 @@ fn verify_cloud_inner(
                         remote_bytes: Some(r.size),
                         note: Some(
                             "Deleted locally; preserved on Drive (use Restore to pull back)".into(),
+                        ),
+                    });
+                } else if first_two_way_sync && !restore_mode {
+                    // No sync history yet, so we can't tell "new on Drive" from "deleted on this
+                    // PC before TruongSync tracked it". Keep it on Drive only, like a deletion.
+                    first_sync_tombstones.push(ManifestEntry {
+                        profile_kind: "cloud".into(),
+                        profile_id: profile.id.clone(),
+                        rel_path: rel.clone(),
+                        size_bytes: r.size as i64,
+                        md5_hash: r.md5.clone(),
+                        mtime_unix: 0,
+                        state: "local_tombstone".into(),
+                    });
+                    tombstoned_local.push(SyncDiffItem {
+                        rel_path: rel.clone(),
+                        direction: "tombstone_restore".into(),
+                        local_bytes: None,
+                        remote_bytes: Some(r.size),
+                        note: Some(
+                            "Not on this PC at first sync; kept on Drive only (use Restore to pull back)"
+                                .into(),
                         ),
                     });
                 } else if two_way || restore_mode {
@@ -1534,6 +1623,49 @@ fn verify_cloud_inner(
                         });
                     }
                 } else {
+                    // Edited on this PC since the last sync (an .xmp sidecar, an in-place metadata
+                    // edit) while Drive still holds exactly the last synced version: update Drive
+                    // through the same verified replace path as GPS backfills.
+                    let edited_here = hash_error_note.is_none()
+                        && !restore_mode
+                        && !intentional_by_rel.contains_key(rel)
+                        && manifest.get(rel).is_some_and(|m| {
+                            m.state == "synced"
+                                && (m.size_bytes != l.size as i64 || m.mtime_unix != l.mtime_unix)
+                                && m.size_bytes == r.size as i64
+                                && matches!(
+                                    (m.md5_hash.as_deref(), r.md5.as_deref()),
+                                    (Some(mm), Some(rm)) if mm.eq_ignore_ascii_case(rm)
+                                )
+                        });
+                    if edited_here {
+                        if let (Ok(lm), Some(rm)) =
+                            (lookup_local_md5(&l.abs_path), r.md5.as_deref())
+                        {
+                            if !lm.eq_ignore_ascii_case(rm) {
+                                intentional_by_rel.insert(
+                                    rel.clone(),
+                                    (
+                                        Vec::new(),
+                                        HashSet::from([rm.to_ascii_lowercase()]),
+                                        lm.to_ascii_lowercase(),
+                                    ),
+                                );
+                                pending_bytes = pending_bytes.saturating_add(l.size);
+                                backfill_updates.push(SyncDiffItem {
+                                    rel_path: rel.clone(),
+                                    direction: "backfill_replace".into(),
+                                    local_bytes: Some(l.size),
+                                    remote_bytes: Some(r.size),
+                                    note: Some(
+                                        "Edited on this PC since last sync; Drive copy will be updated"
+                                            .into(),
+                                    ),
+                                });
+                                continue;
+                            }
+                        }
+                    }
                     conflicts.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "conflict".into(),
@@ -1554,6 +1686,9 @@ fn verify_cloud_inner(
 
     if !confirmed_both.is_empty() {
         let _ = db.upsert_manifest_entries(&confirmed_both);
+    }
+    if !first_sync_tombstones.is_empty() {
+        let _ = db.upsert_manifest_entries(&first_sync_tombstones);
     }
     if !new_tombstones.is_empty() {
         let _ = db.mark_local_tombstones("cloud", &profile.id, &new_tombstones);
@@ -1812,7 +1947,7 @@ where
         });
 
         on_progress(CloudProgressUpdate {
-            message: format!("Updating geotagged photos in cloud (0 / {total_bf})…"),
+            message: format!("Updating changed photos in cloud (0 / {total_bf})…"),
             files_done: 0,
             files_total: total_bf,
             bytes_done: 0,
@@ -1829,9 +1964,7 @@ where
                 gate.0 = Instant::now();
                 gate.1 = done_now;
                 on_progress(CloudProgressUpdate {
-                    message: format!(
-                        "Updating geotagged photos in cloud ({done_now} / {total_bf})…"
-                    ),
+                    message: format!("Updating changed photos in cloud ({done_now} / {total_bf})…"),
                     files_done: done_now,
                     files_total: total_bf,
                     bytes_done: 0,
@@ -1866,7 +1999,7 @@ where
                 Ok(_) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "Skipped GPS backfill for {}: local file changed after geotagging",
+                        "Skipped updating {}: local file changed after geotagging",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -1875,7 +2008,7 @@ where
                 Err(e) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "Skipped GPS backfill for {}: failed to read local file ({e})",
+                        "Skipped updating {}: failed to read local file ({e})",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -1890,7 +2023,7 @@ where
                 Ok(Some(_)) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "Skipped GPS backfill for {}: remote Drive copy changed since scan",
+                        "Skipped updating {}: remote Drive copy changed since scan",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -1899,7 +2032,7 @@ where
                 Ok(None) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "Skipped GPS backfill for {}: could not re-verify remote Drive MD5",
+                        "Skipped updating {}: could not re-verify remote Drive MD5",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -1909,7 +2042,7 @@ where
                 Err(e) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "Skipped GPS backfill for {}: failed checking remote MD5 ({e})",
+                        "Skipped updating {}: failed checking remote MD5 ({e})",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -1939,7 +2072,7 @@ where
                 Err(e) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "GPS backfill update failed for {}: {e}",
+                        "Updating Drive copy failed for {}: {e}",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -1961,7 +2094,7 @@ where
             } else {
                 bf_fail.fetch_add(1, Ordering::Relaxed);
                 bf_notes.lock().push(format!(
-                    "GPS backfill update failed for {}: {}",
+                    "Updating Drive copy failed for {}: {}",
                     item.rel_path,
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
@@ -2486,6 +2619,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_md5_cache_misses_when_size_or_mtime_changes() {
+        let p = Path::new("/tmp/ts-cache-test/IMG_1.NEF");
+        remember_local_md5(p, 100, 5, "abc");
+        assert_eq!(cached_local_md5(p, 100, 5).as_deref(), Some("abc"));
+        assert_eq!(cached_local_md5(p, 101, 5), None);
+        assert_eq!(cached_local_md5(p, 100, 6), None);
+    }
 
     fn remote_meta(raw_path: &str, size: u64, md5: Option<&str>) -> RemoteFileMeta {
         RemoteFileMeta {
