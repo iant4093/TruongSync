@@ -373,14 +373,17 @@ fn roots_overlap(a: &Path, b: &Path) -> bool {
     long.iter().take(short.len()).eq(short.iter())
 }
 
+/// One intentional-update chain resolution: (update ids, pre-image MD5s, post MD5).
+type IntentionalChain = (Vec<String>, HashSet<String>, String);
+
 struct ExternalVerifyContext {
     report: ExternalVerifyReport,
     local_map: HashMap<String, FileEntry>,
     ext_map: HashMap<String, FileEntry>,
-    intentional_by_rel: HashMap<String, (Vec<String>, HashSet<String>, String)>,
+    intentional_by_rel: HashMap<String, IntentionalChain>,
     /// Lowercase-keyed chains grouped by distinct post_md5 (ids/pre merged
     /// only within the same post) for case-renamed backfill resolution.
-    intentional_by_lower: HashMap<String, Vec<(Vec<String>, HashSet<String>, String)>>,
+    intentional_by_lower: HashMap<String, Vec<IntentionalChain>>,
 }
 
 /// Runs a read-only audit comparing Local ↔ External Drive (strictly immutable on conflicts,
@@ -604,9 +607,9 @@ fn verify_external_roots_inner(
     // Chains grouped by lowercase key AND distinct post_md5: ids/pre_sets
     // merge only within the same post (never splice distinct chains into a
     // synthetic tuple that could authorize unrecorded transitions).
-    let intentional_by_lower: HashMap<String, Vec<(Vec<String>, HashSet<String>, String)>> = {
-        let mut by_lower_post: HashMap<String, HashMap<String, (Vec<String>, HashSet<String>)>> =
-            HashMap::new();
+    let intentional_by_lower: HashMap<String, Vec<IntentionalChain>> = {
+        type LowerPostMap = HashMap<String, HashMap<String, (Vec<String>, HashSet<String>)>>;
+        let mut by_lower_post: LowerPostMap = HashMap::new();
         let mut rels: Vec<&String> = intentional_by_rel.keys().collect();
         rels.sort();
         for rel_key in rels {

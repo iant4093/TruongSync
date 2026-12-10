@@ -971,7 +971,7 @@ fn parse_kv_line(t: &str) -> Result<(String, String)> {
             .ok_or_else(|| anyhow!("Quoted key without delimiter in rclone.conf: '{t}'"))?;
         return Ok((key, value.trim().to_string()));
     }
-    let Some(pos) = t.find(|c| c == '=' || c == ':') else {
+    let Some(pos) = t.find(['=', ':']) else {
         return Err(anyhow!(
             "Unparseable line in rclone.conf (expected 'key = value'): '{t}'"
         ));

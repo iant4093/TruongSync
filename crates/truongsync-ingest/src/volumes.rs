@@ -1881,7 +1881,7 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
                     // disk) rather than ejecting the destination's device.
                     _ => return true,
                 }
-                return false;
+                false
             }
             // Unidentifiable volumes: positively-remote shares are NOT the
             // same disk as a local card (ejecting it cannot unmount a NAS);
@@ -1916,7 +1916,7 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
                 if is_remote(&src_canon) || is_remote(&dst_canon) {
                     return false;
                 }
-                return true;
+                true
             }
         }
     }

@@ -2088,7 +2088,8 @@ where
     // RAW key → (final DNG dst, expected len, expected blake3): the gate
     // revalidates the DNG still exists intact, and credits are revoked when
     // a RAW unlink fails for destination-invalidating reasons.
-    let succeeded_raws: Arc<Mutex<HashMap<String, (PathBuf, u64, Option<blake3::Hash>)>>> =
+    type RawCredit = (PathBuf, u64, Option<blake3::Hash>);
+    let succeeded_raws: Arc<Mutex<HashMap<String, RawCredit>>> =
         Arc::new(Mutex::new(HashMap::new()));
     type DeferredCompanionUnlink = (
         PathBuf,

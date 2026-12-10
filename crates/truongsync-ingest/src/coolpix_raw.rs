@@ -345,7 +345,7 @@ pub fn unpack_pixels_u16(payload: &[u8], info: &CoolpixRawInfo) -> Result<(Vec<u
             // 16-bit low bytes sit at odd offsets within the row payload.
             let mut i = base + 1;
             let row_end = base + stride;
-            while i + 1 <= row_end && i < payload.len() {
+            while i < row_end && i < payload.len() {
                 low_total += 1;
                 if payload[i] & 0x0F == 0 {
                     low_zero += 1;
