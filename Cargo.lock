@@ -5226,6 +5226,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio-util",
+ "tracing",
  "truongsync-db",
  "truongsync-geo",
  "truongsync-ingest",

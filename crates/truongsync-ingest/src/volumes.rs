@@ -1498,47 +1498,23 @@ fn strip_bsd_slice_suffix(dev: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_physical_whole_disks(mount_point: &Path) -> Vec<String> {
-    let Ok(out) = std::process::Command::new("/usr/sbin/diskutil")
+fn macos_diskutil_info_dict(target: &str) -> Option<plist::Dictionary> {
+    let out = std::process::Command::new("/usr/sbin/diskutil")
         .args(["info", "-plist"])
-        .arg(mount_point)
+        .arg(target)
         .output()
-    else {
-        return Vec::new();
-    };
+        .ok()?;
     if !out.status.success() {
-        return Vec::new();
+        return None;
     }
-    let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&out.stdout) else {
-        return Vec::new();
-    };
-    let mut disks = Vec::new();
-    // For APFS containers, resolve underlying `APFSPhysicalStores` to their physical whole disk
-    // (catches hybrid APFS + exFAT partitions on the same physical external drive).
-    if let Some(stores) = dict.get("APFSPhysicalStores").and_then(|v| v.as_array()) {
-        for item in stores {
-            if let Some(store_dev) = item
-                .as_dictionary()
-                .and_then(|d| d.get("APFSPhysicalStore"))
-                .and_then(|v| v.as_string())
-            {
-                let whole = strip_bsd_slice_suffix(store_dev);
-                if !disks.contains(&whole) {
-                    disks.push(whole);
-                }
-            }
-        }
+    match plist::from_bytes(&out.stdout) {
+        Ok(plist::Value::Dictionary(d)) => Some(d),
+        _ => None,
     }
-    if let Some(parent) = dict.get("ParentWholeDisk").and_then(|v| v.as_string()) {
-        let whole = strip_bsd_slice_suffix(parent);
-        if !disks.contains(&whole) {
-            disks.push(whole);
-        }
-    }
-    // Virtual stores (AppleRAID/CoreStorage members): the identifier may be
-    // a virtual diskN whose members are the real physical disks. Collect
-    // every diskN-shaped string in the plist, then recurse one level into
-    // each collected identifier's own info plist.
+}
+
+#[cfg(target_os = "macos")]
+fn macos_physical_whole_disks(mount_point: &Path) -> Vec<String> {
     fn collect_disk_ids(v: &plist::Value, out: &mut Vec<String>) {
         match v {
             plist::Value::Dictionary(d) => {
@@ -1573,22 +1549,58 @@ fn macos_physical_whole_disks(mount_point: &Path) -> Vec<String> {
             _ => {}
         }
     }
-    collect_disk_ids(&plist::Value::Dictionary(dict), &mut disks);
-    let first_level = disks.clone();
-    for id in first_level {
-        if let Ok(out2) = std::process::Command::new("/usr/sbin/diskutil")
-            .args(["info", "-plist"])
-            .arg(&id)
-            .output()
-        {
-            if out2.status.success() {
-                if let Ok(v2) = plist::from_bytes::<plist::Value>(&out2.stdout) {
-                    collect_disk_ids(&v2, &mut disks);
+    // BFS expansion over virtual stores (AppleRAID/CoreStorage/APFS): every
+    // newly discovered disk id is queried once (visited set), following
+    // chains deeper than one level. ANY query failure marks resolution
+    // incomplete → empty result → callers fail closed (a virtual-only id
+    // set from partial data must never read as "resolved physical").
+    let mut disks: Vec<String> = Vec::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    queue.push_back(mount_point.to_string_lossy().into_owned());
+    let mut complete = true;
+    while let Some(target) = queue.pop_front() {
+        if !visited.insert(target.clone()) || visited.len() > 64 {
+            continue;
+        }
+        let Some(dict) = macos_diskutil_info_dict(&target) else {
+            complete = false;
+            continue;
+        };
+        // Explicit physical fields first.
+        if let Some(stores) = dict.get("APFSPhysicalStores").and_then(|v| v.as_array()) {
+            for item in stores {
+                if let Some(store_dev) = item
+                    .as_dictionary()
+                    .and_then(|d| d.get("APFSPhysicalStore"))
+                    .and_then(|v| v.as_string())
+                {
+                    let whole = strip_bsd_slice_suffix(store_dev);
+                    if !disks.contains(&whole) {
+                        disks.push(whole);
+                    }
                 }
             }
         }
+        if let Some(parent) = dict.get("ParentWholeDisk").and_then(|v| v.as_string()) {
+            let whole = strip_bsd_slice_suffix(parent);
+            if !disks.contains(&whole) {
+                disks.push(whole);
+            }
+        }
+        let before = disks.len();
+        collect_disk_ids(&plist::Value::Dictionary(dict), &mut disks);
+        for id in &disks[before..] {
+            if !visited.contains(id) {
+                queue.push_back(id.clone());
+            }
+        }
     }
-    disks
+    if complete {
+        disks
+    } else {
+        Vec::new()
+    }
 }
 
 /// Returns `true` if `source_root` and `dest_root` reside on the same filesystem volume OR
@@ -1605,23 +1617,24 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
             }
             #[cfg(target_os = "macos")]
             {
-                let cs = std::fs::canonicalize(&src_anc).unwrap_or(src_anc);
-                let cd = std::fs::canonicalize(&dst_anc).unwrap_or(dst_anc);
-                if let (Some(ms), Some(md)) = (
-                    macos_top_level_volume_mount(&cs),
-                    macos_top_level_volume_mount(&cd),
-                ) {
-                    let ds = macos_physical_whole_disks(&ms);
-                    let dd = macos_physical_whole_disks(&md);
-                    if ds.iter().any(|d| dd.contains(d)) {
-                        return true;
-                    }
-                    // Unknown physical identity (diskutil failure) on two
-                    // different devices: fail closed (assume same disk) so
-                    // auto-eject never unmounts the destination's device.
-                    if ds.is_empty() || dd.is_empty() {
-                        return true;
-                    }
+                // Resolve physical identity for ANY absolute path (diskutil
+                // info accepts paths and resolves to their volume): gating
+                // on /Volumes top-level form missed firmlink/root-mounted
+                // pairs on the same APFS container (fail-open eject).
+                let cs = std::fs::canonicalize(&src_anc).unwrap_or_else(|_| src_anc.clone());
+                let cd = std::fs::canonicalize(&dst_anc).unwrap_or_else(|_| dst_anc.clone());
+                let ms = macos_top_level_volume_mount(&cs).unwrap_or(cs);
+                let md = macos_top_level_volume_mount(&cd).unwrap_or(cd);
+                let ds = macos_physical_whole_disks(&ms);
+                let dd = macos_physical_whole_disks(&md);
+                if ds.iter().any(|d| dd.contains(d)) {
+                    return true;
+                }
+                // Unknown physical identity (diskutil failure) on two
+                // different devices: fail closed (assume same disk) so
+                // auto-eject never unmounts the destination's device.
+                if ds.is_empty() || dd.is_empty() {
+                    return true;
                 }
             }
             return false;
@@ -1648,6 +1661,46 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
         let dst_canon = std::fs::canonicalize(&dst_anc).unwrap_or_else(|_| dst_anc.clone());
 
         let vol_guid = |p: &Path| -> Option<String> {
+            // Localhost admin-share UNC (all spellings) maps to its drive's
+            // GUID directly: GetVolumePathNameW returns the UNC itself and
+            // the GUID query fails on it, which previously made this dead.
+            {
+                let raw = p.to_string_lossy().replace('/', "\\");
+                let lower = raw.to_ascii_lowercase();
+                for prefix in [
+                    r"\\?\unc\localhost\",
+                    r"\\?\unc\127.0.0.1\",
+                    r"\\localhost\",
+                    r"\\127.0.0.1\",
+                ] {
+                    if lower.starts_with(prefix) {
+                        let rest = &raw[prefix.len()..];
+                        let b = rest.as_bytes();
+                        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b'$' {
+                            let root = format!("{}:\\", rest.chars().next().unwrap());
+                            let w: Vec<u16> =
+                                root.encode_utf16().chain(std::iter::once(0)).collect();
+                            let mut guid_buf = [0u16; 128];
+                            if unsafe {
+                                GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut guid_buf)
+                            }
+                            .is_ok()
+                            {
+                                let end = guid_buf
+                                    .iter()
+                                    .position(|&c| c == 0)
+                                    .unwrap_or(guid_buf.len());
+                                return Some(
+                                    OsString::from_wide(&guid_buf[..end])
+                                        .to_string_lossy()
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
             let wide: Vec<u16> = p
                 .as_os_str()
                 .encode_wide()
@@ -1679,26 +1732,33 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
         };
         let disk_number = |guid_or_root: &str| -> Option<(u32, u32)> {
             let trimmed = guid_or_root.trim_end_matches('\\');
-            // Localhost admin-share UNC (\\localhost\E$\...) maps to its letter.
+            // Localhost admin-share UNC (all spellings) maps to its letter.
+            // Checked BEFORE the `\\?\` passthrough, which would otherwise
+            // swallow `\\?\UNC\localhost\...` as a fabricated device path.
             let localhost_drive = {
                 let lower = trimmed.to_ascii_lowercase();
-                let prefix = r"\\localhost\";
-                if lower.starts_with(prefix) {
-                    let rest = &trimmed[prefix.len()..];
-                    let b = rest.as_bytes();
-                    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b'$' {
-                        Some(format!("{}:", rest.chars().next().unwrap()))
-                    } else {
-                        None
+                let mut found = None;
+                for prefix in [
+                    r"\\?\unc\localhost\",
+                    r"\\?\unc\127.0.0.1\",
+                    r"\\localhost\",
+                    r"\\127.0.0.1\",
+                ] {
+                    if lower.starts_with(prefix) {
+                        let rest = &trimmed[prefix.len()..];
+                        let b = rest.as_bytes();
+                        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b'$' {
+                            found = Some(format!("{}:", rest.chars().next().unwrap()));
+                        }
+                        break;
                     }
-                } else {
-                    None
                 }
+                found
             };
-            let dev_path = if trimmed.starts_with(r"\\?\") {
-                trimmed.to_string()
-            } else if let Some(drive) = localhost_drive {
+            let dev_path = if let Some(drive) = localhost_drive {
                 format!(r"\\.\{drive}")
+            } else if trimmed.starts_with(r"\\?\") {
+                trimmed.to_string()
             } else if validate_windows_drive_root(trimmed).is_some() {
                 format!(r"\\.\{trimmed}")
             } else {
@@ -1761,13 +1821,135 @@ pub fn same_physical_disk_or_volume(source_root: &Path, dest_root: &Path) -> boo
                 }
                 return false;
             }
-            // Unidentifiable volumes (subst pre-resolution should prevent
-            // most): if both ancestors exist, assume same disk (fail closed).
-            _ if src_canon.exists() && dst_canon.exists() => return true,
-            _ => {}
+            // Unidentifiable volumes: positively-remote shares are NOT the
+            // same disk as a local card (ejecting it cannot unmount a NAS);
+            // everything else fails closed regardless of existence —
+            // lexicographic alias compares on uncanonicalized paths were
+            // the fail-open hole.
+            _ => {
+                let is_remote = |p: &Path| -> bool {
+                    let s = p.to_string_lossy().replace('/', "\\");
+                    let lower = s.to_ascii_lowercase();
+                    let host_part = lower
+                        .strip_prefix(r"\\?\unc\")
+                        .or_else(|| lower.strip_prefix(r"\\"));
+                    if let Some(rest) = host_part {
+                        let host = rest.split('\\').next().unwrap_or("");
+                        return !matches!(host, "localhost" | "127.0.0.1" | "localhost.");
+                    }
+                    if let Some(root) = validate_windows_drive_root(&s) {
+                        let root_w: Vec<u16> = format!("{root}\\")
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        let dt = unsafe {
+                            windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(
+                                root_w.as_ptr(),
+                            ))
+                        };
+                        return dt == 4; // DRIVE_REMOTE
+                    }
+                    false
+                };
+                if is_remote(&src_canon) || is_remote(&dst_canon) {
+                    return false;
+                }
+                return true;
+            }
         }
     }
-    src_anc == dst_anc || dst_anc.starts_with(&src_anc) || src_anc.starts_with(&dst_anc)
+    #[cfg(not(windows))]
+    {
+        src_anc == dst_anc || dst_anc.starts_with(&src_anc) || src_anc.starts_with(&dst_anc)
+    }
+}
+
+/// Positive same-FILESYSTEM test (one shared free-space pool): true only on
+/// proven identity equality. Unknown identity returns false (callers then
+/// apply per-volume checks only) — unlike same_physical_disk_or_volume,
+/// which fails closed for eject safety.
+pub fn same_filesystem(a: &Path, b: &Path) -> bool {
+    let aa = existing_ancestor(a).unwrap_or_else(|_| a.to_path_buf());
+    let bb = existing_ancestor(b).unwrap_or_else(|_| b.to_path_buf());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return match (std::fs::metadata(&aa), std::fs::metadata(&bb)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+            _ => false,
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+        };
+        let guid_of = |p: &Path| -> Option<String> {
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let raw = canon.to_string_lossy().replace('/', "\\");
+            let lower = raw.to_ascii_lowercase();
+            // Localhost admin shares resolve to their drive's GUID.
+            for prefix in [
+                r"\\?\unc\localhost\",
+                r"\\?\unc\127.0.0.1\",
+                r"\\localhost\",
+                r"\\127.0.0.1\",
+            ] {
+                if lower.starts_with(prefix) {
+                    let rest = &raw[prefix.len()..];
+                    let rb = rest.as_bytes();
+                    if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b'$' {
+                        let root = format!("{}:\\", rest.chars().next().unwrap());
+                        let w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+                        let mut buf = [0u16; 128];
+                        if unsafe {
+                            GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut buf)
+                        }
+                        .is_ok()
+                        {
+                            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                            return Some(
+                                std::ffi::OsString::from_wide(&buf[..end])
+                                    .to_string_lossy()
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    return None;
+                }
+            }
+            let wide: Vec<u16> = canon
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut mp = vec![0u16; 512];
+            unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut mp) }.ok()?;
+            let mut guid_buf = [0u16; 128];
+            unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(mp.as_ptr()), &mut guid_buf) }
+                .ok()?;
+            let end = guid_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(guid_buf.len());
+            Some(
+                std::ffi::OsString::from_wide(&guid_buf[..end])
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        };
+        match (guid_of(&aa), guid_of(&bb)) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(&y),
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (aa, bb);
+        false
+    }
 }
 
 #[cfg(test)]
