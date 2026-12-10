@@ -195,7 +195,7 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
             .unwrap()
             .with_timezone(&chrono::Utc),
     );
-    assert_eq!(auto_matches.len(), 1);
+    assert_eq!(auto_matches.matches.len(), 1);
 
     if et.available {
         let gpx = load_gpx_files(&[gpx_file.to_string_lossy().to_string()]).unwrap();

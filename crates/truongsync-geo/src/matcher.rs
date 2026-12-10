@@ -316,8 +316,11 @@ fn tiff_ifd_has_lat_lon(tiff: &[u8]) -> bool {
             break;
         }
         if let (Some(tag), Some(val_count)) = (r16(entry_off), r32(entry_off + 4)) {
-            // GPS lat/lon must be RATIONAL (type 5) with at least 3 components.
-            let is_rational3 = r16(entry_off + 2) == Some(5) && val_count >= 3;
+            // GPS lat/lon must be RATIONAL (type 5). Canon's native CMT4
+            // writes only TWO components (degrees + fractional minutes, no
+            // seconds) — presence detection must accept ≥2 or camera-tagged
+            // CR3s read as untagged and get overwritten.
+            let is_rational3 = r16(entry_off + 2) == Some(5) && val_count >= 2;
             if is_rational3 {
                 if tag == 0x0002 {
                     has_lat = true;
@@ -342,9 +345,16 @@ fn read_photo_exif_time_and_gps(
     path: &Path,
     parser: &mut MediaParser,
 ) -> (Option<DateTime<Utc>>, bool) {
-    let is_cr3 = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cr3"));
+    // Gate on the CANONICAL path's extension (falling back to the given
+    // path): symlinked/renamed CR3 content under a .jpg name must keep its
+    // already-tagged CMT4 protection, mirroring the write path's
+    // canonicalization.
+    let is_cr3 = {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        canon
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cr3"))
+    };
 
     let Ok(ms) = MediaSource::open(path) else {
         return (None, is_cr3 && cr3_has_gps_box(path));
@@ -516,6 +526,7 @@ pub fn build_geotag_plan_cancellable(
         .ok_or_else(|| anyhow::anyhow!("clock_offset_secs out of valid range"))?;
     let mut warnings: Vec<String> = Vec::new();
     let mut unclassified_count: usize = 0;
+    let mut symlink_skip_count: usize = 0;
     let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut files: Vec<(PathBuf, MediaKind)> = Vec::new();
     let mut push_unique = |path: PathBuf, kind: MediaKind| {
@@ -553,6 +564,16 @@ pub fn build_geotag_plan_cancellable(
                 if !(entry.file_type().is_file()
                     || (entry.path_is_symlink() && entry.path().is_file()))
                 {
+                    // Nested symlinked FOLDERS (and broken media links) are
+                    // never descended with follow_links(false): count them
+                    // so the folder does not look fully scanned.
+                    if entry.depth() > 0
+                        && entry.path_is_symlink()
+                        && (entry.path().is_dir()
+                            || classify_extension(entry.path(), settings).is_some())
+                    {
+                        symlink_skip_count += 1;
+                    }
                     continue;
                 }
                 let fp = entry.path();
@@ -572,6 +593,11 @@ pub fn build_geotag_plan_cancellable(
     if unclassified_count > 0 {
         warnings.push(format!(
             "{unclassified_count} file(s) skipped (unrecognized extension)"
+        ));
+    }
+    if symlink_skip_count > 0 {
+        warnings.push(format!(
+            "{symlink_skip_count} symlinked folder(s)/file(s) skipped — scan the linked folder directly to include them"
         ));
     }
     if cancel.is_cancelled() {
@@ -799,5 +825,38 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert!(interpolate_strict_in_range(&gpx, after, 900).is_none());
+    }
+
+    #[test]
+    fn cmt4_two_rational_gps_detected_both_byte_orders() {
+        // Canon native CMT4: lat/lon as TWO rationals (deg + fractional min).
+        fn make_tiff(le: bool, count2: bool) -> Vec<u8> {
+            let mut v = Vec::new();
+            let p16 = |v: &mut Vec<u8>, x: u16| {
+                v.extend_from_slice(&if le { x.to_le_bytes() } else { x.to_be_bytes() })
+            };
+            let p32 = |v: &mut Vec<u8>, x: u32| {
+                v.extend_from_slice(&if le { x.to_le_bytes() } else { x.to_be_bytes() })
+            };
+            v.extend_from_slice(if le { b"II" } else { b"MM" });
+            p16(&mut v, 42);
+            p32(&mut v, 8);
+            p16(&mut v, 2); // entry count
+            for tag in [0x0002u16, 0x0004u16] {
+                p16(&mut v, tag);
+                p16(&mut v, 5); // RATIONAL
+                p32(&mut v, if count2 { 2 } else { 3 });
+                p32(&mut v, 0); // value offset (unused by presence check)
+            }
+            p32(&mut v, 0);
+            v
+        }
+        for le in [true, false] {
+            assert!(
+                tiff_ifd_has_lat_lon(&make_tiff(le, true)),
+                "2-rational CMT4 must read as GPS-present (le={le})"
+            );
+            assert!(tiff_ifd_has_lat_lon(&make_tiff(le, false)));
+        }
     }
 }

@@ -496,16 +496,19 @@ export const ImportView: React.FC = () => {
       }
       // Check watched GPX folder for overlapping tracks!
       if (res.earliest_utc && res.latest_utc) {
-        const matches = await api
+        const found = await api
           .findMatchingGpx(res.earliest_utc, res.latest_utc)
           .catch((err) => {
             if (scanSeqRef.current === seq) {
               notifyError(err, 'GPS track lookup failed');
             }
-            return [];
+            return { matches: [], warnings: [] };
           });
         if (scanSeqRef.current === seq) {
-          setGpxSuggestions(matches);
+          setGpxSuggestions(found.matches);
+          if (found.warnings.length > 0) {
+            notifyError(found.warnings.join('; '), 'GPS track lookup incomplete');
+          }
         }
       } else {
         setGpxSuggestions([]);

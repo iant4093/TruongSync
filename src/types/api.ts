@@ -32,7 +32,7 @@ export interface ToolsStatus {
   rclone: ToolAvailability;
   rclone_config_exists: boolean;
   rclone_remotes: string[];
-  remotes_error?: string | null;
+  remotes_error: string | null;
 }
 
 export interface AppSettings {
@@ -132,6 +132,7 @@ export interface CardScanResult {
   ignored_mac_metadata_count: number;
   zero_byte_files: string[];
   unreadable_files: string[];
+  symlink_warnings: string[];
   coolpix_raw_count?: number;
 }
 
@@ -198,9 +199,9 @@ export interface PipelineSummary {
     duration_ms: number;
     shoot_roots: string[];
     dest_photo_paths: string[];
-    skipped_duplicate_photo_paths?: string[];
+    skipped_duplicate_photo_paths: string[];
     failures: [string, string][];
-    warnings?: [string, string][];
+    warnings: [string, string][];
   };
   geotag: GeotagExecutionResult | null;
   cloud_synced_profiles: number;
@@ -218,6 +219,11 @@ export interface WatchedGpxMatch {
   start_utc: string;
   end_utc: string;
   overlap_seconds: number;
+}
+
+export interface WatchedGpxFindResult {
+  matches: WatchedGpxMatch[];
+  warnings: string[];
 }
 
 export type MatchStatus =

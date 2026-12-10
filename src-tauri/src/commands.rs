@@ -18,7 +18,7 @@ use truongsync_geo::exiftool::{
     check_exiftool, write_geotags_batch_with_hook, GeotagExecutionResult, ToolAvailability,
 };
 use truongsync_geo::gpx::{
-    find_matching_gpx_files_cancellable, load_gpx_files_cancellable, WatchedGpxMatch,
+    find_matching_gpx_files_cancellable, load_gpx_files_cancellable, WatchedGpxFindResult,
 };
 use truongsync_geo::matcher::{build_geotag_plan_cancellable, GeotagPlan, PhotoGpsMatch};
 use truongsync_ingest::template::{list_or_init_year_categories, sanitize_segment};
@@ -3622,7 +3622,7 @@ pub async fn find_matching_gpx(
     earliest_utc: String,
     latest_utc: String,
     folder_override: Option<String>,
-) -> Result<Vec<WatchedGpxMatch>, String> {
+) -> Result<WatchedGpxFindResult, String> {
     let Some(cancel_reg) = state.try_register_cancel("geotag-find") else {
         return Err("TruongSync is updating or shutting down.".into());
     };
@@ -3633,7 +3633,10 @@ pub async fn find_matching_gpx(
         .filter(|s| !s.trim().is_empty())
         .or(settings.watched_gpx_folder);
     let Some(folder) = folder else {
-        return Ok(Vec::new());
+        return Ok(WatchedGpxFindResult {
+            matches: Vec::new(),
+            warnings: Vec::new(),
+        });
     };
     let e = DateTime::parse_from_rfc3339(&earliest_utc)
         .map_err(|err| err.to_string())?

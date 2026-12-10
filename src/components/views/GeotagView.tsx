@@ -133,9 +133,12 @@ export const GeotagView: React.FC = () => {
       const scan = await api.scanCard(dir);
       if (folderScanSeqRef.current !== seq) return;
       if (scan.earliest_utc && scan.latest_utc) {
-        const matches = await api.findMatchingGpx(scan.earliest_utc, scan.latest_utc);
+        const found = await api.findMatchingGpx(scan.earliest_utc, scan.latest_utc);
         if (folderScanSeqRef.current === seq) {
-          setSuggestions(matches);
+          setSuggestions(found.matches);
+          if (found.warnings.length > 0) {
+            notifyError(found.warnings.join('; '), 'GPS track lookup incomplete');
+          }
         }
       }
     } catch {

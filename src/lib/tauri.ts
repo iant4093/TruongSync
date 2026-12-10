@@ -24,7 +24,7 @@ import type {
   ShootAssignment,
   ToolsStatus,
   UpdateFeedStatus,
-  WatchedGpxMatch,
+  WatchedGpxFindResult,
 } from '../types/api';
 
 export const isTauri = (): boolean =>
@@ -106,7 +106,7 @@ export const api = {
   cancelOAuth: () => invoke<boolean>('cancel_oauth'),
 
   findMatchingGpx: (earliestUtc: string, latestUtc: string, folderOverride?: string) =>
-    invoke<WatchedGpxMatch[]>('find_matching_gpx', {
+    invoke<WatchedGpxFindResult>('find_matching_gpx', {
       earliestUtc,
       latestUtc,
       folderOverride: folderOverride ?? null,

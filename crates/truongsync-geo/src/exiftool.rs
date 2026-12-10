@@ -136,6 +136,29 @@ impl ChildJobGuard {
     }
 }
 
+/// Panic unwind must not leave an un-killed, unreaped child behind (the
+/// Windows guard closes its job on Drop; mirror that here): kill the
+/// process group and reap with a bounded waitpid poll.
+#[cfg(unix)]
+impl Drop for ChildJobGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let mut status: libc::c_int = 0;
+                    let rc = libc::waitpid(pid, &mut status, libc::WNOHANG);
+                    if rc != 0 || Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+
 fn new_exiftool_cmd(bin: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(bin);
@@ -545,9 +568,15 @@ fn probe_exiftool_version(bin: &Path, budget_deadline: Instant) -> Option<String
 
 // (MD5 file helpers live in truongsync-ingest::transfer, shared with sync.)
 
-/// Chunked MD5 that polls cancellation between reads (a multi-GB file on
-/// slow media must not make cancel unresponsive for the whole hash).
-/// Returns `Ok(None)` when cancelled.
+/// Per-attempt MD5 deadline: a wedged read (SMB/NFS server drops mid-hash)
+/// must not block cancel/timeout enforcement forever.
+const MD5_HASH_DEADLINE: Duration = Duration::from_secs(180);
+
+/// Chunked MD5 on a detached thread with sliced polling: cancellation and
+/// the per-attempt deadline stay enforceable even if a single `read` wedges
+/// forever (the blocked thread is abandoned, mirroring the stdin-writer
+/// design). Slow-but-progressing reads keep working within the deadline.
+/// Returns `Ok(None)` when cancelled before completion.
 fn md5_file_cancellable(
     path: &Path,
     buf: &mut [u8],
@@ -556,21 +585,88 @@ fn md5_file_cancellable(
     if buf.is_empty() {
         anyhow::bail!("md5 buffer must not be empty");
     }
-    let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut hasher = Md5::new();
-    loop {
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        let n = match f.read(buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        };
-        hasher.update(&buf[..n]);
+    let path_owned = path.to_path_buf();
+    let cancel_inner = cancel.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<Option<String>, String>>();
+    let spawned = std::thread::Builder::new()
+        .name("ts-exiftool-md5".into())
+        .spawn(move || {
+            let result = (|| -> std::result::Result<Option<String>, String> {
+                let mut f = File::open(&path_owned).map_err(|e| e.to_string())?;
+                let mut local_buf = vec![0u8; 1024 * 1024];
+                let mut hasher = Md5::new();
+                loop {
+                    if cancel_inner.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let n = match f.read(&mut local_buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    hasher.update(&local_buf[..n]);
+                }
+                Ok(Some(hex::encode(hasher.finalize())))
+            })();
+            let _ = tx.send(result);
+        });
+    if let Err(e) = spawned {
+        anyhow::bail!("failed to spawn MD5 thread for {}: {e}", path.display());
     }
-    Ok(Some(hex::encode(hasher.finalize())))
+    let deadline = Instant::now() + MD5_HASH_DEADLINE;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(h)) => return Ok(h),
+            Ok(Err(e)) => {
+                return Err(anyhow::anyhow!(e))
+                    .with_context(|| format!("failed to hash {}", path.display()));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    // Abandon the (possibly wedged) hash thread.
+                    return Ok(None);
+                }
+                if Instant::now() >= deadline {
+                    return Err(anyhow::anyhow!(
+                        "MD5 hash of {} exceeded {:?} (wedged read?)",
+                        path.display(),
+                        MD5_HASH_DEADLINE
+                    ));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow::anyhow!(
+                    "MD5 hash thread exited without a result for {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Post-write MD5 with the normal retry/backoff policy (AV/indexer locks
+/// can hold a just-replaced file for seconds), parameterized over the token
+/// so the cancel-time reconcile can hash with a fresh, never-cancelled one.
+fn md5_post_hash_retry(
+    path: &Path,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let mut last_err = "not attempted".to_string();
+    let mut backoff_ms: u64 = 200;
+    for _attempt in 0..6 {
+        match md5_file_cancellable(path, buf, cancel) {
+            Ok(Some(h)) => return Ok(h),
+            Ok(None) => return Err("cancelled while hashing".into()),
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(3000);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Writes matched GPS coordinates to RAW & JPEG photos using persistent
@@ -916,17 +1012,26 @@ where
                 "-GPSAltitudeRef#={}",
                 if ele >= 0.0 { 0 } else { 1 }
             ));
-        } else if item.has_existing_gps {
-            // Clear stale altitude when overwriting an existing GPS fix with a 2D GPX track
+        } else {
+            // Always clear altitude on a 2D overwrite: orphan GPSAltitude
+            // tags (no valid lat/lon fix, has_existing_gps=false) must not
+            // survive paired with the new coordinates.
             args.push("-GPSAltitude=".to_string());
             args.push("-GPSAltitudeRef=".to_string());
         }
-        if let Some(ref ts) = item.capture_time_utc {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
-                let utc = dt.with_timezone(&Utc);
-                args.push(format!("-GPSDateStamp={}", utc.format("%Y:%m:%d")));
-                args.push(format!("-GPSTimeStamp={}", utc.format("%H:%M:%S")));
-            }
+        let parsed_ts = item
+            .capture_time_utc
+            .as_deref()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok());
+        if let Some(dt) = parsed_ts {
+            let utc = dt.with_timezone(&Utc);
+            args.push(format!("-GPSDateStamp={}", utc.format("%Y:%m:%d")));
+            args.push(format!("-GPSTimeStamp={}", utc.format("%H:%M:%S")));
+        } else {
+            // No valid capture timestamp: clear stale stamps so they are
+            // never paired with the new coordinates.
+            args.push("-GPSDateStamp=".to_string());
+            args.push("-GPSTimeStamp=".to_string());
         }
         if !bump_mtime {
             args.push("-P".to_string());
@@ -1129,14 +1234,15 @@ where
                     }
                     Err(e) => {
                         if was_cancelled {
-                            // in_flight reconcile below preserves the record.
+                            // in_flight retained: the post-loop reconcile (fresh
+                            // token) preserves the backfill record.
                         } else {
                             tagged_counter.fetch_add(1, Ordering::Relaxed);
                             tagged_count += 1;
                             failures.push((
                                 item.path.clone(),
                                 format!(
-                                    "photo updated but post-write hash failed ({e}); GPS backfill record may be missing — re-run geotagging to recover"
+                                    "photo updated but post-write hash failed ({e}); GPS backfill record was not saved — re-running geotagging will not recreate it (ExifTool will report the file unchanged); verify the photo in Activity if needed"
                                 ),
                             ));
                         }
@@ -1146,7 +1252,9 @@ where
                 tagged_counter.fetch_add(1, Ordering::Relaxed);
                 tagged_count += 1;
             }
-            in_flight = None;
+            if !was_cancelled {
+                in_flight = None;
+            }
         } else if combined.contains("1 files failed condition") {
             // The `-if` MIME guard refused this Matched item (e.g. renamed video
             // or corrupt container) — surface it as a failure, not a benign skip.
@@ -1191,9 +1299,9 @@ where
                     "Skipped after ExifTool process terminated early".into(),
                 ));
             }
-            // Current item only; the Skipped-after remainder is advanced by
-            // the respawn-retry worker on its outcome.
-            advance_progress(1, &item.filename);
+            // Current item was already counted by emit_progress above; the
+            // Skipped-after remainder is advanced by the respawn-retry
+            // worker on its outcome (no second advance here).
             break;
         }
     }
@@ -1238,14 +1346,39 @@ where
         let mut tmp_os = canon_path.as_os_str().to_os_string();
         tmp_os.push("_exiftool_tmp");
         let tmp_path = PathBuf::from(tmp_os);
-        for _ in 0..3 {
-            if std::fs::remove_file(&tmp_path).is_ok() || !tmp_path.exists() {
-                break;
+        // Bounded multi-second backoff: job-close termination of the
+        // grandchild is asynchronous, and its open handle on the temp can
+        // outlive a ~150ms budget under AV filtering. Surface a leftover
+        // instead of silently orphaning a full photo copy.
+        {
+            let mut delay_ms: u64 = 100;
+            let mut removed = !tmp_path.exists();
+            for _ in 0..6 {
+                if removed {
+                    break;
+                }
+                if std::fs::remove_file(&tmp_path).is_ok() || !tmp_path.exists() {
+                    removed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(1600);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if !removed && tmp_path.exists() {
+                failures.push((
+                    item_path.clone(),
+                    format!(
+                        "leftover ExifTool temporary file could not be removed: {}",
+                        tmp_path.display()
+                    ),
+                ));
+            }
         }
         if let Some(pre_md5) = maybe_pre_md5 {
-            if let Ok(Some(post_md5)) = md5_file_cancellable(&canon_path, &mut md5_buf, cancel) {
+            // Fresh, never-cancelled token (the triggering cancel must not
+            // defeat the recovery hash) + the normal retry/backoff policy.
+            let fresh_token = CancellationToken::new();
+            if let Ok(post_md5) = md5_post_hash_retry(&canon_path, &mut md5_buf, &fresh_token) {
                 if post_md5 != pre_md5 {
                     failures.retain(|(p, _)| p != &item_path);
                     let rec = GeotagWriteRecord {
