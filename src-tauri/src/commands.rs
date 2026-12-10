@@ -4502,14 +4502,18 @@ pub fn save_external_profile(
 
 #[tauri::command]
 pub fn delete_external_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let Some(_del_lock) = state.try_lock_external(&id, None, None) else {
+    let id = id.trim();
+    let Some(del_lock) = state.try_lock_external(id, None, None) else {
         return Err(
             "Cannot delete an external drive profile while it is actively syncing or verifying."
                 .into(),
         );
     };
-    state.db.delete_external_profile(&id).map_err(map_err)?;
-    state.deferred_on_connect.lock().remove(&id);
+    state.db.delete_external_profile(id).map_err(map_err)?;
+    // Suppress any queued follow-up: the profile is gone and this guard has
+    // no AppHandle to drain it on drop (mirrors delete_cloud_profile).
+    del_lock.suppress_followup_on_cancel();
+    state.deferred_on_connect.lock().remove(id);
     Ok(())
 }
 
@@ -4550,7 +4554,13 @@ pub async fn verify_external_cmd(
         }
     };
     let mut write_roots = vec![PathBuf::from(profile.local_root.trim())];
+    // Snapshot the canonical claimed root at registration (when connected);
+    // the worker re-resolves and bails on mismatch instead of scanning an
+    // unclaimed remount. Claimed=None (disconnected) falls through to the
+    // verify call's own disconnected report.
+    let mut claimed_ext_root: Option<PathBuf> = None;
     if let Some((_, ext_root)) = truongsync_sync::external::resolve_external_target(&profile) {
+        claimed_ext_root = Some(canonical_or_norm(&ext_root));
         write_roots.push(ext_root);
     }
     let Some(_write_roots_guard) = state.try_register_write_roots(&write_roots) else {
@@ -4569,9 +4579,22 @@ pub async fn verify_external_cmd(
         profile.pending_pull_count,
         profile.pending_bytes,
     );
-    let join_result = tokio::task::spawn_blocking(move || {
+    let join_result = tokio::task::spawn_blocking(move || -> anyhow::Result<ExternalVerifyReport> {
         let _write_roots_guard = _write_roots_guard;
         let _guard = SleepGuard::acquire(settings.prevent_sleep_during_transfers);
+        if let Some(claimed) = &claimed_ext_root {
+            let now = truongsync_sync::external::resolve_external_target(&profile)
+                .map(|(_, d)| canonical_or_norm(&d));
+            match &now {
+                Some(n) if paths_equal_folded(claimed, n) => {}
+                _ => {
+                    anyhow::bail!(
+                        "External drive '{}' changed between registration and verify start; refusing to scan an unclaimed volume.",
+                        profile.volume_label
+                    );
+                }
+            }
+        }
         verify_external_profile_cancellable(&profile, &db, deep_md5, &cancel)
     })
     .await;
@@ -4670,7 +4693,10 @@ pub async fn sync_external_cmd(
             return Err(map_err(e));
         }
     };
-    if truongsync_sync::external::resolve_external_target(&profile).is_none() {
+    // Single resolve shared by the connected check, write-roots, and the
+    // claimed snapshot (a second resolve reopened the disconnect window).
+    let resolved_target = truongsync_sync::external::resolve_external_target(&profile);
+    let Some((_, ext_root)) = resolved_target else {
         if cancel_reg.token.is_cancelled() {
             lock_guard.suppress_followup_on_cancel();
         }
@@ -4678,11 +4704,9 @@ pub async fn sync_external_cmd(
             "External drive '{}' is not connected. Plug it in and try again.",
             profile.volume_label
         ));
-    }
-    let mut write_roots = vec![PathBuf::from(profile.local_root.trim())];
-    if let Some((_, ext_root)) = truongsync_sync::external::resolve_external_target(&profile) {
-        write_roots.push(ext_root);
-    }
+    };
+    let claimed_ext_root = canonical_or_norm(&ext_root);
+    let write_roots = vec![PathBuf::from(profile.local_root.trim()), ext_root];
     let Some(_write_roots_guard) = state.try_register_write_roots(&write_roots) else {
         if cancel_reg.token.is_cancelled() {
             lock_guard.suppress_followup_on_cancel();
@@ -4694,27 +4718,37 @@ pub async fn sync_external_cmd(
     };
     let db = state.db.clone();
     let cancel = cancel_reg.token.clone();
-    // Root claimed at registration: the worker re-resolves before writing
-    // and aborts if the volume moved (remount between claim and execution).
-    let claimed_ext_root = write_roots.get(1).cloned();
+    let pending_snap = (
+        profile.pending_push_count,
+        profile.pending_pull_count,
+        profile.pending_bytes,
+    );
     let shared_job_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let shared_job_id_inner = Arc::clone(&shared_job_id);
+    let shared_had_pending = Arc::new(AtomicBool::new(false));
+    let shared_had_pending_inner = Arc::clone(&shared_had_pending);
     let lock_guard_inner = Arc::clone(&lock_guard);
     let app_join = app.clone();
 
     let join_result = tokio::task::spawn_blocking(move || -> anyhow::Result<ExternalSyncResult> {
         let shared_job_id = shared_job_id_inner;
+        let shared_had_pending = shared_had_pending_inner;
         let _write_roots_guard = _write_roots_guard;
         let _guard = SleepGuard::acquire(settings.prevent_sleep_during_transfers);
         {
+            // claimed_ext_root was canonicalized at REGISTRATION time, so a
+            // junction repoint in between is detected (both-sides-lazy
+            // canonicalization would follow the repoint and pass).
             let now = truongsync_sync::external::resolve_external_target(&profile)
                 .map(|(_, d)| canonical_or_norm(&d));
-            let claimed = claimed_ext_root.as_ref().map(|d| canonical_or_norm(d));
-            if now != claimed {
-                anyhow::bail!(
-                    "External drive '{}' changed between registration and sync start; refusing to write to an unclaimed volume.",
-                    profile.volume_label
-                );
+            match &now {
+                Some(n) if paths_equal_folded(&claimed_ext_root, n) => {}
+                _ => {
+                    anyhow::bail!(
+                        "External drive '{}' changed between registration and sync start; refusing to write to an unclaimed volume.",
+                        profile.volume_label
+                    );
+                }
             }
         }
         let kind = if restore_mode {
@@ -4729,8 +4763,8 @@ pub async fn sync_external_cmd(
         };
         let job_id = db.create_job(kind, &title, 0, 0)?;
         *shared_job_id.lock() = Some(job_id.clone());
-        if !restore_mode {
-            lock_guard_inner.clear_pending_normal_sync();
+        if !restore_mode && lock_guard_inner.clear_pending_normal_sync() {
+            shared_had_pending.store(true, Ordering::SeqCst);
         }
         let _exact_cancel = app
             .try_state::<AppState>()
@@ -4838,6 +4872,9 @@ pub async fn sync_external_cmd(
                 {
                     tracing::error!(error = %fe, "sync_external_cmd: finish_job failed");
                 }
+                if !cancel.is_cancelled() && shared_had_pending.load(Ordering::SeqCst) {
+                    lock_guard_inner.requeue_normal_sync();
+                }
                 let _ = app.emit("profiles-updated", ());
                 let _ = app.emit("jobs-updated", Some(job_id.clone()));
                 Err(e)
@@ -4862,25 +4899,35 @@ pub async fn sync_external_cmd(
                     .db
                     .finish_job(&jid, st, 0, 0, 1, 0, None, Some(&e.to_string()));
                 let _ = app_join.emit("jobs-updated", Some(jid));
-                if !cancel_reg.token.is_cancelled() {
-                    let (pp, pu, pb) = state
-                        .db
-                        .get_external_profile(&profile_id)
-                        .ok()
-                        .flatten()
-                        .map(|p| (p.pending_push_count, p.pending_pull_count, p.pending_bytes))
-                        .unwrap_or((0, 0, 0));
-                    let _ = state.db.update_external_freshness(
-                        &profile_id,
-                        false,
-                        false,
-                        "failed",
-                        Some("sync worker panicked"),
-                        pp,
-                        pu,
-                        pb,
-                    );
+            }
+            // Freshness write is NOT gated on a job id existing (a panic
+            // before create_job must still mark the profile failed), and
+            // pending counts fall back to the pre-run snapshot, never zeros.
+            if !cancel_reg.token.is_cancelled() {
+                if shared_had_pending.load(Ordering::SeqCst) {
+                    lock_guard.requeue_normal_sync();
                 }
+                let (pp, pu, pb) = state
+                    .db
+                    .get_external_profile(&profile_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| (p.pending_push_count, p.pending_pull_count, p.pending_bytes))
+                    .unwrap_or(pending_snap);
+                let _ = state.db.update_external_freshness(
+                    &profile_id,
+                    false,
+                    false,
+                    "failed",
+                    Some("sync worker panicked"),
+                    pp,
+                    pu,
+                    pb,
+                );
+            } else {
+                // Mirror the success-path deferred cleanup: a cancelled
+                // panic must not leave a seeded deferred entry behind.
+                state.deferred_on_connect.lock().remove(&profile_id);
             }
             let _ = app_join.emit("profiles-updated", ());
             return Err(e.to_string());
