@@ -16,6 +16,7 @@ export const QuickSetupCard: React.FC<{
   const settings = useSyncStore((s) => s.settings);
   const tools = useSyncStore((s) => s.tools);
   const toolsChecked = useSyncStore((s) => s.toolsChecked);
+  const toolsError = useSyncStore((s) => s.toolsError);
   const cloudProfiles = useSyncStore((s) => s.cloudProfiles);
   const externalProfiles = useSyncStore((s) => s.externalProfiles);
   const setActiveNav = useSyncStore((s) => s.setActiveNav);
@@ -32,12 +33,18 @@ export const QuickSetupCard: React.FC<{
   if (dismissed || !settings || (!toolsChecked && !tools)) return null;
 
   const hasLibraryRoot = Boolean(settings.default_import_root.trim());
-  const enabledCloudCount = tools?.rclone_config_exists
-    ? cloudProfiles.filter(
-        (p) => p.enabled && (tools?.rclone_remotes ?? []).includes(p.remote_name.trim().replace(/:$/, '')),
-      ).length
-    : 0;
-  const hasCloud = enabledCloudCount > 0;
+  // Shared "usable cloud" predicate with Sidebar: the binary must actually
+  // be available (conf-parsed remotes alone do not prove a working setup).
+  const enabledCloudCount =
+    tools?.rclone.available && tools?.rclone_config_exists
+      ? cloudProfiles.filter(
+          (p) => p.enabled && (tools?.rclone_remotes ?? []).includes(p.remote_name.trim().replace(/:$/, '')),
+        ).length
+      : 0;
+  // Probe failed / conf listing failed: status UNKNOWN — never read as
+  // definitively "not set up" (and never auto-hide from it).
+  const cloudUnknown = Boolean((toolsError && !tools) || tools?.remotes_error);
+  const hasCloud = enabledCloudCount > 0 && !cloudUnknown;
   const hasExternal = externalProfiles.some((p) => p.enabled);
   const hasGpxFolder = Boolean(settings.watched_gpx_folder);
   const toolsReady = Boolean(tools?.exiftool.available && tools?.rclone.available);
@@ -158,7 +165,9 @@ export const QuickSetupCard: React.FC<{
                 <div className="muted">
                   {hasCloud
                     ? `${enabledCloudCount} cloud backup folder${enabledCloudCount === 1 ? '' : 's'} set up`
-                    : 'Sign in with Google Drive, OneDrive, or Dropbox (no API key needed) — or import an rclone.conf'}
+                    : cloudUnknown
+                      ? 'Couldn’t check cloud connection status — open Cloud Sync to verify'
+                      : 'Sign in with Google Drive, OneDrive, or Dropbox (no API key needed) — or import an rclone.conf'}
                 </div>
               </div>
             </div>

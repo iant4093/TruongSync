@@ -41,30 +41,35 @@ let syncSeq = 0;
 
 let watcherRetryTimer: number | undefined;
 
+/// Single sequenced writer of maximized/fullscreen state (shared vars +
+/// html classes + listener notify). The caption maximize handler routes
+/// through this instead of writing state itself unsequenced.
+export function requestWindowStateSync(): void {
+  const mySeq = ++syncSeq;
+  try {
+    const win = getCurrentWindow();
+    void Promise.all([
+      win.isMaximized().catch(() => sharedMaximized),
+      win.isFullscreen().catch(() => sharedFullscreen),
+    ]).then(([m, fs]) => {
+      if (mySeq !== syncSeq) return;
+      sharedMaximized = m;
+      sharedFullscreen = fs;
+      document.documentElement.classList.toggle('is-maximized', m);
+      document.documentElement.classList.toggle('is-fullscreen', fs);
+      listeners.forEach((fn) => fn(m));
+    });
+  } catch {
+    // ignore
+  }
+}
+
 export function ensureWindowStateWatcher(): void {
   if (initialized || !isTauri()) return;
   // Synchronous claim: App + CaptionButtons effects fire in the same commit
   // — claiming only in .then() registered duplicate permanent listeners.
   initialized = true;
-  const sync = () => {
-    const mySeq = ++syncSeq;
-    try {
-      const win = getCurrentWindow();
-      void Promise.all([
-        win.isMaximized().catch(() => sharedMaximized),
-        win.isFullscreen().catch(() => sharedFullscreen),
-      ]).then(([m, fs]) => {
-        if (mySeq !== syncSeq) return;
-        sharedMaximized = m;
-        sharedFullscreen = fs;
-        document.documentElement.classList.toggle('is-maximized', m);
-        document.documentElement.classList.toggle('is-fullscreen', fs);
-        listeners.forEach((fn) => fn(m));
-      });
-    } catch {
-      // ignore
-    }
-  };
+  const sync = () => requestWindowStateSync();
   sync();
   try {
     void getCurrentWindow()
@@ -105,14 +110,12 @@ export const WindowsCaptionButtons: React.FC = () => {
         aria-label={maximized ? 'Restore' : 'Maximize'}
         onClick={run(async (w) => {
           await w.toggleMaximize();
-          const m = await w.isMaximized();
-          sharedMaximized = m;
-          setMaximized(m);
+          requestWindowStateSync();
         })}
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
-      <button type="button" className="caption-button caption-close" aria-label="Hide to tray (TruongSync keeps running)" title="Hide to tray — TruongSync keeps running" onClick={run((w) => w.hide())}>
+      <button type="button" className="caption-button caption-close" aria-label="Hide to tray (TruongSync keeps running)" title="Hide to tray — TruongSync keeps running" onClick={run((w) => w.close())}>
         <Glyph kind="close" />
       </button>
     </div>

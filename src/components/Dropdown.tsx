@@ -155,10 +155,26 @@ export function Dropdown<T extends string | number>({
 
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const last = options.length - 1;
+    // Held Enter/Space repeats must not toggle back open (native button
+    // activation on the unprevented repeat keydown) after a selection
+    // closes the menu; Arrow-key repeats stay intentional.
+    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      return;
+    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const step = event.key === 'ArrowDown' ? 1 : -1;
-      const base = effectiveOpen ? activeSafe : Math.max(0, selected);
+      // Closed with no selection in options: virtual base so ArrowDown
+      // lands on the FIRST option and ArrowUp on the LAST (mirrors the
+      // click-open highlight), instead of skipping one.
+      const base = effectiveOpen
+        ? activeSafe
+        : selected >= 0
+          ? selected
+          : step > 0
+            ? -1
+            : options.length;
       const next = Math.min(last, Math.max(0, base + step));
       const opt = options[next];
       if (opt) setActiveKey(opt[0]);

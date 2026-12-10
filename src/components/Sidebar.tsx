@@ -73,11 +73,19 @@ export const Sidebar: React.FC = () => {
     ) {
       return true;
     }
-    if (!p.last_sync_at) return true;
-    const ageMs = Date.now() - Date.parse(p.last_sync_at);
-    return Number.isFinite(ageMs) && ageMs >= p.stale_after_days * 86_400_000;
+    // Mirror FreshnessBadge: base = NEWER of sync/verify; no valid base ⇒
+    // stale (a verify-only profile must not read Pending forever, and an
+    // unparseable timestamp must not read Ready).
+    const candidates = [p.last_sync_at, p.last_verify_at]
+      .map((t) => (t ? Date.parse(t) : NaN))
+      .filter((n) => Number.isFinite(n));
+    if (candidates.length === 0) return true;
+    const ageMs = Date.now() - Math.max(...candidates);
+    return ageMs >= p.stale_after_days * 86_400_000;
   };
   const staleCloud = enabledCloud.some(isStale);
+  const remotesError = tools?.remotes_error ?? null;
+  const toolsUnknown = Boolean(toolsError || remotesError);
 
   return (
     <aside className="app-sidebar">
@@ -122,13 +130,21 @@ export const Sidebar: React.FC = () => {
             <span>Drive</span>
             <span className="row" style={{ gap: 5 }}>
               <span
-                className={`ws-dot ${driveConnected ? (staleCloud ? 'is-warn' : 'is-connected') : ''}`}
+                className={`ws-dot ${
+                  !toolsReady || toolsUnknown
+                    ? ''
+                    : driveConnected
+                      ? staleCloud
+                        ? 'is-warn'
+                        : 'is-connected'
+                      : ''
+                }`}
                 aria-hidden="true"
               />
               <span>
                 {!toolsReady
                   ? 'Checking…'
-                  : toolsError
+                  : toolsUnknown
                     ? 'Check failed'
                     : driveConnected
                       ? staleCloud

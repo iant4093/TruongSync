@@ -82,7 +82,9 @@ function cloudActionLabel(direction: string): string {
 
 export const CloudSyncView: React.FC = () => {
   const cloudProfiles = useSyncStore((s) => s.cloudProfiles);
+  const profilesLoadedFlag = useSyncStore((s) => s.profilesLoadedFlag);
   const tools = useSyncStore((s) => s.tools);
+  const toolsError = useSyncStore((s) => s.toolsError);
   const toolsReady = useSyncStore((s) => s.toolsChecked || s.tools !== null);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
   const refreshTools = useSyncStore((s) => s.refreshTools);
@@ -99,6 +101,7 @@ export const CloudSyncView: React.FC = () => {
   const [oauthBusy, setOauthBusy] = useState(false);
   const [busyMap, setBusyMap] = useState<Record<string, 'verify' | 'sync' | 'restore'>>({});
   const [savingProfile, setSavingProfile] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [verifyReports, setVerifyReports] = useState<Record<string, CloudVerifyReport>>({});
   const [reportSyncStamps, setReportSyncStamps] = useState<Record<string, string>>({});
 
@@ -130,6 +133,18 @@ export const CloudSyncView: React.FC = () => {
       ...BLANK_PROFILE,
       remote_name: tools?.rclone_remotes[0] ?? 'gdrive',
     });
+
+  // Resync the untouched new-profile remote preselection once tools land
+  // (or an account is connected while the editor is open).
+  useEffect(() => {
+    const first = tools?.rclone_remotes[0];
+    if (!first) return;
+    setEditing((cur) =>
+      cur && !cur.id && cur.remote_name === 'gdrive' && first !== 'gdrive'
+        ? { ...cur, remote_name: first }
+        : cur,
+    );
+  }, [tools?.rclone_remotes]);
 
   const setProfileBusy = (id: string, kind: 'verify' | 'sync' | 'restore' | null) => {
     setBusyMap((prev) => {
@@ -182,6 +197,7 @@ export const CloudSyncView: React.FC = () => {
 
   const handleSaveProfile = async () => {
     if (!editing || savingProfile) return;
+    if (deletingId && deletingId === editing.id) return;
     if (!editing.name.trim() || !editing.local_root.trim() || !editing.remote_name.trim()) {
       notifyError('Name, local folder, and remote name are required.');
       return;
@@ -243,9 +259,9 @@ export const CloudSyncView: React.FC = () => {
     try {
       const rep = await api.verifyCloud(profileId, deepMd5);
       const refreshed = await refreshProfiles();
-      const direct = await api.listCloudProfiles().catch(() => null);
+      // Stamp from the SAME object the store/effect compares against (never
+      // a bypassing direct fetch, which can self-invalidate the report).
       const freshProfile =
-        direct?.find((c) => c.id === profileId) ??
         refreshed?.cloudProfiles.find((c) => c.id === profileId) ??
         useSyncStore.getState().cloudProfiles.find((c) => c.id === profileId);
       const checkedMs = Date.parse(rep.checked_at);
@@ -329,12 +345,29 @@ export const CloudSyncView: React.FC = () => {
       } else {
         notifySuccess(`${summary}.`);
       }
-      setVerifyReports((prev) => {
-        const next = { ...prev };
-        delete next[profile.id];
-        return next;
-      });
+      if (res.conflicts_count === 0) {
+        setVerifyReports((prev) => {
+          const next = { ...prev };
+          delete next[profile.id];
+          return next;
+        });
+      }
       await refreshProfiles();
+      if (res.conflicts_count > 0) {
+        // Conflicts were skipped safely, so the report rows are still the
+        // actionable list: keep the report, restamped from the refreshed
+        // profile so the invalidation effect retains it (DriveBackupView
+        // pattern). Deleting it forced a full rescan to recover them.
+        const fresh = useSyncStore
+          .getState()
+          .cloudProfiles.find((c) => c.id === profile.id);
+        if (fresh) {
+          setReportSyncStamps((prev) => ({
+            ...prev,
+            [profile.id]: cloudVerifyStamp(fresh),
+          }));
+        }
+      }
       await refreshJobs();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -349,12 +382,14 @@ export const CloudSyncView: React.FC = () => {
   };
 
   const handleDelete = async (profile: CloudProfile) => {
+    if (deletingId || savingProfile) return;
     const ok = await confirmAction(
       `Remove cloud profile "${profile.name}"?`,
       'Remove Profile',
       'Only removes the sync configuration from TruongSync. No local or Google Drive files are deleted.',
     );
     if (!ok) return;
+    setDeletingId(profile.id);
     try {
       await api.deleteCloudProfile(profile.id);
       setEditing((cur) => (cur?.id === profile.id ? null : cur));
@@ -367,6 +402,8 @@ export const CloudSyncView: React.FC = () => {
       await refreshProfiles();
     } catch (err) {
       notifyError(err, 'Failed to remove cloud profile');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -387,7 +424,13 @@ export const CloudSyncView: React.FC = () => {
             >
               <Link2 size={14} /> Connect Cloud Account
             </button>
-            <button type="button" className="button button-primary" onClick={openNewProfile}>
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={!toolsReady}
+              title={!toolsReady ? 'Waiting for connection check…' : undefined}
+              onClick={openNewProfile}
+            >
               <Plus size={14} /> Add Backup Folder
             </button>
           </>
@@ -398,20 +441,34 @@ export const CloudSyncView: React.FC = () => {
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-body row-between">
           <div className="row-wrap">
-            <Badge tone={!toolsReady ? 'muted' : tools?.rclone.available ? 'ok' : 'danger'}>
+            <Badge
+              tone={
+                !toolsReady ? 'muted' : toolsError ? 'warn' : tools?.rclone.available ? 'ok' : 'danger'
+              }
+            >
               Sync Engine:{' '}
               {!toolsReady
                 ? 'Checking…'
-                : tools?.rclone.available
-                  ? `Ready (${tools.rclone.bundled ? 'Built-in' : tools.rclone.version})`
-                  : 'Not installed'}
+                : toolsError
+                  ? 'Check failed'
+                  : tools?.rclone.available
+                    ? `Ready (${tools.rclone.bundled ? 'Built-in' : tools.rclone.version})`
+                    : 'Not installed'}
             </Badge>
-            <Badge tone={!toolsReady ? 'muted' : tools?.rclone_config_exists ? 'ok' : 'warn'}>
+            <Badge
+              tone={
+                !toolsReady ? 'muted' : toolsError || tools?.remotes_error ? 'warn' : tools?.rclone_config_exists ? 'ok' : 'warn'
+              }
+            >
               {!toolsReady
                 ? 'Checking cloud accounts…'
-                : tools?.rclone_config_exists
-                  ? `Accounts: ${tools.rclone_remotes.join(', ') || 'Connected'}`
-                  : 'No cloud account connected yet'}
+                : toolsError
+                  ? 'Check failed'
+                  : tools?.remotes_error
+                    ? `Accounts check failed (${tools.remotes_error})`
+                    : tools?.rclone_config_exists
+                      ? `Accounts: ${tools.rclone_remotes.join(', ') || 'Connected'}`
+                      : 'No cloud account connected yet'}
             </Badge>
             <Badge>Never Deletes · Duplicate Protection</Badge>
           </div>
@@ -563,7 +620,13 @@ export const CloudSyncView: React.FC = () => {
                     type="button"
                     className="button"
                     onClick={async () => {
-                      const d = await pickDirectory('Choose Folder to Back Up');
+                      let d: string | null;
+                      try {
+                        d = await pickDirectory('Choose Folder to Back Up');
+                      } catch (err) {
+                        notifyError(err, 'Could not open folder picker');
+                        return;
+                      }
                       if (d) setEditing((prev) => (prev ? { ...prev, local_root: d } : prev));
                     }}
                   >
@@ -702,16 +765,35 @@ export const CloudSyncView: React.FC = () => {
       {/* Profile List & Freshness */}
       <SectionTitle>Google Drive Backup Folders</SectionTitle>
       {cloudProfiles.length === 0 ? (
-        <EmptyState
-          icon={<CloudUpload size={28} strokeWidth={1.4} />}
-          title="No Google Drive folders linked yet"
-          description="Pick a folder on your computer (like Photo Dump) and connect it to a folder in Google Drive. Your existing Drive folders work right away."
-          actions={
-            <button type="button" className="button button-primary" onClick={openNewProfile}>
-              <Plus size={14} /> Add Backup Folder
-            </button>
-          }
-        />
+        !profilesLoadedFlag ? (
+          <EmptyState
+            icon={<CloudUpload size={28} strokeWidth={1.4} />}
+            title="Loading backup folders…"
+            description="Still loading your configured folders."
+            actions={
+              <button type="button" className="button" onClick={() => void refreshProfiles()}>
+                <RefreshCw size={14} /> Retry
+              </button>
+            }
+          />
+        ) : (
+          <EmptyState
+            icon={<CloudUpload size={28} strokeWidth={1.4} />}
+            title="No Google Drive folders linked yet"
+            description="Pick a folder on your computer (like Photo Dump) and connect it to a folder in Google Drive. Your existing Drive folders work right away."
+            actions={
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={!toolsReady}
+                title={!toolsReady ? 'Waiting for connection check…' : undefined}
+                onClick={openNewProfile}
+              >
+                <Plus size={14} /> Add Backup Folder
+              </button>
+            }
+          />
+        )
       ) : (
         <div className="stack-md">
           {cloudProfiles.map((p) => {
@@ -815,7 +897,7 @@ export const CloudSyncView: React.FC = () => {
                       type="button"
                       className="icon-button button-danger-quiet"
                       title="Remove profile"
-                      disabled={isBusy}
+                      disabled={isBusy || deletingId === p.id || savingProfile}
                       onClick={() => void handleDelete(p)}
                     >
                       <Trash2 size={14} />

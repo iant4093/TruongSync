@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, vi } from 'vitest';
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { api, formatBytes, formatDurationMs, formatRelativeAge } from '../src/lib/tauri';
 import { FreshnessBadge } from '../src/components/ui';
@@ -10,7 +10,14 @@ import { App } from '../src/App';
 import { useSyncStore } from '../src/store/useSyncStore';
 import { useFeedback } from '../src/store/feedback';
 import { ContextMenuHost } from '../src/components/ContextMenuHost';
-import type { AppSettings, ImportPreset, ToolsStatus } from '../src/types/api';
+import type {
+  AppSettings,
+  CardScanResult,
+  ImportPreset,
+  PipelineSummary,
+  PreflightReport,
+  ToolsStatus,
+} from '../src/types/api';
 
 const BASE_SETTINGS: AppSettings = {
   default_import_root: '',
@@ -41,6 +48,7 @@ const BASE_SETTINGS: AppSettings = {
   rclone_path_override: null,
   exiftool_path_override: null,
   stale_warning_days: 7,
+  backup_exclude_patterns: ['*.sentinel'],
 };
 
 const BASE_PRESET: ImportPreset = {
@@ -66,16 +74,15 @@ describe('TruongSync formatting & UI components', () => {
     localStorage.clear();
     useFeedback.getState().clearAll();
     useFeedback.setState({ toasts: [], confirm: null });
-    useSyncStore.setState({
-      activeNav: 'import',
-      settings: null,
-      tools: null,
-      presets: [],
-      cloudProfiles: [],
-      externalProfiles: [],
-      volumes: [],
-      jobs: [],
-    });
+    // Full reset from initial state: partial field resets leak activeJobs /
+    // toolsChecked / loaded flags into later tests (order dependence).
+    useSyncStore.setState(useSyncStore.getInitialState());
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    // Remove the clipboard stub installed by the context-menu test.
+    delete (navigator as unknown as { clipboard?: unknown }).clipboard;
   });
 
   it('formats bytes and durations cleanly', () => {
@@ -111,6 +118,7 @@ describe('TruongSync formatting & UI components', () => {
       rclone: { available: true, bundled: true, path: '/app/rclone', version: 'v1.76.0' },
       rclone_config_exists: false,
       rclone_remotes: [],
+      remotes_error: null,
     };
     useSyncStore.setState({ settings: BASE_SETTINGS, tools: bundledTools });
     const { rerender } = render(<QuickSetupCard />);
@@ -127,7 +135,10 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.getByText('Tools ready (System ExifTool + Bundled rclone)')).toBeTruthy();
   });
 
-  it('does not reset ImportView user state when background profiles refresh', () => {
+  it('does not reset ImportView user state when background profiles refresh', async () => {
+    const scanSpy = vi
+      .spyOn(api, 'scanCard')
+      .mockResolvedValue(scanResult([{ date: '2026-11-01', raw: 1 }]));
     useSyncStore.setState({
       settings: BASE_SETTINGS,
       presets: [BASE_PRESET],
@@ -136,6 +147,14 @@ describe('TruongSync formatting & UI components', () => {
     });
     render(<ImportView />);
     expect(screen.getByText('SD Card Import')).toBeTruthy();
+    act(() => {
+      useSyncStore.getState().enqueuePendingAutoImportPath('/card');
+    });
+    // Create DISTINCTIVE local user state first (typed shoot name): a mere
+    // static-header assertion passes even if the view remounts/resets.
+    const shootInput = await screen.findByPlaceholderText('e.g., Weekend Shoot');
+    fireEvent.change(shootInput, { target: { value: 'My Distinct Shoot' } });
+    scanSpy.mockRestore();
     // Simulate a background profile refresh event updating store
     act(() => {
       useSyncStore.setState({
@@ -163,9 +182,11 @@ describe('TruongSync formatting & UI components', () => {
         ],
       });
     });
-    // Ensure ImportView still renders cleanly without throwing or crashing
+    // The distinctive typed value must survive the refresh untouched.
     expect(screen.getByText('SD Card Import')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: /Refresh Drives/i }));
+    expect(
+      (screen.getByPlaceholderText('e.g., Weekend Shoot') as HTMLInputElement).value,
+    ).toBe('My Distinct Shoot');
   });
 
   it('renders the Codex Dark shell and primary navigation tabs', () => {
@@ -274,6 +295,7 @@ describe('TruongSync formatting & UI components', () => {
       ignored_mac_metadata_count: 0,
       zero_byte_files: [],
       unreadable_files: [],
+      symlink_warnings: [],
     });
     const ejectSpy = vi.spyOn(api, 'ejectVolume').mockResolvedValue();
 
@@ -341,7 +363,10 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.queryByRole('menu', { name: 'Context menu' })).toBeNull();
   });
 
-  it('supports multi-provider cloud sign-in with collapsible advanced OAuth key guide', () => {
+  it('supports multi-provider cloud sign-in with collapsible advanced OAuth key guide', async () => {
+    const connectSpy = vi
+      .spyOn(api, 'connectGoogleDrive')
+      .mockResolvedValue(['onedrive']);
     useSyncStore.setState({
       settings: BASE_SETTINGS,
       cloudProfiles: [],
@@ -351,6 +376,7 @@ describe('TruongSync formatting & UI components', () => {
         rclone: { available: true, bundled: true, path: '/app/rclone', version: 'v1.76.0' },
         rclone_config_exists: false,
         rclone_remotes: [],
+        remotes_error: null,
       },
     });
 
@@ -365,6 +391,17 @@ describe('TruongSync formatting & UI components', () => {
     fireEvent.click(screen.getByRole('button', { name: 'OneDrive' }));
     expect(screen.getByRole('button', { name: 'Sign in with OneDrive' })).toBeTruthy();
 
+    // Actually exercise sign-in: the provider/remote/blank-credentials wiring
+    // must reach the API (a hardcoded 'drive' would fail this).
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with OneDrive' }));
+    await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
+    expect(connectSpy.mock.calls[0][0]).toBe('onedrive');
+    expect(connectSpy.mock.calls[0][1]).toBe('');
+    expect(connectSpy.mock.calls[0][2]).toBe('');
+    expect(connectSpy.mock.calls[0][3]).toBe('onedrive');
+
+    // Successful sign-in closes the panel; reopen for the provider-guide flow.
+    fireEvent.click(screen.getByRole('button', { name: /Connect Cloud Account/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
     fireEvent.click(screen.getByRole('button', { name: /Advanced: Use your own OAuth Client ID/i }));
     expect(screen.getAllByPlaceholderText('Leave blank for built-in sign-in').length).toBe(2);
@@ -382,7 +419,12 @@ describe('TruongSync formatting & UI components', () => {
     expect((screen.getByDisplayValue('{Year}/{Date} - {ShootName}') as HTMLInputElement).value).toBe(
       '{Year}/{Date} - {ShootName}',
     );
-    expect(screen.getByPlaceholderText('*.lrcat, *.lrdata, *.cosessiondb')).toBeTruthy();
+    // The exclusions input must SHOW the settings value (not just carry a
+    // static placeholder): BASE_SETTINGS sentinel must round-trip to value.
+    const excludesInput = screen.getByPlaceholderText(
+      '*.lrcat, *.lrdata, *.cosessiondb',
+    ) as HTMLInputElement;
+    expect(excludesInput.value).toContain('*.sentinel');
   });
 
   it('shows SD Import Complete badge and real file/byte progress during post-import cloud sync', () => {
@@ -438,7 +480,7 @@ describe('TruongSync formatting & UI components', () => {
     expect(writeText).toHaveBeenLastCalledWith('hello');
   });
 
-  const scanResult = (groups: Array<{ date: string; raw: number }>) => ({
+  const scanResult = (groups: Array<{ date: string; raw: number }>): CardScanResult => ({
     source_root: '/card',
     files: [],
     date_groups: groups.map((g) => ({
@@ -457,9 +499,10 @@ describe('TruongSync formatting & UI components', () => {
     ignored_mac_metadata_count: 0,
     zero_byte_files: [],
     unreadable_files: [],
+    symlink_warnings: [],
     coolpix_raw_count: 0,
   });
-  const preflightOk = {
+  const preflightOk: PreflightReport = {
     source_readable: true,
     source_writable: true,
     dest_free_bytes: 1_000_000_000,
@@ -473,9 +516,9 @@ describe('TruongSync formatting & UI components', () => {
   };
 
   it('copy-mode import reruns preflight via nonce and banner clears on input edit', async () => {
-    const scanSpy = vi.spyOn(api, 'scanCard').mockResolvedValue(scanResult([{ date: '2026-11-01', raw: 1 }]) as never);
-    const preflightSpy = vi.spyOn(api, 'preflightImport').mockResolvedValue(preflightOk as never);
-    const pipelineSpy = vi.spyOn(api, 'runImportPipeline').mockResolvedValue({
+    const scanSpy = vi.spyOn(api, 'scanCard').mockResolvedValue(scanResult([{ date: '2026-11-01', raw: 1 }]));
+    const preflightSpy = vi.spyOn(api, 'preflightImport').mockResolvedValue(preflightOk);
+    const pipelineSummary: PipelineSummary = {
       job_id: 'j1',
       import: {
         files_total: 1,
@@ -486,6 +529,7 @@ describe('TruongSync formatting & UI components', () => {
         duration_ms: 5,
         shoot_roots: [],
         dest_photo_paths: [],
+        skipped_duplicate_photo_paths: [],
         failures: [],
         warnings: [],
       },
@@ -496,7 +540,8 @@ describe('TruongSync formatting & UI components', () => {
       cancelled: false,
       stage_errors: 0,
       notes: [],
-    } as never);
+    };
+    const pipelineSpy = vi.spyOn(api, 'runImportPipeline').mockResolvedValue(pipelineSummary);
     useSyncStore.setState({
       settings: BASE_SETTINGS,
       presets: [{ ...BASE_PRESET, transfer_mode: 'copy' }],
@@ -507,7 +552,7 @@ describe('TruongSync formatting & UI components', () => {
 
     render(<ImportView />);
     act(() => {
-      useSyncStore.getState().setPendingAutoImportPath('/card');
+      useSyncStore.getState().enqueuePendingAutoImportPath('/card');
     });
     const shootInput = await screen.findByPlaceholderText('e.g., Weekend Shoot');
     await waitFor(() => expect(preflightSpy.mock.calls.length).toBeGreaterThanOrEqual(1));
@@ -515,9 +560,24 @@ describe('TruongSync formatting & UI components', () => {
 
     const importBtn = await screen.findByRole('button', { name: /Copy 1 Files/ });
     await waitFor(() => expect((importBtn as HTMLButtonElement).disabled).toBe(false));
+    const preflightBefore = preflightSpy.mock.calls.length;
     fireEvent.click(importBtn);
-    await waitFor(() => expect(preflightSpy.mock.calls.length).toBeGreaterThanOrEqual(2));
-    expect(pipelineSpy).toHaveBeenCalled();
+    // Baseline-relative: the copy-mode nonce rerun must INCREASE the count
+    // past its pre-click value (an absolute ≥2 can pass before the click).
+    await waitFor(() =>
+      expect(preflightSpy.mock.calls.length).toBeGreaterThan(preflightBefore),
+    );
+    expect(pipelineSpy).toHaveBeenCalledTimes(1);
+    expect(pipelineSpy.mock.calls[0][0]).toMatchObject({
+      source_root: '/card',
+      dest_root: BASE_PRESET.root_path,
+      is_move: false,
+    });
+    expect(pipelineSpy.mock.calls[0][0].assignments).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ shoot_name: 'My Shoot' }),
+      ]),
+    );
     expect(await screen.findByText(/Import finished/)).toBeTruthy();
 
     // Editing naming inputs invalidates the stale summary banner.
@@ -531,13 +591,22 @@ describe('TruongSync formatting & UI components', () => {
   it('same-source rescan preserves an excluded date row', async () => {
     const scanSpy = vi
       .spyOn(api, 'scanCard')
-      .mockResolvedValue(
+      .mockResolvedValueOnce(
         scanResult([
           { date: '2026-11-01', raw: 1 },
           { date: '2026-11-02', raw: 1 },
-        ]) as never,
+        ]),
+      )
+      // Second scan adds a THIRD date: distinguishable in the DOM, so the
+      // assertion below proves the rescan RENDERED (not merely invoked).
+      .mockResolvedValueOnce(
+        scanResult([
+          { date: '2026-11-01', raw: 1 },
+          { date: '2026-11-02', raw: 1 },
+          { date: '2026-11-03', raw: 1 },
+        ]),
       );
-    vi.spyOn(api, 'preflightImport').mockResolvedValue(preflightOk as never);
+    vi.spyOn(api, 'preflightImport').mockResolvedValue(preflightOk);
     useSyncStore.setState({
       settings: BASE_SETTINGS,
       presets: [BASE_PRESET],
@@ -548,7 +617,7 @@ describe('TruongSync formatting & UI components', () => {
 
     render(<ImportView />);
     act(() => {
-      useSyncStore.getState().setPendingAutoImportPath('/card');
+      useSyncStore.getState().enqueuePendingAutoImportPath('/card');
     });
     await screen.findAllByPlaceholderText('Shoot name for this date');
     // Exclude the first date.
@@ -557,16 +626,17 @@ describe('TruongSync formatting & UI components', () => {
     fireEvent.click(checkbox);
     expect(screen.getAllByPlaceholderText('Shoot name for this date')).toHaveLength(1);
 
-    // Rescan the SAME source: exclusion must survive (lastGoodSource).
+    // Rescan the SAME source: exclusion must survive (lastGoodSource). The
+    // second scan adds a date, so waiting for 2 included rows proves the
+    // rescan rendered before asserting.
     act(() => {
-      useSyncStore.getState().setPendingAutoImportPath('/card');
+      useSyncStore.getState().enqueuePendingAutoImportPath('/card');
     });
-    await waitFor(() => expect(scanSpy.mock.calls.length).toBeGreaterThanOrEqual(2));
-    // Wait for the rescan render to settle, then assert still excluded.
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    expect(screen.getAllByPlaceholderText('Shoot name for this date')).toHaveLength(1);
+    await waitFor(() =>
+      expect(screen.getAllByPlaceholderText('Shoot name for this date')).toHaveLength(2),
+    );
+    expect(scanSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('2026-11-01')).toBeTruthy();
     scanSpy.mockRestore();
   });
 });

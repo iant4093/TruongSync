@@ -12,7 +12,14 @@ import {
   Usb,
   X,
 } from 'lucide-react';
-import { api, formatBytes, formatDurationMs, pickDirectory, pickFiles } from '../../lib/tauri';
+import {
+  api,
+  formatBytes,
+  formatDurationMs,
+  isTauri,
+  pickDirectory,
+  pickFiles,
+} from '../../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type {
@@ -120,8 +127,10 @@ export const ImportView: React.FC = () => {
         (j) => j.job_kind === 'pipeline' || (!j.job_kind && j.stage === 'import'),
       ) ?? null,
   );
-  const pendingAutoImportPath = useSyncStore((s) => s.pendingAutoImportPath);
-  const setPendingAutoImportPath = useSyncStore((s) => s.setPendingAutoImportPath);
+  const pendingAutoImportPaths = useSyncStore((s) => s.pendingAutoImportPaths);
+  const pendingAutoImportPath = pendingAutoImportPaths[0] ?? null;
+  const removePendingAutoImportPath = useSyncStore((s) => s.removePendingAutoImportPath);
+  const volumesLoadedFlag = useSyncStore((s) => s.volumesLoadedFlag);
   const refreshVolumes = useSyncStore((s) => s.refreshVolumes);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
   const refreshJobs = useSyncStore((s) => s.refreshJobs);
@@ -141,6 +150,11 @@ export const ImportView: React.FC = () => {
   // invalidation when the card is removed/replaced at the same path.
   const scannedVolumeKeyRef = useRef<{ mount: string; uuid: string } | null>(null);
   const planPreviewSeqRef = useRef(0);
+  // Set by post-run programmatic updates (rescan / volume disappearance after
+  // eject): the invalidation effect consumes it to clear the preview WITHOUT
+  // wiping the just-finished run's summary banner.
+  const preserveSummaryRef = useRef(false);
+  const lastSummaryRef = useRef<PipelineSummary | null>(null);
 
   const defaultPreset = presets[0];
   const [selectedPresetId, setSelectedPresetId] = useState(defaultPreset?.id ?? '');
@@ -175,12 +189,16 @@ export const ImportView: React.FC = () => {
     'Travel',
     'Wildlife',
   ]);
-  const usesCategory = /\{category\}/i.test(folderTemplate);
+  const usesCategory = /\{\s*category\s*\}/i.test(folderTemplate);
   const [newCatOpen, setNewCatOpen] = useState(false);
   const [newCatInput, setNewCatInput] = useState('');
   const [dateAssignments, setDateAssignments] = useState<
     Record<string, { shoot_name: string; category: string; folder_date: string; included: boolean }>
   >({});
+  const dateAssignmentsRef = useRef(dateAssignments);
+  dateAssignmentsRef.current = dateAssignments;
+  const categoryRef = useRef(category);
+  categoryRef.current = category;
 
   // Pipeline steps
   const [convertCoolpixToDng, setConvertCoolpixToDng] = useState(true);
@@ -201,9 +219,13 @@ export const ImportView: React.FC = () => {
   const [selectedExternalIds, setSelectedExternalIds] = useState<string[]>([]);
 
   const [running, setRunning] = useState(false);
+  const [cancellingImport, setCancellingImport] = useState(false);
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
   const [lastSummary, setLastSummary] = useState<PipelineSummary | null>(null);
   const [lastExpectedTotal, setLastExpectedTotal] = useState(0);
+  useEffect(() => {
+    lastSummaryRef.current = lastSummary;
+  }, [lastSummary]);
 
   // An external profile only auto-selects when its drive is actually
   // connected right now (disconnected profiles just add a stage error).
@@ -229,8 +251,11 @@ export const ImportView: React.FC = () => {
     if (presetSwitched) {
       // Don't latch hydration until settings (and with it the profile
       // slices loaded in the same batch) are present — otherwise selections
-      // seed from empty arrays and never repopulate.
+      // seed from empty arrays and never repopulate. Volumes arrive on a
+      // separate (often slower) probe: defer external seeding until they
+      // have loaded once, else auto-external selections latch empty forever.
       if (!settings) return;
+      if (isTauri() && !volumesLoadedFlag) return;
       hydratedPresetIdRef.current = p.id;
       prevPresetRef.current = p;
       setDestRoot((cur) => cur || p.root_path || settings?.default_import_root || '');
@@ -285,6 +310,8 @@ export const ImportView: React.FC = () => {
     running,
     cloudProfiles,
     externalProfiles,
+    volumes,
+    volumesLoadedFlag,
   ]);
 
   // Prune deleted cloud/external profile IDs without overriding user selections or transferMode
@@ -304,7 +331,7 @@ export const ImportView: React.FC = () => {
   useEffect(() => {
     if (!pendingAutoImportPath || running || scanning || ejectingPath) return;
     const path = pendingAutoImportPath;
-    setPendingAutoImportPath(null);
+    removePendingAutoImportPath(path);
     void handleScanSource(path);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingAutoImportPath, running, scanning, ejectingPath]);
@@ -319,6 +346,11 @@ export const ImportView: React.FC = () => {
       (v) => v.mount_path === key.mount && v.volume_uuid === key.uuid,
     );
     if (stillThere) return;
+    // Post-eject disappearance is a programmatic consequence of a finished
+    // run: preserve its summary banner (the import already completed).
+    if (lastSummaryRef.current) {
+      preserveSummaryRef.current = true;
+    }
     scannedVolumeKeyRef.current = null;
     scanSeqRef.current += 1;
     planPreviewSeqRef.current += 1;
@@ -340,21 +372,19 @@ export const ImportView: React.FC = () => {
     if (!usesCategory) return;
     const applyCategories = (cats: string[]) => {
       if (cats.length === 0) return;
-      setCategories(cats);
-      setCategory((prev) => (cats.includes(prev) ? prev : cats[0]));
-      setDateAssignments((prev) => {
-        let changed = false;
-        const next: typeof prev = {};
-        for (const [k, row] of Object.entries(prev)) {
-          if (!cats.includes(row.category)) {
-            changed = true;
-            next[k] = { ...row, category: cats[0] };
-          } else {
-            next[k] = row;
-          }
-        }
-        return changed ? next : prev;
-      });
+      // Preserve explicit selections: categories referenced by the global
+      // field or any split row (incl. locally created ones not yet on disk)
+      // are kept and merged into the option list — never silently reset to
+      // cats[0] because one fetched year list lacks them.
+      const referenced = new Set<string>([categoryRef.current]);
+      for (const row of Object.values(dateAssignmentsRef.current)) {
+        if (row.category) referenced.add(row.category);
+      }
+      const merged = [...cats];
+      for (const r of referenced) {
+        if (r && !merged.includes(r)) merged.push(r);
+      }
+      setCategories(merged);
     };
 
     if (!destRoot.trim()) {
@@ -418,6 +448,12 @@ export const ImportView: React.FC = () => {
   useEffect(() => {
     planPreviewSeqRef.current += 1;
     setPlanPreview(null);
+    if (preserveSummaryRef.current) {
+      // Programmatic post-run update (rescan or eject disappearance): keep
+      // the summary the toasts point to ("see details below").
+      preserveSummaryRef.current = false;
+      return;
+    }
     setLastSummary(null);
   }, [
     destRoot,
@@ -443,6 +479,13 @@ export const ImportView: React.FC = () => {
     const sameSource = path === lastGoodSourceRef.current;
     const seq = ++scanSeqRef.current;
     planPreviewSeqRef.current += 1;
+    // A new scan owns the volume identity once it succeeds; clearing the
+    // stale key prevents an unrelated card's disappearance mid-scan from
+    // silently killing THIS scan (key is re-set on success below).
+    scannedVolumeKeyRef.current = null;
+    if (opts?.preserveSummary) {
+      preserveSummaryRef.current = true;
+    }
     if (path !== sourceRoot) {
       setGpxFiles([]);
       setGpxSuggestions([]);
@@ -491,6 +534,17 @@ export const ImportView: React.FC = () => {
               included: true,
             };
           }
+          // Identity-preserving: identical keys + identical row refs ⇒
+          // return prev so dependent effects (summary invalidation) do not
+          // fire on a no-op rescan merge.
+          const prevKeys = Object.keys(prev);
+          const nextKeys = Object.keys(next);
+          if (
+            prevKeys.length === nextKeys.length &&
+            nextKeys.every((k) => prev[k] === next[k])
+          ) {
+            return prev;
+          }
           return next;
         });
       }
@@ -516,7 +570,7 @@ export const ImportView: React.FC = () => {
     } catch (err) {
       if (scanSeqRef.current === seq) {
         const msg = err instanceof Error ? err.message : String(err);
-        const isCancelled = msg.toLowerCase().includes('cancelled');
+        const isCancelled = /\b(Import|Card scan) cancelled\b/i.test(msg);
         const isMissing = msg.toLowerCase().includes('does not exist');
         if (isCancelled || (opts?.silentIfMissing && isMissing)) {
           sourceRootRef.current = '';
@@ -639,10 +693,46 @@ export const ImportView: React.FC = () => {
       type: `{${rawFolder}, ${jpegFolder}, ${videoFolder}}`,
       camera: sampleCamera,
     };
-    const filled = folderTemplate.replace(/\{([A-Za-z]+)\}/g, (match, key: string) => {
-      const val = tokens[key.toLowerCase()];
-      return val !== undefined ? val : match;
-    });
+    // Mirror the backend segment pipeline (split/trim/skip-empty + per-segment
+    // sanitize_segment rules) so the preview states the ACTUAL destination:
+    // illegal chars → '_', leading dots stripped, trailing dots/spaces
+    // trimmed, reserved device names prefixed, empty → 'Untitled'.
+    const sanitizePreviewSegment = (seg: string): string => {
+      let s = seg
+        .trim()
+        .replace(/[<>:"/\\|?*]/g, '_')
+        .replace(/[\u0000-\u001f]/g, '_');
+      while (s.endsWith('.') || s.endsWith(' ')) s = s.slice(0, -1);
+      s = s.replace(/^[. ]+/, '').trim();
+      while (s.startsWith('.')) s = s.replace(/^[. ]+/, '').trim();
+      while (s.endsWith('.') || s.endsWith(' ')) s = s.slice(0, -1);
+      if (!s || s === '..') return 'Untitled';
+      const stem = s.split('.')[0].trimEnd().toUpperCase();
+      if (
+        ['CON', 'PRN', 'AUX', 'NUL', 'COM0', 'LPT0',
+          'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+          'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+          'COM\u00B9', 'COM\u00B2', 'COM\u00B3', 'LPT\u00B9', 'LPT\u00B2', 'LPT\u00B3',
+        ].includes(stem)
+      ) {
+        s = s.length >= 255 ? `${s.slice(0, 254)}` : s;
+        s = `_${s}`;
+      }
+      return s;
+    };
+    const filled = folderTemplate
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((seg) =>
+        seg.replace(/\{\s*([A-Za-z]+)\s*\}/g, (match, key: string) => {
+          const val = tokens[key.toLowerCase()];
+          return val !== undefined ? val : match;
+        }),
+      )
+      .map((seg) => seg.trim())
+      .filter((seg) => seg.length > 0)
+      .map(sanitizePreviewSegment)
+      .join('/');
     return `${rootClean}/${filled}`;
   };
 
@@ -656,6 +746,14 @@ export const ImportView: React.FC = () => {
         })
         .filter((x): x is string => Boolean(x));
       return included.length > 0 ? included : ['Select at least one capture date above'];
+    }
+    if (
+      scan &&
+      scan.date_groups.length === 1 &&
+      dateAssignments[scan.date_groups[0].date] &&
+      !dateAssignments[scan.date_groups[0].date].included
+    ) {
+      return ['This date is excluded — nothing will be imported'];
     }
     return [formatPreviewPath(folderDate, category, shootName)];
   }, [
@@ -873,11 +971,22 @@ export const ImportView: React.FC = () => {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (/cancel/i.test(msg)) {
+      // Match the KNOWN backend phrases only: a bare /cancel/ substring also
+      // fires on user paths like "…\cancelled-shoot\…" in genuine failures.
+      if (/\b(Import|Card scan) cancelled\b/i.test(msg)) {
         notifyInfo('Import cancelled.');
       } else {
         notifyError(err, 'Import failed');
       }
+      // Backend Err is not always a pre-transfer no-op (its own preflight can
+      // bail, execution can fail mid-create): refresh stale state instead of
+      // leaving a green preflight/scan from before the failure.
+      void refreshVolumes();
+      void refreshJobs();
+      planPreviewSeqRef.current += 1;
+      setPlanPreview(null);
+      setPreflight(null);
+      setPreflightNonce((n) => n + 1);
     } finally {
       setRunning(false);
     }
@@ -927,7 +1036,13 @@ export const ImportView: React.FC = () => {
               className="button"
               disabled={running}
               onClick={async () => {
-                const picked = await pickDirectory('Choose SD Card or Source Folder');
+                let picked: string | null;
+                try {
+                  picked = await pickDirectory('Choose SD Card or Source Folder');
+                } catch (err) {
+                  notifyError(err, 'Could not open folder picker');
+                  return;
+                }
                 if (picked) void handleScanSource(picked);
               }}
             >
@@ -959,7 +1074,13 @@ export const ImportView: React.FC = () => {
               className="button button-primary"
               disabled={running}
               onClick={async () => {
-                const picked = await pickDirectory('Choose Source Media Folder');
+                let picked: string | null;
+                try {
+                  picked = await pickDirectory('Choose Source Media Folder');
+                } catch (err) {
+                  notifyError(err, 'Could not open folder picker');
+                  return;
+                }
                 if (picked) void handleScanSource(picked);
               }}
             >
@@ -979,14 +1100,22 @@ export const ImportView: React.FC = () => {
                 role="button"
                 tabIndex={cardDisabled ? -1 : 0}
                 aria-disabled={cardDisabled}
-                data-context-volume-path={v.mount_path}
-                data-context-volume-label={v.label}
+                {...(!isEjecting
+                  ? {
+                      'data-context-volume-path': v.mount_path,
+                      'data-context-volume-label': v.label,
+                    }
+                  : {})}
                 className={`volume-card ${active ? 'is-selected' : ''} ${cardDisabled ? 'is-disabled' : ''}`}
                 onClick={() => {
                   if (!cardDisabled) void handleScanSource(v.mount_path);
                 }}
                 onKeyDown={(e) => {
                   if (cardDisabled) return;
+                  // Nested Eject button: Enter/Space on it must eject, not
+                  // bubble into card activation (click stopPropagation does
+                  // not cover keydown).
+                  if ((e.target as HTMLElement).closest('button')) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     void handleScanSource(v.mount_path);
@@ -1129,14 +1258,27 @@ export const ImportView: React.FC = () => {
                       type="button"
                       className="button"
                       onClick={async () => {
-                        const d = await pickDirectory('Choose Destination Photos Folder');
+                        let d: string | null;
+                        try {
+                          d = await pickDirectory('Choose Destination Photos Folder');
+                        } catch (err) {
+                          notifyError(err, 'Could not open folder picker');
+                          return;
+                        }
                         if (d) {
                           setDestRoot(d);
-                          if (settings && !settings.default_import_root.trim()) {
-                            void api
-                              .saveSettings({ ...settings, default_import_root: d })
-                              .then(() => Promise.all([refreshSettings(), refreshProfiles()]))
-                              .catch(() => {});
+                          // Re-read fresh settings after the async picker:
+                          // spreading the render-time snapshot would silently
+                          // revert concurrent Settings edits. Surface save
+                          // failures instead of swallowing them.
+                          const fresh = useSyncStore.getState().settings;
+                          if (fresh && !fresh.default_import_root.trim()) {
+                            try {
+                              await api.saveSettings({ ...fresh, default_import_root: d });
+                              await Promise.all([refreshSettings(), refreshProfiles()]);
+                            } catch (err) {
+                              notifyError(err, 'Could not save default library root');
+                            }
                           }
                         }
                       }}
@@ -1165,6 +1307,37 @@ export const ImportView: React.FC = () => {
               )}
 
               {!splitByDate || scan.date_groups.length <= 1 ? (
+                <>
+                {scan.date_groups.length === 1 &&
+                  (() => {
+                    const soleDate = scan.date_groups[0].date;
+                    const soleRow = dateAssignments[soleDate];
+                    if (!soleRow || soleRow.included) return null;
+                    return (
+                      <div className="panel" style={{ padding: 10, marginBottom: 10 }}>
+                        <label className="row" style={{ cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={false}
+                            onChange={(e) => {
+                              if (!e.target.checked) return;
+                              setDateAssignments((prev) => ({
+                                ...prev,
+                                [soleDate]: { ...soleRow, included: true },
+                              }));
+                              setShootName(soleRow.shoot_name);
+                              setCategory(soleRow.category);
+                              setFolderDate(soleRow.folder_date || soleDate);
+                            }}
+                          />
+                          <span>
+                            <strong className="mono">{soleDate}</strong> is excluded — nothing
+                            will be imported. Check to include it.
+                          </span>
+                        </label>
+                      </div>
+                    );
+                  })()}
                 <div className={usesCategory ? 'grid-3' : 'grid-2'}>
                   <div className="settings-field" style={{ marginBottom: 0 }}>
                     <span>Shoot Name</span>
@@ -1208,6 +1381,7 @@ export const ImportView: React.FC = () => {
                     />
                   </div>
                 </div>
+                </>
               ) : (
                 <div className="stack">
                   <div className="row-between muted">
@@ -1370,7 +1544,13 @@ export const ImportView: React.FC = () => {
                       type="button"
                       className="button"
                       onClick={async () => {
-                        const files = await pickFiles('Select GPS Track File(s)', ['gpx'], true);
+                        let files: string[];
+                        try {
+                          files = await pickFiles('Select GPS Track File(s)', ['gpx'], true);
+                        } catch (err) {
+                          notifyError(err, 'Could not open file picker');
+                          return;
+                        }
                         if (files.length > 0) {
                           setGpxFiles((prev) => Array.from(new Set([...prev, ...files])));
                         }
@@ -1550,9 +1730,26 @@ export const ImportView: React.FC = () => {
                     <button
                       type="button"
                       className="button button-danger"
-                      onClick={() => void api.cancelActiveJob(importProgress.job_id)}
+                      disabled={cancellingImport}
+                      onClick={async () => {
+                        setCancellingImport(true);
+                        try {
+                          const ok = await api.cancelActiveJob(importProgress.job_id);
+                          if (!ok) {
+                            notifyError(
+                              new Error('No active job matched that cancellation request.'),
+                              'Cancel failed',
+                            );
+                            void refreshJobs();
+                          }
+                        } catch (err) {
+                          notifyError(err, 'Cancel failed');
+                        } finally {
+                          setCancellingImport(false);
+                        }
+                      }}
                     >
-                      Cancel
+                      {cancellingImport ? 'Cancelling…' : 'Cancel'}
                     </button>
                   </div>
                 </div>

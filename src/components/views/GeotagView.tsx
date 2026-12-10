@@ -62,6 +62,10 @@ export const GeotagView: React.FC = () => {
   const tools = useSyncStore((s) => s.tools);
   const toolsReady = useSyncStore((s) => s.toolsChecked || s.tools !== null);
   const refreshJobs = useSyncStore((s) => s.refreshJobs);
+  const activeGeotagJobId = useSyncStore(
+    (s) =>
+      Object.values(s.activeJobs).find((j) => j.job_kind === 'geotag')?.job_id ?? null,
+  );
 
   const [targetFolder, setTargetFolder] = useState('');
   const [gpxFiles, setGpxFiles] = useState<string[]>([]);
@@ -253,7 +257,12 @@ export const GeotagView: React.FC = () => {
       // any retry so already-tagged files are never re-tagged blindly.
       setPlan(null);
       setPreviewSignature(null);
-      notifyError(err, 'Geotagging failed');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/\bcancelled\b/i.test(msg)) {
+        notifyInfo('Geotagging cancelled.');
+      } else {
+        notifyError(err, 'Geotagging failed');
+      }
     } finally {
       setWriting(false);
     }
@@ -489,21 +498,41 @@ export const GeotagView: React.FC = () => {
 
           <div className="row-between">
             <Badge>Photos only (RAW + JPEG) · Videos &amp; unmatched photos skipped</Badge>
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={
-                loading ||
-                writing ||
-                !targetFolder.trim() ||
-                gpxFiles.length === 0 ||
-                !maxGapValid ||
-                !clockOffsetValid
-              }
-              onClick={() => void handlePreview()}
-            >
-              <Play size={14} /> {loading ? 'Matching…' : 'Preview Matches on Map'}
-            </button>
+            <div className="row">
+              {loading && (
+                <button
+                  type="button"
+                  className="button button-danger"
+                  onClick={async () => {
+                    previewSeqRef.current += 1;
+                    setLoading(false);
+                    try {
+                      await api.cancelActiveJob('geotag-preview');
+                    } catch {
+                      // Seq bump already suppresses the stale result/error.
+                    }
+                    notifyInfo('Preview cancelled.');
+                  }}
+                >
+                  Cancel Matching
+                </button>
+              )}
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={
+                  loading ||
+                  writing ||
+                  !targetFolder.trim() ||
+                  gpxFiles.length === 0 ||
+                  !maxGapValid ||
+                  !clockOffsetValid
+                }
+                onClick={() => void handlePreview()}
+              >
+                <Play size={14} /> {loading ? 'Matching…' : 'Preview Matches on Map'}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -570,6 +599,27 @@ export const GeotagView: React.FC = () => {
               ]}
               onChange={setFilter}
             />
+            {writing && (
+              <button
+                type="button"
+                className="button button-danger"
+                onClick={async () => {
+                  try {
+                    const ok = await api.cancelActiveJob(activeGeotagJobId ?? 'geotag');
+                    if (!ok) {
+                      notifyError(
+                        new Error('No active geotag job matched that cancellation request.'),
+                        'Cancel failed',
+                      );
+                    }
+                  } catch (err) {
+                    notifyError(err, 'Cancel failed');
+                  }
+                }}
+              >
+                Cancel Writing
+              </button>
+            )}
             <button
               type="button"
               className="button button-primary"

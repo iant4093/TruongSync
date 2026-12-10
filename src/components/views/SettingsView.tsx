@@ -37,14 +37,22 @@ const FOLDER_TEMPLATE_PRESETS = [
   },
 ] as const;
 
+// Keep in sync with truongsync-db::models::default_backup_exclude_patterns.
 const DEFAULT_EXCLUDES = [
   '*.lrcat',
   '*.lrcat-wal',
   '*.lrcat-shm',
   '*.lrcat.lock',
+  '*.lrcat-journal',
   '*.lrdata',
   '*.cosessiondb',
+  '*.cosessiondb-wal',
+  '*.cosessiondb-shm',
+  '*.cosessiondb-journal',
   '*.cocatalogdb',
+  '*.cocatalogdb-wal',
+  '*.cocatalogdb-shm',
+  '*.cocatalogdb-journal',
 ];
 
 export const SettingsView: React.FC = () => {
@@ -178,24 +186,34 @@ export const SettingsView: React.FC = () => {
 
   const handleSave = async () => {
     if (saving || osAutoLaunchBusy) return;
-    if (!draft.folder_template.trim()) {
+    // Mirror backend functional-blank predicates (save_settings) so invalid
+    // values fail locally instead of at IPC: template of only separators,
+    // date format rendering empty (quoted literals only), type-folder names
+    // of only dots/slashes/spaces or containing separators.
+    if (draft.folder_template.split(/[\\/]/).every((s) => !s.trim())) {
       notifyError('Folder template cannot be empty.');
       return;
     }
-    if (!draft.date_format.trim()) {
+    if (!draft.date_format.replace(/'[^']*'/g, '').trim()) {
       notifyError('Date format cannot be empty.');
       return;
     }
-    if (!draft.raw_folder_name.trim() || !draft.jpeg_folder_name.trim() || !draft.video_folder_name.trim()) {
-      notifyError('RAW, JPEG, and Video subfolder names cannot be empty.');
+    const typeFolderBad = (v: string) =>
+      !v.trim() || v.includes('/') || v.includes('\\') || !v.trim().replace(/^[.\s/\\]+|[.\s/\\]+$/g, '');
+    if (
+      typeFolderBad(draft.raw_folder_name) ||
+      typeFolderBad(draft.jpeg_folder_name) ||
+      typeFolderBad(draft.video_folder_name)
+    ) {
+      notifyError('RAW, JPEG, and Video subfolder names cannot be empty, dots-only, or contain path separators.');
       return;
     }
 
     let bw: number | null = null;
     if (bandwidthText.trim() !== '') {
       const parsed = Number(bandwidthText.trim());
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        notifyError('Bandwidth limit must be a non-negative number (or empty for unlimited).');
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10000) {
+        notifyError('Bandwidth limit must be between 0 and 10000 MB/s (or empty for unlimited).');
         return;
       }
       bw = parsed === 0 ? null : parsed;
@@ -239,16 +257,28 @@ export const SettingsView: React.FC = () => {
       };
       const dirtyAtStart = new Set(dirtyFieldsRef.current);
       await api.saveSettings(next);
-      // Only clear dirty state captured at save start; edits made during the
-      // flight (programmatic) remain dirty instead of being silently dropped.
-      dirtyFieldsRef.current = new Set(
-        [...dirtyFieldsRef.current].filter((f) => !dirtyAtStart.has(f)),
-      );
-      dirtyRef.current = dirtyFieldsRef.current.size > 0;
-      await refreshSettings();
+      const refreshed = await refreshSettings();
+      if (refreshed) {
+        // Only clear dirty state captured at save start; edits made during
+        // the flight remain dirty instead of being silently dropped.
+        dirtyFieldsRef.current = new Set(
+          [...dirtyFieldsRef.current].filter((f) => !dirtyAtStart.has(f)),
+        );
+        dirtyRef.current = dirtyFieldsRef.current.size > 0;
+        notifySuccess('Settings saved.');
+      } else {
+        // Reload failed: the store baseline is still pre-save. Keep the
+        // dirty set so baseline comparisons stay honest (otherwise a later
+        // edit back to the pre-save value reads clean and gets overwritten).
+        for (const f of dirtyAtStart) dirtyFieldsRef.current.add(f);
+        dirtyRef.current = dirtyFieldsRef.current.size > 0;
+        notifyError(
+          new Error('Settings were saved, but the app failed to reload them (values may show stale state).'),
+          'Saved with refresh failure',
+        );
+      }
       await refreshProfiles();
       await refreshTools();
-      notifySuccess('Settings saved.');
     } catch (err) {
       notifyError(err, 'Failed to save settings');
     } finally {
@@ -402,7 +432,13 @@ export const SettingsView: React.FC = () => {
                 type="button"
                 className="button"
                 onClick={async () => {
-                  const d = await pickDirectory('Choose Default Photos Folder');
+                  let d: string | null;
+                  try {
+                    d = await pickDirectory('Choose Default Photos Folder');
+                  } catch (err) {
+                    notifyError(err, 'Could not open folder picker');
+                    return;
+                  }
                   if (d) updateDraft({ default_import_root: d });
                 }}
               >
@@ -590,7 +626,13 @@ export const SettingsView: React.FC = () => {
                 type="button"
                 className="button"
                 onClick={async () => {
-                  const d = await pickDirectory('Select Automatic GPS Tracks Folder');
+                  let d: string | null;
+                  try {
+                    d = await pickDirectory('Select Automatic GPS Tracks Folder');
+                  } catch (err) {
+                    notifyError(err, 'Could not open folder picker');
+                    return;
+                  }
                   if (d) updateDraft({ watched_gpx_folder: d });
                 }}
               >
@@ -610,13 +652,13 @@ export const SettingsView: React.FC = () => {
             <div className="settings-field" style={{ marginBottom: 0 }}>
               <span className="row-between">
                 <span>Custom ExifTool Path (Advanced)</span>
-                <Badge tone={!toolsReady ? 'muted' : tools?.exiftool.available ? 'ok' : toolsError ? 'warn' : 'danger'}>
+                <Badge tone={!toolsReady ? 'muted' : toolsError ? 'warn' : tools?.exiftool.available ? 'ok' : 'danger'}>
                   {!toolsReady
                     ? 'Checking…'
-                    : tools?.exiftool.available
-                      ? `${tools.exiftool.bundled ? 'Built-in · ' : ''}v${tools.exiftool.version}`
-                      : toolsError
-                        ? 'Check failed'
+                    : toolsError
+                      ? 'Check failed'
+                      : tools?.exiftool.available
+                        ? `${tools.exiftool.bundled ? 'Built-in · ' : ''}v${tools.exiftool.version}`
                         : 'Missing'}
                 </Badge>
               </span>
@@ -633,15 +675,15 @@ export const SettingsView: React.FC = () => {
             <div className="settings-field" style={{ marginBottom: 0 }}>
               <span className="row-between">
                 <span>Custom rclone Path (Advanced)</span>
-                <Badge tone={!toolsReady ? 'muted' : tools?.rclone.available ? 'ok' : toolsError ? 'warn' : 'danger'}>
+                <Badge tone={!toolsReady ? 'muted' : toolsError ? 'warn' : tools?.rclone.available ? 'ok' : 'danger'}>
                   {!toolsReady
                     ? 'Checking…'
-                    : tools?.rclone.available
-                      ? tools.rclone.bundled
-                        ? 'Built-in'
-                        : 'Found'
-                      : toolsError
-                        ? 'Check failed'
+                    : toolsError
+                      ? 'Check failed'
+                      : tools?.rclone.available
+                        ? tools.rclone.bundled
+                          ? 'Built-in'
+                          : 'Found'
                         : 'Missing'}
                 </Badge>
               </span>

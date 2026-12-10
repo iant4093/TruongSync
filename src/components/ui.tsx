@@ -44,6 +44,16 @@ export const FreshnessBadge: React.FC<{
   lastStatus: string;
   staleAfterDays: number;
 }> = ({ lastSyncAt, lastVerifyAt, lastStatus, staleAfterDays }) => {
+  // Views are memo keep-mounted (display:none): without a tick, relative-age
+  // labels computed from Date.now() freeze forever in a long-lived tray
+  // session. Recompute every minute (skipped while the document is hidden).
+  const [, setTick] = React.useState(0);
+  React.useEffect(() => {
+    const t = window.setInterval(() => {
+      if (!document.hidden) setTick((n) => n + 1);
+    }, 60_000);
+    return () => window.clearInterval(t);
+  }, []);
   // Age/staleness base = the NEWER of sync/verify: a just-run Check on a
   // never-synced profile must not read "Never synced"/"Stale" forever.
   const verifyNewer =

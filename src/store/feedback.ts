@@ -24,6 +24,7 @@ interface FeedbackState {
   confirm: ConfirmRequest | null;
   push: (toast: Omit<Toast, 'id' | 'tone'> & { tone?: ToastTone }) => number;
   dismiss: (id: number) => void;
+  setToastPaused: (id: number, paused: boolean) => void;
   ask: (request: Omit<ConfirmRequest, 'id' | 'resolve'>) => Promise<boolean>;
   answer: (ok: boolean) => void;
   clearAll: () => void;
@@ -31,33 +32,99 @@ interface FeedbackState {
 
 let nextId = 1;
 
+// Single expiry authority shared by BOTH surfaces (toast stack + status
+// banner): per-toast timers live here, pause counts union hover+focus
+// across surfaces, so neither surface can expire a toast the other is
+// interacting with.
+const expiryTimers = new Map<number, ReturnType<typeof setTimeout>>();
+const expiryDeadlines = new Map<number, number>();
+const expiryRemaining = new Map<number, number>();
+const pauseCounts = new Map<number, number>();
+
+function cleanupToastTimer(id: number) {
+  const t = expiryTimers.get(id);
+  if (t !== undefined) clearTimeout(t);
+  expiryTimers.delete(id);
+  expiryDeadlines.delete(id);
+  expiryRemaining.delete(id);
+  pauseCounts.delete(id);
+}
+
+function armToastTimer(id: number, ms: number) {
+  cleanupToastTimer(id);
+  expiryRemaining.set(id, ms);
+  expiryDeadlines.set(id, Date.now() + ms);
+  expiryTimers.set(
+    id,
+    setTimeout(() => {
+      useFeedback.getState().dismiss(id);
+    }, ms),
+  );
+}
+
 export const useFeedback = create<FeedbackState>((set, get) => ({
   toasts: [],
   confirm: null,
   push: (item) => {
     const id = nextId++;
     const tone = item.tone ?? 'info';
-    set((s) => {
-      const next = [...s.toasts, { ...item, tone, id }];
-      // Cap at 3, but NEVER evict an error and never evict the just-pushed
-      // toast: evict the oldest pre-existing non-error; if none exists, an
-      // error overflows (kept) and a new non-error is dropped instead.
-      while (next.length > 3) {
-        const idx = next.findIndex((t) => t.tone !== 'error' && t.id !== id);
-        if (idx >= 0) {
-          next.splice(idx, 1);
-          continue;
-        }
-        if (tone === 'error') break;
-        const selfIdx = next.findIndex((t) => t.id === id);
-        if (selfIdx >= 0) next.splice(selfIdx, 1);
-        break;
+    const beforeIds = new Set(get().toasts.map((t) => t.id));
+    const next = [...get().toasts, { ...item, tone, id }];
+    // Cap at 3, but NEVER evict an error and never evict the just-pushed
+    // toast: evict the oldest pre-existing non-error; if none exists, an
+    // error overflows (kept) and a new non-error is dropped instead.
+    while (next.length > 3) {
+      const idx = next.findIndex((t) => t.tone !== 'error' && t.id !== id);
+      if (idx >= 0) {
+        next.splice(idx, 1);
+        continue;
       }
-      return { toasts: next };
-    });
+      if (tone === 'error') break;
+      const selfIdx = next.findIndex((t) => t.id === id);
+      if (selfIdx >= 0) next.splice(selfIdx, 1);
+      break;
+    }
+    set({ toasts: next });
+    const kept = new Set(next.map((t) => t.id));
+    for (const oldId of beforeIds) {
+      if (!kept.has(oldId)) cleanupToastTimer(oldId);
+    }
+    if (kept.has(id)) {
+      armToastTimer(id, tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
+    }
     return id;
   },
-  dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+  dismiss: (id) => {
+    cleanupToastTimer(id);
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+  },
+  setToastPaused: (id, paused) => {
+    const count = pauseCounts.get(id) ?? 0;
+    if (paused) {
+      pauseCounts.set(id, count + 1);
+      if (count === 0) {
+        // Running → paused (only on this transition: repeated pauses from
+        // the second input source must not shrink the remaining time).
+        const t = expiryTimers.get(id);
+        if (t !== undefined) clearTimeout(t);
+        expiryTimers.delete(id);
+        const deadline = expiryDeadlines.get(id);
+        if (deadline !== undefined) {
+          expiryRemaining.set(id, Math.max(0, deadline - Date.now()));
+        }
+      }
+    } else {
+      const next = Math.max(0, count - 1);
+      if (next === 0) {
+        pauseCounts.delete(id);
+        if (get().toasts.some((t) => t.id === id)) {
+          armToastTimer(id, expiryRemaining.get(id) ?? TOAST_MS);
+        }
+      } else {
+        pauseCounts.set(id, next);
+      }
+    }
+  },
   ask: (request) =>
     new Promise<boolean>((resolve) => {
       get().confirm?.resolve(false);
@@ -70,6 +137,7 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
   },
   clearAll: () => {
     const cur = get().confirm;
+    for (const id of [...expiryTimers.keys()]) cleanupToastTimer(id);
     set({ toasts: [], confirm: null });
     cur?.resolve(false);
   },
@@ -110,8 +178,9 @@ const errText = (err: unknown): string => {
     parts.push(String(cur));
     break;
   }
-  const text = parts.filter(Boolean).join(' (');
-  return text ? `${text}${parts.length > 1 ? ')' : ''}` : String(err);
+  const clean = parts.filter(Boolean);
+  if (clean.length === 0) return String(err);
+  return clean[0] + (clean.length > 1 ? ` (${clean.slice(1).join(') (')})` : '');
 };
 
 export const notifyInfo = (message: string) =>

@@ -7,6 +7,7 @@ import {
   Eye,
   HardDrive,
   HardDriveDownload,
+  MapPin,
   RefreshCw,
   Scissors,
   Settings,
@@ -106,6 +107,16 @@ export const ContextMenuHost: React.FC = () => {
     setPos({ left: -9999, top: -9999 });
   }, []);
 
+  // Every open path resets to the offscreen sentinel first (keyboard/
+  // synthetic contextmenu replacements have no preceding mousedown close):
+  // the layout effect then measures intrinsic size before clamping.
+  const openMenu = useCallback((x: number, y: number, items: ContextMenuItem[]) => {
+    setPos({ left: -9999, top: -9999 });
+    setMenu({ x, y, items });
+  }, []);
+
+  const editableRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
       const target = event.target instanceof Element ? event.target : null;
@@ -181,7 +192,8 @@ export const ContextMenuHost: React.FC = () => {
             editable.select();
           },
         });
-        setMenu({ x: event.clientX, y: event.clientY, items });
+        editableRef.current = editable;
+        openMenu(event.clientX, event.clientY, items);
         return;
       }
 
@@ -223,7 +235,7 @@ export const ContextMenuHost: React.FC = () => {
               return;
             }
             store.setActiveNav('import');
-            store.setPendingAutoImportPath(volPath);
+            store.enqueuePendingAutoImportPath(volPath);
           },
         });
         items.push({
@@ -263,7 +275,8 @@ export const ContextMenuHost: React.FC = () => {
           icon: <RefreshCw size={13} />,
           onSelect: () => store.refreshVolumes(),
         });
-        setMenu({ x: event.clientX, y: event.clientY, items });
+        editableRef.current = null;
+        openMenu(event.clientX, event.clientY, items);
         return;
       }
 
@@ -296,7 +309,8 @@ export const ContextMenuHost: React.FC = () => {
           dividerBefore: true,
           onSelect: () => store.refreshJobs(),
         });
-        setMenu({ x: event.clientX, y: event.clientY, items });
+        editableRef.current = null;
+        openMenu(event.clientX, event.clientY, items);
         return;
       }
 
@@ -328,6 +342,14 @@ export const ContextMenuHost: React.FC = () => {
           dividerBefore: items.length > 0,
           onSelect: () => store.checkForUpdates(),
         });
+      } else if (nav === 'geotag') {
+        items.push({
+          id: 'refresh-activity',
+          label: 'Refresh Activity',
+          icon: <RefreshCw size={13} />,
+          dividerBefore: items.length > 0,
+          onSelect: () => store.refreshJobs(),
+        });
       } else {
         items.push({
           id: 'refresh-drives',
@@ -344,6 +366,7 @@ export const ContextMenuHost: React.FC = () => {
         icon: React.ReactNode;
       }> = [
         { tab: 'import', label: 'Go to SD Card Import', icon: <HardDriveDownload size={13} /> },
+        { tab: 'geotag', label: 'Go to Geotag', icon: <MapPin size={13} /> },
         { tab: 'cloud', label: 'Go to Cloud Sync', icon: <Cloud size={13} /> },
         { tab: 'backup', label: 'Go to Drive Backup', icon: <HardDrive size={13} /> },
         { tab: 'activity', label: 'Go to Activity', icon: <Activity size={13} /> },
@@ -362,7 +385,8 @@ export const ContextMenuHost: React.FC = () => {
         addedNav = true;
       }
 
-      setMenu({ x: event.clientX, y: event.clientY, items });
+      editableRef.current = null;
+      openMenu(event.clientX, event.clientY, items);
     };
 
     document.addEventListener('contextmenu', onContextMenu);
@@ -398,18 +422,51 @@ export const ContextMenuHost: React.FC = () => {
       close();
     };
     const onDismiss = () => close();
+    // Scrolling the menu ITSELF (overflow content) must not dismiss it;
+    // only background scrolls reposition-dismiss.
+    const onScroll = (event: Event) => {
+      if (
+        event.target instanceof Node &&
+        menuRef.current?.contains(event.target)
+      ) {
+        return;
+      }
+      close();
+    };
+    // Live selection tracking for editable Cut/Copy disabled state: the
+    // menu can be opened with a collapsed caret and a selection made while
+    // it stays open (keyboard extension) — refresh disabled flags then.
+    const onSelectionChange = () => {
+      const el = editableRef.current;
+      if (!el) return;
+      const hasSel = (el.selectionEnd ?? 0) > (el.selectionStart ?? 0);
+      setMenu((cur) => {
+        if (!cur) return cur;
+        let changed = false;
+        const items = cur.items.map((it) => {
+          if ((it.id === 'cut' || it.id === 'copy') && it.disabled === hasSel) {
+            changed = true;
+            return { ...it, disabled: !hasSel };
+          }
+          return it;
+        });
+        return changed ? { ...cur, items } : cur;
+      });
+    };
 
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('selectionchange', onSelectionChange);
     window.addEventListener('blur', onDismiss);
     window.addEventListener('resize', onDismiss);
-    window.addEventListener('scroll', onDismiss, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('keydown', onKey, true);
       document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('selectionchange', onSelectionChange);
       window.removeEventListener('blur', onDismiss);
       window.removeEventListener('resize', onDismiss);
-      window.removeEventListener('scroll', onDismiss, true);
+      window.removeEventListener('scroll', onScroll, true);
       popEscapeLayer(layer);
     };
   }, [menu, close]);

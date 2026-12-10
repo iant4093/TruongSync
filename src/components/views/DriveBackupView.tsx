@@ -237,7 +237,9 @@ export const DriveBackupView: React.FC = () => {
         });
       }
       notifySuccess(`Saved external backup profile "${editing.name}".`);
-      setEditing(null);
+      // Close only if the saved editor is still current (a replacement
+      // editor opened mid-save must not be discarded).
+      setEditing((cur) => (cur?.id === savedId ? null : cur));
       await refreshProfiles();
     } catch (err) {
       notifyError(err, 'Failed to save external profile');
@@ -251,9 +253,8 @@ export const DriveBackupView: React.FC = () => {
     try {
       const rep = await api.verifyExternal(profileId, deepMd5);
       const refreshed = await refreshProfiles();
-      const direct = await api.listExternalProfiles().catch(() => null);
+      // Stamp from the store object (invalidation compares against it).
       const freshProfile =
-        direct?.find((e) => e.id === profileId) ??
         refreshed?.externalProfiles.find((e) => e.id === profileId) ??
         useSyncStore.getState().externalProfiles.find((e) => e.id === profileId);
       const checkedMs = Date.parse(rep.checked_at);
@@ -274,6 +275,10 @@ export const DriveBackupView: React.FC = () => {
         setReports((prev) => ({ ...prev, [profileId]: rep }));
         if (!rep.volume_connected) {
           notifyError('External drive is not currently connected.');
+        } else if (rep.conflicts.length > 0 || rep.backfill_updates.length > 0) {
+          notifyInfo(
+            `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.to_push.length} to drive, ↓${rep.to_pull.length} from drive (${rep.conflicts.length} conflict(s), ${rep.backfill_updates.length} GPS backfill(s) pending).`,
+          );
         } else {
           notifySuccess(
             `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.to_push.length} to drive, ↓${rep.to_pull.length} from drive.`,
@@ -311,7 +316,9 @@ export const DriveBackupView: React.FC = () => {
       const conflicts = res.conflicts_count ?? 0;
       const summary = `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.pushed_count} pushed, ↓${res.pulled_count} pulled${res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} GPS backfills replaced` : ''} (${formatBytes(res.bytes_transferred)})`;
       if (res.failed_count > 0) {
-        notifyError(`${summary} — ${res.failed_count} file(s) failed (see Activity for details).`);
+        notifyError(
+          `${summary} — ${res.failed_count} file(s) failed${conflicts > 0 ? `, ${conflicts} conflict(s) skipped (run Check to see them)` : ''} (see Activity for details).`,
+        );
       } else if (conflicts > 0) {
         notifyInfo(`${summary} — ${conflicts} conflict(s) were skipped and need review (run Check to see them).`);
       } else {
@@ -406,7 +413,7 @@ export const DriveBackupView: React.FC = () => {
             <button type="button" className="button" onClick={() => void refreshVolumes()}>
               <RefreshCw size={14} /> Refresh Drives
             </button>
-            <button type="button" className="button button-primary" onClick={openNewProfile}>
+            <button type="button" className="button button-primary" disabled={savingProfile} onClick={openNewProfile}>
               <Plus size={14} /> Add Backup Drive
             </button>
           </>
@@ -439,7 +446,13 @@ export const DriveBackupView: React.FC = () => {
                     type="button"
                     className="button"
                     onClick={async () => {
-                      const d = await pickDirectory('Choose Folder to Back Up');
+                      let d: string | null;
+                      try {
+                        d = await pickDirectory('Choose Folder to Back Up');
+                      } catch (err) {
+                        notifyError(err, 'Could not open folder picker');
+                        return;
+                      }
                       if (d) setEditing((prev) => (prev ? { ...prev, local_root: d } : prev));
                     }}
                   >
@@ -460,8 +473,7 @@ export const DriveBackupView: React.FC = () => {
                       key={v.mount_path}
                       type="button"
                       className={`chip-button ${
-                        Boolean(editing.volume_uuid) &&
-                        editing.volume_uuid.toLowerCase() === v.volume_uuid.toLowerCase()
+                        matchVolumeStrict(editing, volumes)?.mount_path === v.mount_path
                           ? 'is-selected'
                           : ''
                       }`}
@@ -484,8 +496,20 @@ export const DriveBackupView: React.FC = () => {
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span className="row-between">
                   <span>Drive Name</span>
-                  <Badge tone={editing.volume_uuid ? 'ok' : 'warn'}>
-                    {editing.volume_uuid ? 'Exact drive matched' : 'Name match only'}
+                  <Badge
+                    tone={
+                      editing.volume_uuid
+                        ? matchVolumeStrict(editing, volumes)
+                          ? 'ok'
+                          : 'warn'
+                        : 'warn'
+                    }
+                  >
+                    {editing.volume_uuid
+                      ? matchVolumeStrict(editing, volumes)
+                        ? 'Exact drive matched'
+                        : 'Saved exact ID — not uniquely matched now'
+                      : 'Name match only'}
                   </Badge>
                 </span>
                 <input
@@ -622,7 +646,7 @@ export const DriveBackupView: React.FC = () => {
           title="No external backup drives saved yet"
           description="Plug in your external SSD or hard drive and add it here so TruongSync remembers it and keeps your backups up to date."
           actions={
-            <button type="button" className="button button-primary" onClick={openNewProfile}>
+            <button type="button" className="button button-primary" disabled={savingProfile} onClick={openNewProfile}>
               <Plus size={14} /> Add Backup Drive
             </button>
           }
@@ -725,7 +749,7 @@ export const DriveBackupView: React.FC = () => {
                     <button
                       type="button"
                       className="button button-quiet"
-                      disabled={isBusy}
+                      disabled={isBusy || savingProfile}
                       onClick={() => openEditor(p)}
                     >
                       Edit

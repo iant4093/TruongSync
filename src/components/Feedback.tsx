@@ -1,54 +1,42 @@
 import React, { useCallback, useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { TOAST_ERROR_MS, TOAST_MS, useFeedback, type Toast } from '../store/feedback';
+import { useFeedback, type Toast } from '../store/feedback';
 
+// Expiry/pause is owned by the feedback store (single authority shared by
+// the toast stack and the status banner): components only report
+// hover/focus transitions, balanced on unmount.
 const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
   const dismiss = useFeedback((s) => s.dismiss);
+  const setToastPaused = useFeedback((s) => s.setToastPaused);
   const hovered = useRef(false);
   const focused = useRef(false);
-  const timerRef = useRef<number | undefined>(undefined);
-  const deadlineRef = useRef(0);
-  const remainingRef = useRef(toast.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
-  const arm = useCallback(
-    (ms: number) => {
-      window.clearTimeout(timerRef.current);
-      remainingRef.current = ms;
-      deadlineRef.current = Date.now() + ms;
-      timerRef.current = window.setTimeout(() => dismiss(toast.id), ms);
+  useEffect(
+    () => () => {
+      if (hovered.current) setToastPaused(toast.id, false);
+      if (focused.current) setToastPaused(toast.id, false);
     },
-    [dismiss, toast.id],
+    [toast.id, setToastPaused],
   );
-  const pause = useCallback(() => {
-    window.clearTimeout(timerRef.current);
-    remainingRef.current = Math.max(0, deadlineRef.current - Date.now());
-  }, []);
-  const maybeResume = useCallback(() => {
-    if (!hovered.current && !focused.current) arm(remainingRef.current);
-  }, [arm]);
-  useEffect(() => {
-    arm(toast.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
-    return () => window.clearTimeout(timerRef.current);
-  }, [toast.id, toast.tone, arm]);
   return (
     <div
       className={`toast toast-${toast.tone}`}
       role={toast.tone === 'error' ? 'alert' : 'status'}
       onMouseEnter={() => {
         hovered.current = true;
-        pause();
+        setToastPaused(toast.id, true);
       }}
       onMouseLeave={() => {
         hovered.current = false;
-        maybeResume();
+        setToastPaused(toast.id, false);
       }}
       onFocus={() => {
         focused.current = true;
-        pause();
+        setToastPaused(toast.id, true);
       }}
       onBlur={() => {
         focused.current = false;
-        maybeResume();
+        setToastPaused(toast.id, false);
       }}
     >
       <span className="toast-text">{toast.message}</span>
@@ -151,78 +139,69 @@ export const FeedbackHost: React.FC = () => {
   );
 };
 
+const BannerItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = ({
+  toast,
+  onDismiss,
+}) => {
+  const setToastPaused = useFeedback((s) => s.setToastPaused);
+  const hovered = useRef(false);
+  const focused = useRef(false);
+  useEffect(
+    () => () => {
+      if (hovered.current) setToastPaused(toast.id, false);
+      if (focused.current) setToastPaused(toast.id, false);
+    },
+    [toast.id, setToastPaused],
+  );
+  return (
+    <div
+      className={`status-banner status-${toast.tone}`}
+      title={toast.message}
+      onMouseEnter={() => {
+        hovered.current = true;
+        setToastPaused(toast.id, true);
+      }}
+      onMouseLeave={() => {
+        hovered.current = false;
+        setToastPaused(toast.id, false);
+      }}
+      onFocus={() => {
+        focused.current = true;
+        setToastPaused(toast.id, true);
+      }}
+      onBlur={() => {
+        focused.current = false;
+        setToastPaused(toast.id, false);
+      }}
+    >
+      <span className="status-banner-text">{toast.message}</span>
+      <button
+        type="button"
+        className="status-banner-close"
+        aria-label="Dismiss"
+        onClick={() => onDismiss(toast.id)}
+      >
+        <X size={12} />
+      </button>
+    </div>
+  );
+};
+
 export const StatusBanner: React.FC = () => {
   const latest = useFeedback((s) => s.toasts[s.toasts.length - 1]);
   const dismiss = useFeedback((s) => s.dismiss);
   const dismissedUpTo = useRef(0);
   const visible = latest && latest.id > dismissedUpTo.current ? latest : null;
-  const dismissLatest = useCallback(() => {
-    if (visible) {
-      dismissedUpTo.current = visible.id;
-      dismiss(visible.id);
-    }
-  }, [visible, dismiss]);
-  // Same hover/focus pause-with-remaining as ToastItem: the banner must not
-  // expire (unmounting a focused close button) while interacted with.
-  const hovered = useRef(false);
-  const focused = useRef(false);
-  const timerRef = useRef<number | undefined>(undefined);
-  const deadlineRef = useRef(0);
-  const remainingRef = useRef(TOAST_MS);
-  const armBanner = useCallback(
-    (ms: number) => {
-      window.clearTimeout(timerRef.current);
-      remainingRef.current = ms;
-      deadlineRef.current = Date.now() + ms;
-      timerRef.current = window.setTimeout(dismissLatest, ms);
+  const dismissLatest = useCallback(
+    (id: number) => {
+      dismissedUpTo.current = id;
+      dismiss(id);
     },
-    [dismissLatest],
+    [dismiss],
   );
-  const pauseBanner = useCallback(() => {
-    window.clearTimeout(timerRef.current);
-    remainingRef.current = Math.max(0, deadlineRef.current - Date.now());
-  }, []);
-  const maybeResumeBanner = useCallback(() => {
-    if (!hovered.current && !focused.current) armBanner(remainingRef.current);
-  }, [armBanner]);
-  const visibleId = visible?.id;
-  const visibleTone = visible?.tone;
-  useEffect(() => {
-    if (!visibleId) return;
-    armBanner(visibleTone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
-    return () => window.clearTimeout(timerRef.current);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleId, visibleTone]);
   return (
     <div className="status-banner-slot">
-      {visible && (
-        <div
-          key={visible.id}
-          className={`status-banner status-${visible.tone}`}
-          title={visible.message}
-          onMouseEnter={() => {
-            hovered.current = true;
-            pauseBanner();
-          }}
-          onMouseLeave={() => {
-            hovered.current = false;
-            maybeResumeBanner();
-          }}
-          onFocus={() => {
-            focused.current = true;
-            pauseBanner();
-          }}
-          onBlur={() => {
-            focused.current = false;
-            maybeResumeBanner();
-          }}
-        >
-          <span className="status-banner-text">{visible.message}</span>
-          <button type="button" className="status-banner-close" aria-label="Dismiss" onClick={dismissLatest}>
-            <X size={12} />
-          </button>
-        </div>
-      )}
+      {visible && <BannerItem key={visible.id} toast={visible} onDismiss={dismissLatest} />}
     </div>
   );
 };

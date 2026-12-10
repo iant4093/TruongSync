@@ -6,6 +6,7 @@ export interface BootstrapInfo {
   data_dir: string;
   on_battery: boolean | null;
   initial_import_volume: string | null;
+  pending_import_volumes: string[];
 }
 
 export interface UpdateFeedStatus {

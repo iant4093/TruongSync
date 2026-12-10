@@ -22,7 +22,7 @@ function jobKindLabel(kind: string): string {
     case 'external_sync':
       return 'External Drive';
     case 'external_restore':
-      return 'Drive Restore';
+      return 'External Restore';
     default:
       return kind.replace(/_/g, ' ');
   }
@@ -57,6 +57,7 @@ export const ActivityView: React.FC = () => {
 
   const [filter, setFilter] = useState<'all' | 'pipeline' | 'geotag' | 'cloud' | 'external'>('all');
   const [refreshing, setRefreshing] = useState(false);
+  const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(new Set());
 
   const handleRefresh = async () => {
     if (refreshing) return;
@@ -69,6 +70,8 @@ export const ActivityView: React.FC = () => {
   };
 
   const handleCancel = async (jobId: string) => {
+    if (cancellingIds.has(jobId)) return;
+    setCancellingIds((prev) => new Set(prev).add(jobId));
     try {
       const ok = await api.cancelActiveJob(jobId);
       if (!ok) {
@@ -83,6 +86,12 @@ export const ActivityView: React.FC = () => {
       }
     } catch (err) {
       notifyError(err, 'Cancel failed');
+    } finally {
+      setCancellingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(jobId);
+        return next;
+      });
     }
   };
 
@@ -143,9 +152,10 @@ export const ActivityView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-danger"
+                  disabled={cancellingIds.has(prog.job_id)}
                   onClick={() => void handleCancel(prog.job_id)}
                 >
-                  Cancel Job
+                  {cancellingIds.has(prog.job_id) ? 'Cancelling…' : 'Cancel Job'}
                 </button>
               </div>
             </div>
@@ -221,7 +231,11 @@ export const ActivityView: React.FC = () => {
                     )}
                   </div>
                   <div className="muted tabular">
-                    {formatRelativeAge(j.started_at).label} · {j.files_done} done
+                    {formatRelativeAge(j.started_at).label} ·{' '}
+                    {j.status === 'running' && activeJobs[j.id]
+                      ? activeJobs[j.id].files_done
+                      : j.files_done}{' '}
+                    done
                     {j.files_skipped > 0 ? ` · ${j.files_skipped} skipped` : ''}
                     {j.files_failed > 0 ? ` · ${j.files_failed} failed` : ''}
                     {j.bytes_done > 0 ? ` · ${formatBytes(j.bytes_done)}` : ''}
@@ -231,12 +245,13 @@ export const ActivityView: React.FC = () => {
                   <button
                     type="button"
                     className="button button-danger"
+                    disabled={cancellingIds.has(j.id)}
                     onClick={(e) => {
                       e.stopPropagation();
                       void handleCancel(j.id);
                     }}
                   >
-                    Cancel
+                    {cancellingIds.has(j.id) ? 'Cancelling…' : 'Cancel'}
                   </button>
                 )}
                 <span className="muted">Details →</span>
@@ -264,9 +279,26 @@ export const JobInspectorDrawer: React.FC = () => {
   const [itemsFor, setItemsFor] = useState<string | null>(null);
   const [itemsError, setItemsError] = useState<string | null>(null);
   const [itemsRetry, setItemsRetry] = useState(0);
+  // Snapshot the job record when the inspector opens: the store keeps only
+  // the newest 100 jobs, and falling out of that window must not make the
+  // open drawer vanish (merge fresher list data when present).
+  const [jobSnapshot, setJobSnapshot] = useState<
+    (typeof jobs)[number] | null
+  >(null);
+  useEffect(() => {
+    if (!inspectorJobId) {
+      setJobSnapshot(null);
+      return;
+    }
+    const found = jobs.find((j) => j.id === inspectorJobId);
+    if (found) setJobSnapshot(found);
+  }, [inspectorJobId, jobs]);
 
+  const liveJob = jobs.find((j) => j.id === inspectorJobId) ?? null;
   const selectedJob =
-    activeNav === 'activity' ? (jobs.find((j) => j.id === inspectorJobId) ?? null) : null;
+    activeNav === 'activity'
+      ? (liveJob ?? (jobSnapshot && jobSnapshot.id === inspectorJobId ? jobSnapshot : null))
+      : null;
   const isOpen = Boolean(selectedJob);
 
   useEffect(() => {
@@ -283,24 +315,33 @@ export const JobInspectorDrawer: React.FC = () => {
     }
     let cancelled = false;
     const forId = inspectorJobId;
-    void api
-      .listJobItems(forId, 300)
-      .then((res) => {
-        if (!cancelled) {
-          setItems(res);
-          setItemsFor(forId);
-          setItemsError(null);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setItems([]);
-          setItemsFor(forId);
-          setItemsError(err instanceof Error ? err.message : String(err));
-        }
-      });
+    const load = () =>
+      api
+        .listJobItems(forId, 300)
+        .then((res) => {
+          if (!cancelled) {
+            setItems(res);
+            setItemsFor(forId);
+            setItemsError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setItems([]);
+            setItemsFor(forId);
+            setItemsError(err instanceof Error ? err.message : String(err));
+          }
+        });
+    void load();
+    // While running, intermediate stage-boundary failure items appear in the
+    // DB before finish_job populates counts: poll-refresh the log.
+    let interval: number | undefined;
+    if (selectedJob?.status === 'running') {
+      interval = window.setInterval(() => void load(), 3000);
+    }
     return () => {
       cancelled = true;
+      if (interval !== undefined) window.clearInterval(interval);
     };
   }, [inspectorJobId, itemsRetry, selectedJob?.status, selectedJob?.files_done, selectedJob?.files_failed]);
 
@@ -415,9 +456,7 @@ export const JobInspectorDrawer: React.FC = () => {
             <div>
               <SectionTitle>
                 File Log ({items.length}
-                {selectedJob.files_failed > items.length
-                  ? ` of ${selectedJob.files_failed} failed — showing first ${items.length}`
-                  : ''}
+                {items.length >= 300 ? ' — showing first 300 records' : ''}
                 )
               </SectionTitle>
               <div className="stack">
@@ -436,6 +475,11 @@ export const JobInspectorDrawer: React.FC = () => {
                   </div>
                 ))}
               </div>
+            </div>
+          ) : selectedJob.files_failed > 0 ? (
+            <div className="muted">
+              No per-file log was recorded for this run’s {selectedJob.files_failed} failure(s)
+              (see the error above / Activity history).
             </div>
           ) : null}
         </div>
