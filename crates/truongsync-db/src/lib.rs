@@ -2406,6 +2406,8 @@ mod tests {
         let other = DbHandle {
             conn: std::sync::Arc::clone(&db.conn),
             owner_id: "other-owner".into(),
+            heartbeat_refs: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            heartbeat_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         let foreign = other.create_job("cloud", "Foreign", 0, 0).unwrap();
         let reopened = DbHandle::open(&dir.path().join("state.db")).unwrap();
