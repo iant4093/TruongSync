@@ -466,8 +466,8 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <ToggleRow
-            label="Extra-strict byte verification before clearing SD card"
-            description="Standard mode verifies file size and waits for disk write confirmation. Turn on to re-read every copied file and verify every byte (slower, maximum safety)."
+            label="Byte-verify copies in Copy mode too"
+            description="Move mode always re-reads every copied file and checks every byte before clearing the SD card. Turn on to run the same check in Copy mode (slower)."
             checked={draft.deep_verify_move}
             onChange={(v) => updateDraft({ deep_verify_move: v })}
           />

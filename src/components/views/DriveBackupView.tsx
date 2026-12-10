@@ -63,7 +63,7 @@ function driveActionLabel(direction: string): string {
     case 'pull':
       return 'Copy from Drive';
     case 'backfill_replace':
-      return 'GPS Update';
+      return 'Update';
     case 'tombstone_restore':
       return 'Restore';
     case 'conflict':
@@ -665,7 +665,7 @@ export const DriveBackupView: React.FC = () => {
                           ↓ {rep.to_pull.length} from drive
                         </Badge>
                         {rep.backfill_updates.length > 0 && (
-                          <Badge tone="ok">{rep.backfill_updates.length} GPS updates</Badge>
+                          <Badge tone="ok">{rep.backfill_updates.length} updates</Badge>
                         )}
                         {rep.tombstoned_local.length > 0 && (
                           <Badge>{rep.tombstoned_local.length} removed locally (can Restore)</Badge>

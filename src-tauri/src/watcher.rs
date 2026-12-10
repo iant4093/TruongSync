@@ -237,7 +237,7 @@ pub fn start_background_scheduler(app: AppHandle) {
         let startup_done: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let last_daily_key: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let last_failure: Arc<Mutex<HashMap<String, Instant>>> =
+        let last_failure: Arc<Mutex<HashMap<String, (Instant, u32)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let mut last_battery: Option<bool> = None;
 
@@ -281,7 +281,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                         {
                             continue;
                         }
-                        if recently_attempted(&last_failure.lock(), &key, 15) {
+                        if recently_attempted(&last_failure.lock(), &key) {
                             continue;
                         }
                         let latest_ref = latest_timestamp(
@@ -327,7 +327,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                                         d_done.lock().insert(key, today_c);
                                     }
                                 } else {
-                                    fail_map.lock().insert(key, Instant::now());
+                                    record_failure(&mut fail_map.lock(), key);
                                 }
                             });
                         }
@@ -352,7 +352,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                             let locked = app
                                 .try_state::<AppState>()
                                 .is_some_and(|st| st.is_external_locked(&p.id));
-                            let cooled = recently_attempted(&last_failure.lock(), &key, 15);
+                            let cooled = recently_attempted(&last_failure.lock(), &key);
                             let latest_ref = latest_timestamp(
                                 p.last_sync_at.as_deref(),
                                 p.last_verify_at.as_deref(),
@@ -431,7 +431,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                                             d_done.lock().insert(key, today_c);
                                         }
                                     } else {
-                                        fail_map.lock().insert(key, Instant::now());
+                                        record_failure(&mut fail_map.lock(), key);
                                     }
                                 });
                             }
@@ -445,9 +445,22 @@ pub fn start_background_scheduler(app: AppHandle) {
     });
 }
 
-fn recently_attempted(map: &HashMap<String, Instant>, key: &str, cooldown_mins: u64) -> bool {
+/// Scheduled runs that keep failing (e.g. Google's 750 GB/day upload cap, or one unreadable
+/// file) back off 15 min → 30 → 60 → 120 → 240 → 360 min instead of re-listing the whole
+/// destination every 15 minutes. Any successful run clears the entry.
+fn failure_cooldown(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(5);
+    Duration::from_secs((15u64 << shift).min(360) * 60)
+}
+
+fn recently_attempted(map: &HashMap<String, (Instant, u32)>, key: &str) -> bool {
     map.get(key)
-        .is_some_and(|t| t.elapsed() < Duration::from_secs(cooldown_mins * 60))
+        .is_some_and(|(t, n)| t.elapsed() < failure_cooldown(*n))
+}
+
+fn record_failure(map: &mut HashMap<String, (Instant, u32)>, key: String) {
+    let n = map.get(&key).map_or(0, |(_, n)| *n);
+    map.insert(key, (Instant::now(), n.saturating_add(1)));
 }
 
 fn latest_timestamp<'a>(
@@ -515,4 +528,24 @@ fn is_daily_due(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_scheduled_failures_back_off_to_six_hours() {
+        let mins = |n| failure_cooldown(n).as_secs() / 60;
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7, 50].map(mins),
+            [15, 30, 60, 120, 240, 360, 360, 360]
+        );
+        let mut map = HashMap::new();
+        record_failure(&mut map, "cloud:a".into());
+        record_failure(&mut map, "cloud:a".into());
+        assert_eq!(map["cloud:a"].1, 2);
+        assert!(recently_attempted(&map, "cloud:a"));
+        assert!(!recently_attempted(&map, "cloud:b"));
+    }
 }
