@@ -4969,7 +4969,7 @@ pub fn show_main_window_cmd(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn quit_app_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn quit_app_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     // Claim shutdown-vs-update atomically (try_lock_update cross-checks the
     // same lock): whoever loses refuses cleanly.
     if !state.claim_shutdown() {
@@ -4977,7 +4977,18 @@ pub fn quit_app_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
             "An update is installing; please wait for it to finish before quitting.".into(),
         );
     }
-    let drained = state.cancel_all_and_wait(std::time::Duration::from_secs(2));
+    // Drain off the main thread (sync commands run on it; a 2s sleep-poll
+    // would freeze the UI for the full drain).
+    let quit_app = app.clone();
+    let drained = tokio::task::spawn_blocking(move || {
+        if let Some(st) = quit_app.try_state::<AppState>() {
+            st.cancel_all_and_wait(std::time::Duration::from_secs(2))
+        } else {
+            true
+        }
+    })
+    .await
+    .unwrap_or(false);
     if !drained {
         tracing::warn!("quit: some jobs did not stop within 2s; exiting anyway");
     }
@@ -5001,7 +5012,11 @@ pub struct UpdateFeedStatus {
 pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, String> {
     use tauri_plugin_updater::UpdaterExt;
 
-    let updater = match app.updater() {
+    let updater = match app
+        .updater_builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+    {
         Ok(updater) => updater,
         Err(err) => {
             tracing::debug!("updater unavailable: {err}");
@@ -5035,6 +5050,25 @@ pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, Strin
     }
 }
 
+/// RAII guard for the post-update relaunch marker: removes the marker on
+/// drop unless disarmed (disarmed only after a successful install, when
+/// the marker must survive into the relaunched instance). Covers panic/
+/// early-return paths between marker write and install completion; the
+/// marker also carries the target version so a stranded marker from an
+/// aborted install is discarded at next startup.
+struct PostUpdateMarkerGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PostUpdateMarkerGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Downloads and installs a signed desktop update while guarding against concurrent installs,
 /// cancelling active background jobs cleanly, and marking a clean post-update relaunch.
 #[tauri::command]
@@ -5051,21 +5085,41 @@ pub async fn install_native_update(
     let exit_handle = app.clone();
     let updater = app
         .updater_builder()
+        // Generous TOTAL timeout (plugin timeout includes body streaming):
+        // a stalled feed must not hold the update lock (and quit hostage)
+        // forever, while slow-but-healthy downloads still complete.
+        .timeout(std::time::Duration::from_secs(600))
         .on_before_exit(move || {
+            // Drain ONLY: begin_shutdown/cleanup_before_exit here were
+            // irreversible — on Windows this hook runs BEFORE ShellExecute,
+            // so an installer-launch failure left the app hidden, tray-less,
+            // and permanently quiescing. The pre-install drain + quiesce
+            // guard below provide the protection on every platform.
             if let Some(st) = exit_handle.try_state::<AppState>() {
-                st.begin_shutdown();
                 st.cancel_all_and_wait(std::time::Duration::from_secs(3));
             }
-            exit_handle.cleanup_before_exit();
         })
         .build()
         .map_err(|e| format!("Updater unavailable: {e}"))?;
 
-    let Some(update) = updater
-        .check()
-        .await
-        .map_err(|e| format!("Failed to check for updates: {e}"))?
-    else {
+    // Check with a short cap + quit responsiveness (the builder timeout is
+    // sized for downloads): poll in slices, abort on a quit claim.
+    let mut check_fut = Box::pin(updater.check());
+    let check_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let checked = loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), &mut check_fut).await {
+            Ok(r) => break r,
+            Err(_) => {
+                if state.is_shutting_down() {
+                    return Err("Update check aborted: quit in progress.".into());
+                }
+                if std::time::Instant::now() >= check_deadline {
+                    return Err("Failed to check for updates: timed out after 30s.".into());
+                }
+            }
+        }
+    };
+    let Some(update) = checked.map_err(|e| format!("Failed to check for updates: {e}"))? else {
         return Err("No update available.".to_string());
     };
 
@@ -5078,43 +5132,53 @@ pub async fn install_native_update(
     let dl_counter = Arc::clone(&downloaded);
     let emit_counter = Arc::clone(&last_emitted);
 
-    let bytes = match update
-        .download(
-            move |chunk_len, content_length| {
-                let total_dl =
-                    dl_counter.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
-                let prev = emit_counter.load(Ordering::Relaxed);
-                let should_emit = total_dl.saturating_sub(prev) >= 256 * 1024
-                    || content_length.is_some_and(|total| total_dl >= total);
-                if should_emit {
-                    emit_counter.store(total_dl, Ordering::Relaxed);
-                    let _ = progress_app.emit(
-                        "desktop-update-progress",
-                        serde_json::json!({
-                            "downloaded": total_dl,
-                            "total": content_length,
-                            "finished": false,
-                        }),
-                    );
-                }
-            },
-            move || {
-                // Marker is written later, immediately before install (after
-                // drain): on_download_finish fires BEFORE signature verify,
-                // so a crash/Cmd+Q there would strand a stale marker that
-                // suppresses the next launch's import/autostart-hide.
-                let _ = finish_app.emit(
+    let mut dl_fut = Box::pin(update.download(
+        move |chunk_len, content_length| {
+            let total_dl =
+                dl_counter.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
+            let prev = emit_counter.load(Ordering::Relaxed);
+            let should_emit = total_dl.saturating_sub(prev) >= 256 * 1024
+                || content_length.is_some_and(|total| total_dl >= total);
+            if should_emit {
+                emit_counter.store(total_dl, Ordering::Relaxed);
+                let _ = progress_app.emit(
                     "desktop-update-progress",
                     serde_json::json!({
-                        "downloaded": downloaded.load(Ordering::Relaxed),
-                        "total": serde_json::Value::Null,
-                        "finished": true,
+                        "downloaded": total_dl,
+                        "total": content_length,
+                        "finished": false,
                     }),
                 );
-            },
-        )
-        .await
-    {
+            }
+        },
+        move || {
+            // Marker is written later, immediately before install (after
+            // drain): on_download_finish fires BEFORE signature verify,
+            // so a crash/Cmd+Q there would strand a stale marker that
+            // suppresses the next launch's import/autostart-hide.
+            let _ = finish_app.emit(
+                "desktop-update-progress",
+                serde_json::json!({
+                    "downloaded": downloaded.load(Ordering::Relaxed),
+                    "total": serde_json::Value::Null,
+                    "finished": true,
+                }),
+            );
+        },
+    ));
+    // Poll the download in slices so a quit claim aborts it promptly (no
+    // marker/drain has happened yet, so aborting here is clean).
+    let dl_result = loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(250), &mut dl_fut).await {
+            Ok(r) => break r,
+            Err(_) => {
+                if state.is_shutting_down() {
+                    return Err("Update download aborted: quit in progress.".into());
+                }
+            }
+        }
+    };
+    let bytes = match dl_result {
         Ok(b) => b,
         Err(e) => {
             let _ = std::fs::remove_file(&marker_path);
@@ -5129,6 +5193,14 @@ pub async fn install_native_update(
     let cancel_app = app.clone();
     let drained = tokio::task::spawn_blocking(move || {
         if let Some(st) = cancel_app.try_state::<AppState>() {
+            // Grace first: let in-flight jobs finish naturally for up to 2s
+            // WITHOUT cancelling — an aborted update must not destroy work
+            // that was about to complete anyway. Escalate only after that.
+            let grace_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < grace_deadline && !st.active_cancels.lock().is_empty()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             st.cancel_all_and_wait(std::time::Duration::from_secs(3))
         } else {
             false
@@ -5138,7 +5210,10 @@ pub async fn install_native_update(
     .unwrap_or(false);
     if !drained {
         let _ = std::fs::remove_file(&marker_path);
-        return Err("Background jobs did not stop in time; update aborted before install.".into());
+        return Err(
+            "Background jobs did not stop in time; running jobs were stopped. Update aborted before install."
+                .into(),
+        );
     }
 
     // A quit claimed during download/drain wins: abort before install.
@@ -5148,20 +5223,34 @@ pub async fn install_native_update(
     }
 
     // Write the one-shot relaunch marker only now (verified bytes in hand,
-    // jobs drained, immediately before install) so no crash/kill window
-    // between download-finish and install can strand it.
-    if let Err(e) = std::fs::write(&marker_path, "1") {
+    // jobs drained, immediately before install), version-stamped so a
+    // stranded marker from an aborted install is discarded at next start.
+    // The RAII guard removes it on every failure/panic exit below.
+    if let Err(e) = std::fs::write(&marker_path, env!("CARGO_PKG_VERSION")) {
+        let _ = std::fs::remove_file(&marker_path);
         return Err(format!(
-            "Failed to write the post-update relaunch marker ({e}); update aborted before install."
+            "Failed to write the post-update relaunch marker ({e}); running jobs were stopped. Update aborted before install."
         ));
     }
+    let mut marker_guard = PostUpdateMarkerGuard {
+        path: marker_path.clone(),
+        armed: true,
+    };
 
     if let Err(e) = update.install(bytes) {
-        let _ = std::fs::remove_file(&marker_path);
-        return Err(format!("Failed to install update: {e}"));
+        return Err(format!(
+            "Failed to install update: {e}; running jobs were stopped."
+        ));
     }
+    marker_guard.armed = false;
 
     state.begin_shutdown();
+    // Release the update/quiesce flags BEFORE relaunch: app.restart() (the
+    // fallback path) requests exit, which the ExitRequested guard would
+    // otherwise block while update_running is still set — deadlocking the
+    // restart on a worker thread forever.
+    drop(_update_guard);
+    drop(_quiesce_guard);
     relaunch_after_update(&app);
 }
 
@@ -5180,12 +5269,25 @@ fn relaunch_after_update(app: &AppHandle) -> ! {
                 use std::process::{Command, Stdio};
 
                 let pid = std::process::id().to_string();
+                // Wait generously for THIS pid to die (the old 10s budget
+                // fell into the alive branch, where `open -n` forwards to
+                // the still-living single-instance host and is discarded).
+                // Only once dead: plain open with retries, then -n once.
                 let script = "pid=\"$1\"; app=\"$2\"; i=0; \
-                              while [ \"$i\" -lt 200 ] && kill -0 \"$pid\" 2>/dev/null; do \
+                              while [ \"$i\" -lt 600 ] && kill -0 \"$pid\" 2>/dev/null; do \
                                 sleep 0.05; i=$((i + 1)); \
                               done; \
                               /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              if kill -0 \"$pid\" 2>/dev/null; then /usr/bin/open -n \"$app\"; else /usr/bin/open \"$app\"; fi";
+                              if kill -0 \"$pid\" 2>/dev/null; then \
+                                /usr/bin/open -n \"$app\" >/dev/null 2>&1 || true; \
+                              else \
+                                ok=0; j=0; \
+                                while [ \"$j\" -lt 20 ]; do \
+                                  if /usr/bin/open \"$app\" >/dev/null 2>&1; then ok=1; break; fi; \
+                                  sleep 0.25; j=$((j + 1)); \
+                                done; \
+                                if [ \"$ok\" = \"0\" ]; then /usr/bin/open -n \"$app\" >/dev/null 2>&1 || true; fi; \
+                              fi";
                 let spawned = Command::new("/bin/sh")
                     .arg("-c")
                     .arg(script)
@@ -5224,6 +5326,23 @@ fn macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
     let bundle_root = contents_dir.parent()?;
     if bundle_root.extension() != Some(OsStr::new("app")) {
         return None;
+    }
+    // AppTranslocation paths are deleted when this process exits — the
+    // relaunch script would open a vanished bundle. Resolve the real
+    // on-disk bundle via Spotlight in that case.
+    if bundle_root.to_string_lossy().contains("AppTranslocation") {
+        if let Ok(out) = std::process::Command::new("/usr/bin/mdfind")
+            .args(["-name", "TruongSync.app"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let cand = line.trim();
+                if cand.ends_with(".app") && Path::new(cand).is_dir() {
+                    return Some(PathBuf::from(cand));
+                }
+            }
+        }
     }
     Some(bundle_root.to_path_buf())
 }

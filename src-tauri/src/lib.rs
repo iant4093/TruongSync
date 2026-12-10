@@ -43,7 +43,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let post_update_marker = paths.data_dir.join("post_update_relaunch");
     // Do NOT remove yet: consume at the END of successful setup so a failed
     // start does not burn the one-shot guard.
-    let post_update_relaunch = post_update_marker.exists();
+    // Version-stamped marker: a stranded marker from an aborted install
+    // (file predates the running version) is discarded, not trusted.
+    let post_update_relaunch = post_update_marker.exists()
+        && std::fs::read_to_string(&post_update_marker)
+            .map(|c| c.trim() == env!("CARGO_PKG_VERSION"))
+            .unwrap_or(false);
 
     let cli_args: Vec<String> = arg_strings();
     let initial_vol = if post_update_relaunch {
@@ -326,12 +331,17 @@ pub fn run() {
         }
         // Native Cmd+Q / OS quit must not bypass the update exclusion:
         // refuse the exit while an update install owns the bundle swap.
-        if let tauri::RunEvent::ExitRequested { api, .. } = &event {
-            if app_handle
-                .try_state::<commands::AppState>()
-                .is_some_and(|st| st.is_update_running())
-            {
-                api.prevent_exit();
+        // The claim is atomic under shutdown_lock (no check-then-act race),
+        // and Tauri's own restart exit is exempt (app.restart() delivers
+        // ExitRequested with RESTART_EXIT_CODE; preventing it would strand
+        // the post-update relaunch thread forever).
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+            if *code != Some(tauri::RESTART_EXIT_CODE) {
+                if let Some(st) = app_handle.try_state::<commands::AppState>() {
+                    if !st.claim_shutdown() {
+                        api.prevent_exit();
+                    }
+                }
             }
         }
         if let tauri::RunEvent::Exit = &event {
