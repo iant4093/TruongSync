@@ -244,6 +244,7 @@ export const DriveBackupView: React.FC = () => {
         `Restore missing local files from "${profile.volume_label}"?`,
         'Restore Missing Files',
         'Copies any files from this external drive that are not currently on this computer — including files you previously removed locally. Existing files will not be overwritten.',
+        'primary',
       );
       if (!ok) return;
     }
