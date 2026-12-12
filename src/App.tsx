@@ -65,6 +65,17 @@ export const App: React.FC = () => {
     }
   }, [init]);
 
+  // Command+comma on a Mac, Ctrl+comma on Windows: opens Settings, like other desktop apps.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== ',' || e.repeat || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
+      e.preventDefault();
+      useSyncStore.getState().setActiveNav('settings');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   const frameClass = [
     'app-window-frame studio-shell',
     nativeMacTitlebar ? 'native-titlebar' : '',
