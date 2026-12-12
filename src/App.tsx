@@ -1,10 +1,11 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { BatteryCharging } from 'lucide-react';
-import { isTauri } from './lib/tauri';
+import { api, isTauri } from './lib/tauri';
 import { useSyncStore } from './store/useSyncStore';
 import type { NavTab } from './types/api';
 import { ContextMenuHost } from './components/ContextMenuHost';
 import { FeedbackHost } from './components/Feedback';
+import { UpdateNotice } from './components/UpdateNotice';
 import { Sidebar } from './components/Sidebar';
 import { Badge } from './components/ui';
 import { WindowsCaptionButtons, ensureWindowStateWatcher, isWindowsPlatform } from './components/WindowControls';
@@ -123,6 +124,23 @@ export const App: React.FC = () => {
       <JobInspectorDrawer />
       <ContextMenuHost />
       <FeedbackHost />
+      <UpdateNotice
+        appName="TruongSync"
+        enabled={isTauri()}
+        hidden={activeNav === 'settings'}
+        check={checkUpdateInBackground}
+        onView={() => useSyncStore.getState().setActiveNav('settings')}
+      />
     </div>
   );
 };
+
+/** Background check: a found update also shows its Install button in Settings. */
+async function checkUpdateInBackground(): Promise<string | null> {
+  const store = useSyncStore.getState();
+  if (store.checkingUpdates || store.installingUpdate) return null;
+  const status = await api.checkUpdateFeed();
+  if (!status.available || !status.version) return null;
+  useSyncStore.setState({ updateStatus: status });
+  return status.version;
+}
