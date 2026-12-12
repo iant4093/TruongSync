@@ -1,6 +1,11 @@
 version: 2
 updates:
+  # GitHub Actions only, one grouped pull request a week. App dependencies (cargo, npm, Swift)
+  # are updated on purpose during reviews, not by a stream of bot pull requests.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
