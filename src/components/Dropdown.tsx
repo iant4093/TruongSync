@@ -25,13 +25,14 @@ export function Dropdown<T extends string | number>({
   disabled?: boolean;
 }) {
   const id = useId();
-  const activeNav = useSyncStore((s) => s.activeNav);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLUListElement>(null);
+  const search = useRef({ prefix: '', time: 0 });
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState<CSSProperties>({});
   const selected = options.findIndex(([key]) => key === value);
+  const activeNav = useSyncStore((s) => s.activeNav);
 
   // Close any open portaled menu when switching tabs so hidden views never keep portals visible
   // or swallow Escape key events.
@@ -56,7 +57,7 @@ export function Dropdown<T extends string | number>({
       const below = window.innerHeight - rect.bottom - inset - gap;
       const above = rect.top - inset - gap;
       const upwards = below < Math.min(options.length * 34 + 12, 240) && above > below;
-      const width = Math.min(window.innerWidth - 2 * inset, Math.max(150, rect.width));
+      const width = Math.min(window.innerWidth - 2 * inset, Math.max(148, rect.width));
       setPosition({
         left: Math.max(inset, Math.min(rect.left, window.innerWidth - width - inset)),
         width,
@@ -67,11 +68,17 @@ export function Dropdown<T extends string | number>({
       });
     };
     place();
-    window.addEventListener('resize', place);
-    window.addEventListener('scroll', place, true);
+    let frame = 0;
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(place);
+    };
+    window.addEventListener('resize', schedule);
+    window.addEventListener('scroll', schedule, true);
     return () => {
-      window.removeEventListener('resize', place);
-      window.removeEventListener('scroll', place, true);
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('scroll', schedule, true);
     };
   }, [open, options.length]);
 
@@ -96,26 +103,65 @@ export function Dropdown<T extends string | number>({
       }
     };
     document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('focusin', dismiss);
     document.addEventListener('keydown', onDocKeyDown);
     return () => {
       document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('focusin', dismiss);
       document.removeEventListener('keydown', onDocKeyDown);
       popEscapeLayer(layer);
     };
   }, [open]);
 
+  useLayoutEffect(() => {
+    if (open) menu.current?.children[active]?.scrollIntoView?.({ block: 'nearest' });
+  }, [active, open]);
+
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const { key } = event;
     const last = options.length - 1;
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (key === 'Escape' && open) {
       event.preventDefault();
-      const step = event.key === 'ArrowDown' ? 1 : -1;
-      setActive(open ? Math.min(last, Math.max(0, active + step)) : Math.max(0, selected));
+      event.stopPropagation();
+      setOpen(false);
+    } else if (key === 'Tab') {
+      setOpen(false);
+    } else if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+      event.preventDefault();
+      const step = key === 'ArrowDown' ? 1 : -1;
+      const start = selected < 0 ? (step === 1 ? 0 : last) : selected;
+      setActive(
+        key === 'Home'
+          ? 0
+          : key === 'End'
+            ? last
+            : open
+              ? Math.min(last, Math.max(0, active + step))
+              : start,
+      );
       setOpen(true);
-    } else if (open && (event.key === 'Enter' || event.key === ' ')) {
+    } else if (open && (key === 'Enter' || key === ' ')) {
       event.preventDefault();
       choose(active);
-    } else if (open && event.key === 'Tab') {
-      setOpen(false);
+    } else if (
+      key.length === 1 &&
+      key !== ' ' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      const now = Date.now();
+      const previous = now - search.current.time < 650 ? search.current.prefix : '';
+      const prefix = previous + key.toLocaleLowerCase();
+      search.current = { prefix, time: now };
+      const match = options.findIndex(([, text]) =>
+        text.toLocaleLowerCase().startsWith(prefix),
+      );
+      if (match >= 0) {
+        event.preventDefault();
+        setActive(match);
+        setOpen(true);
+      }
     }
   };
 
@@ -129,9 +175,11 @@ export function Dropdown<T extends string | number>({
         aria-label={label}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
+        aria-activedescendant={open && options[active] ? `${id}-${active}` : undefined}
         disabled={disabled || options.length === 0}
         onClick={() => {
           setActive(Math.max(0, selected));
+          search.current = { prefix: '', time: 0 };
           setOpen(!open);
         }}
         onKeyDown={onKeyDown}
@@ -141,14 +189,22 @@ export function Dropdown<T extends string | number>({
       </button>
       {open &&
         createPortal(
-          <ul ref={menu} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={position}>
+          <ul
+            ref={menu}
+            id={id}
+            role="listbox"
+            aria-label={label}
+            className="dropdown-menu"
+            style={position}
+          >
             {options.map(([key, text], index) => (
               <li
-                key={String(key)}
+                key={key}
+                id={`${id}-${index}`}
                 role="option"
                 aria-selected={key === value}
                 className={index === active ? 'is-highlighted' : undefined}
-                onMouseDown={(e) => e.preventDefault()}
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => choose(index)}
               >
                 <span>{text}</span>
