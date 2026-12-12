@@ -27,3 +27,46 @@ rclone.conf
 *.pem
 .env
 .env.*
+
+# --- OS & Editor ---
+._*
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swo
+
+# --- Local Agent Artifacts, Temp Work & Non-CI Scratch ---
+PLAN.md
+TODO.md
+NOTES.md
+SCRATCH.md
+START_HERE.md
+AGENTS.md
+CLAUDE.md
+.kiro/
+.gemini/
+.claude/
+.cursor/
+.codex/
+.scratch/
+scratch/
+tmp/
+temp/
+local-tests/
+non-ci/
+Evidence/
+TestWork/
+prototypes/
+*.local.sh
+*.local.ps1
+*.local.py
+*.local.mjs
+*.part
+
+# --- Secrets & Signing Keys ---
+!.env.example
+*.p12
+*.mobileprovision
+*client_secret*.json
+*oauth_token*.json
