@@ -2628,6 +2628,13 @@ where
         ));
     }
 
+    // When Drive is full or offline every file can fail; keep the notes saved to run history short.
+    if notes.len() > REPORT_LIST_LIMIT {
+        let more = notes.len() - REPORT_LIST_LIMIT;
+        notes.truncate(REPORT_LIST_LIMIT);
+        notes.push(format!("…and {more} more problems not listed."));
+    }
+
     Ok(CloudSyncResult {
         profile_id: profile.id.clone(),
         downloaded_count,

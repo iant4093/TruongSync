@@ -20,7 +20,9 @@ use truongsync_geo::exiftool::{compute_file_md5, compute_file_md5_with_buf};
 use truongsync_ingest::volumes::{disk_free_bytes, find_mounted_volume, DetectedVolume};
 use walkdir::WalkDir;
 
-use crate::cloud::{cap_list, group_intentional_by_rel, join_rel_path, SyncDiffItem};
+use crate::cloud::{
+    cap_list, group_intentional_by_rel, join_rel_path, SyncDiffItem, REPORT_LIST_LIMIT,
+};
 
 static EXT_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1776,7 +1778,7 @@ where
     // Mandatory final unthrottled mount identity check before declaring sync complete
     check_mount_device_identity(mount_guard)?;
 
-    let failed_list = failures.lock().clone();
+    let mut failed_list = std::mem::take(&mut *failures.lock());
     let failed_count = failed_list.len();
 
     // Update timestamped marker file inside `ext_root` ONLY when writable, zero failures, and opted in
@@ -1833,6 +1835,10 @@ where
         rem_pull,
         rem_bytes as i64,
     )?;
+
+    // A full or unplugged drive can fail every file. failed_count keeps the real number; the
+    // per-file details (saved to run history and sent to the window) stop at REPORT_LIST_LIMIT.
+    failed_list.truncate(REPORT_LIST_LIMIT);
 
     Ok(ExternalSyncResult {
         profile_id: profile.id.clone(),
