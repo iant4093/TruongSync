@@ -274,6 +274,7 @@ export const CloudSyncView: React.FC = () => {
         `Restore missing local files from "${profile.name}"?`,
         'Restore Missing Files',
         'Downloads any files from Google Drive that are not currently on this computer — including files you previously removed locally. Existing files will not be overwritten.',
+        'primary',
       );
       if (!ok) return;
     }

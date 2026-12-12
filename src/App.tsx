@@ -134,7 +134,7 @@ export const App: React.FC = () => {
       </main>
       <JobInspectorDrawer />
       <ContextMenuHost />
-      <FeedbackHost />
+      <FeedbackHost floatingToasts={false} />
       <UpdateNotice
         appName="TruongSync"
         enabled={isTauri()}

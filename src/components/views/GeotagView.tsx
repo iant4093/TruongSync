@@ -184,6 +184,7 @@ export const GeotagView: React.FC = () => {
       `Add GPS locations to ${plan.matched_count} photo(s)?`,
       `Save GPS to ${plan.matched_count} Photos`,
       `Updates RAW and JPEG photos only (${plan.skipped_video_count} videos and ${plan.out_of_range_count} unmatched photos will not be modified).`,
+      'primary',
     );
     if (!ok) return;
     previewSeqRef.current += 1;

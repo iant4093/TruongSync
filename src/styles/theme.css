@@ -251,6 +251,7 @@ input[type='number'].text-input { width: 110px; }
 .toast-success { border-color: #3d5c47; background: var(--ok-bg); }
 .toast-error { border-color: #6b4444; background: var(--danger-bg); color: var(--danger-text); }
 .toast-text { overflow-wrap: anywhere; }
+.toast-undo { min-height: 26px; padding: 3px 10px; }
 .toast-close { width: 24px; height: 24px; flex-shrink: 0; }
 
 .modal-backdrop { position: fixed; inset: 0; z-index: 1500; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .65); }
@@ -258,13 +259,16 @@ input[type='number'].text-input { width: 110px; }
 .confirm-dialog h3 { margin: 0 0 8px; font-size: 16px; }
 .confirm-dialog p { margin: 0 0 16px; color: var(--text-secondary); font-size: 13px; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.confirm-dialog p + .confirm-actions { margin-top: 0; }
 
 .status-banner-slot { min-height: 0; margin-bottom: 6px; }
 .status-banner { display: flex; align-items: center; gap: 6px; padding: 6px 6px 6px 9px; border-radius: 6px; border: 1px solid #3a3a3a; border-left-width: 3px; background: #262626; color: var(--text-secondary); font-size: 12px; }
 .status-success { border-left-color: #5f9b72; }
 .status-info { border-left-color: #8a8a8a; }
 .status-error { border-left-color: #c46a6a; color: var(--danger-text); }
+.status-error .status-banner-text { -webkit-line-clamp: 5; }
 .status-banner-text { flex: 1; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.status-banner-undo { border: 0; background: transparent; color: var(--text-primary); font-size: 12px; text-decoration: underline; padding: 0 2px; cursor: pointer; }
 .status-banner-close { border: 0; background: transparent; color: var(--text-muted); width: 18px; height: 18px; display: grid; place-items: center; border-radius: 4px; flex-shrink: 0; }
 .status-banner-close:hover { color: var(--text-primary); background: #333; }
 
