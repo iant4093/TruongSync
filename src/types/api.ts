@@ -326,6 +326,8 @@ export interface CloudVerifyReport {
   duplicate_remote_paths: string[];
   ignored_mac_metadata_count: number;
   pending_bytes: number;
+  /** Full length of each list; the lists themselves hold only the first few hundred items. */
+  list_totals?: Record<string, number>;
 }
 
 export interface CloudSyncResult {
@@ -356,6 +358,8 @@ export interface ExternalVerifyReport {
   conflicts: SyncDiffItem[];
   ignored_mac_metadata_count: number;
   pending_bytes: number;
+  /** Full length of each list; the lists themselves hold only the first few hundred items. */
+  list_totals?: Record<string, number>;
 }
 
 export interface ExternalSyncResult {

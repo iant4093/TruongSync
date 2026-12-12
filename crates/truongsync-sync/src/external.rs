@@ -20,7 +20,7 @@ use truongsync_geo::exiftool::{compute_file_md5, compute_file_md5_with_buf};
 use truongsync_ingest::volumes::{disk_free_bytes, find_mounted_volume, DetectedVolume};
 use walkdir::WalkDir;
 
-use crate::cloud::{group_intentional_by_rel, join_rel_path, SyncDiffItem};
+use crate::cloud::{cap_list, group_intentional_by_rel, join_rel_path, SyncDiffItem};
 
 static EXT_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -40,6 +40,22 @@ pub struct ExternalVerifyReport {
     pub conflicts: Vec<SyncDiffItem>,
     pub ignored_mac_metadata_count: usize,
     pub pending_bytes: u64,
+    /// Full length of each list, set when the lists are cut for the window (see `for_window`).
+    #[serde(default)]
+    pub list_totals: HashMap<String, usize>,
+}
+
+impl ExternalVerifyReport {
+    /// Cuts every list to `REPORT_LIST_LIMIT` items, keeping the full counts in `list_totals`.
+    pub fn for_window(mut self) -> Self {
+        let t = &mut self.list_totals;
+        cap_list(t, "to_push", &mut self.to_push);
+        cap_list(t, "to_pull", &mut self.to_pull);
+        cap_list(t, "tombstoned_local", &mut self.tombstoned_local);
+        cap_list(t, "backfill_updates", &mut self.backfill_updates);
+        cap_list(t, "conflicts", &mut self.conflicts);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +232,7 @@ pub fn verify_external_profile_cancellable(
             conflicts: Vec::new(),
             ignored_mac_metadata_count: 0,
             pending_bytes: 0,
+            list_totals: HashMap::new(),
         });
     };
     // Verify the resolved mount point is still present, capture device identity, and ensure target doesn't escape via symlink
@@ -825,6 +842,7 @@ fn verify_external_roots_inner(
         conflicts,
         ignored_mac_metadata_count: local_mac + ext_mac,
         pending_bytes,
+        list_totals: HashMap::new(),
     };
 
     Ok(ExternalVerifyContext {

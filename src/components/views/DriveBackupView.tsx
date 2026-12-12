@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { api, formatBytes, pickDirectory } from '../../lib/tauri';
+import { api, formatBytes, listTotal, pickDirectory } from '../../lib/tauri';
 import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { ExternalProfile, ExternalVerifyReport } from '../../types/api';
@@ -218,7 +218,7 @@ export const DriveBackupView: React.FC = () => {
           notifyError('External drive is not currently connected.');
         } else {
           notifySuccess(
-            `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.to_push.length} to drive, ↓${rep.to_pull.length} from drive.`,
+            `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${listTotal(rep, 'to_push')} to drive, ↓${listTotal(rep, 'to_pull')} from drive.`,
           );
         }
       } else {
@@ -658,27 +658,27 @@ export const DriveBackupView: React.FC = () => {
                         <Badge tone="ok">
                           <CheckCircle2 size={12} /> {rep.up_to_date_count.toLocaleString()} up to date
                         </Badge>
-                        <Badge tone={rep.to_push.length > 0 ? 'info' : 'muted'}>
-                          ↑ {rep.to_push.length} to drive
+                        <Badge tone={listTotal(rep, 'to_push') > 0 ? 'info' : 'muted'}>
+                          ↑ {listTotal(rep, 'to_push')} to drive
                         </Badge>
-                        <Badge tone={rep.to_pull.length > 0 ? 'info' : 'muted'}>
-                          ↓ {rep.to_pull.length} from drive
+                        <Badge tone={listTotal(rep, 'to_pull') > 0 ? 'info' : 'muted'}>
+                          ↓ {listTotal(rep, 'to_pull')} from drive
                         </Badge>
-                        {rep.backfill_updates.length > 0 && (
-                          <Badge tone="ok">{rep.backfill_updates.length} updates</Badge>
+                        {listTotal(rep, 'backfill_updates') > 0 && (
+                          <Badge tone="ok">{listTotal(rep, 'backfill_updates')} updates</Badge>
                         )}
-                        {rep.tombstoned_local.length > 0 && (
-                          <Badge>{rep.tombstoned_local.length} removed locally (can Restore)</Badge>
+                        {listTotal(rep, 'tombstoned_local') > 0 && (
+                          <Badge>{listTotal(rep, 'tombstoned_local')} removed locally (can Restore)</Badge>
                         )}
-                        {rep.conflicts.length > 0 && (
-                          <Badge tone="danger">{rep.conflicts.length} conflicts</Badge>
+                        {listTotal(rep, 'conflicts') > 0 && (
+                          <Badge tone="danger">{listTotal(rep, 'conflicts')} conflicts</Badge>
                         )}
                         <Badge>{formatBytes(rep.pending_bytes)} pending</Badge>
                       </div>
                       <div className="row">
-                        {(rep.to_push.length > 0 ||
-                          rep.to_pull.length > 0 ||
-                          rep.backfill_updates.length > 0) && (
+                        {(listTotal(rep, 'to_push') > 0 ||
+                          listTotal(rep, 'to_pull') > 0 ||
+                          listTotal(rep, 'backfill_updates') > 0) && (
                           <button
                             type="button"
                             className="button button-primary"
@@ -699,10 +699,10 @@ export const DriveBackupView: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                    {(rep.to_push.length > 0 ||
-                      rep.to_pull.length > 0 ||
-                      rep.backfill_updates.length > 0 ||
-                      rep.conflicts.length > 0) && (
+                    {(listTotal(rep, 'to_push') > 0 ||
+                      listTotal(rep, 'to_pull') > 0 ||
+                      listTotal(rep, 'backfill_updates') > 0 ||
+                      listTotal(rep, 'conflicts') > 0) && (
                       <div className="data-table-wrap">
                         <table className="data-table">
                           <thead>
