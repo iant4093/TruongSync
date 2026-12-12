@@ -2272,7 +2272,7 @@ pub async fn verify_cloud_cmd(
     }
     let report = res.map_err(map_err)?;
     let _ = app.emit("profiles-updated", ());
-    Ok(report)
+    Ok(report.for_window())
 }
 
 #[tauri::command]
@@ -2508,7 +2508,7 @@ pub async fn verify_external_cmd(
     }
     let report = res.map_err(map_err)?;
     let _ = app.emit("profiles-updated", ());
-    Ok(report)
+    Ok(report.for_window())
 }
 
 #[tauri::command]

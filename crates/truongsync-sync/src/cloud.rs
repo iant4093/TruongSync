@@ -45,6 +45,39 @@ pub struct CloudVerifyReport {
     pub duplicate_remote_paths: Vec<String>,
     pub ignored_mac_metadata_count: usize,
     pub pending_bytes: u64,
+    /// Full length of each list, set when the lists are cut for the window (see `for_window`).
+    #[serde(default)]
+    pub list_totals: HashMap<String, usize>,
+}
+
+/// The window shows at most the first 150 rows of a verify report. A first check of a big
+/// library can list hundreds of thousands of files, which as one IPC message would freeze it.
+pub const REPORT_LIST_LIMIT: usize = 200;
+
+/// Records `list`'s full length under `name` and keeps only its first `REPORT_LIST_LIMIT` items.
+pub(crate) fn cap_list<T>(totals: &mut HashMap<String, usize>, name: &str, list: &mut Vec<T>) {
+    totals.insert(name.to_string(), list.len());
+    list.truncate(REPORT_LIST_LIMIT);
+    list.shrink_to_fit();
+}
+
+impl CloudVerifyReport {
+    /// Cuts every list to `REPORT_LIST_LIMIT` items, keeping the full counts in `list_totals`.
+    pub fn for_window(mut self) -> Self {
+        let t = &mut self.list_totals;
+        cap_list(t, "missing_on_remote", &mut self.missing_on_remote);
+        cap_list(t, "missing_on_local", &mut self.missing_on_local);
+        cap_list(t, "tombstoned_local", &mut self.tombstoned_local);
+        cap_list(t, "backfill_updates", &mut self.backfill_updates);
+        cap_list(t, "conflicts", &mut self.conflicts);
+        cap_list(t, "cross_path_duplicates", &mut self.cross_path_duplicates);
+        cap_list(
+            t,
+            "duplicate_remote_paths",
+            &mut self.duplicate_remote_paths,
+        );
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1739,6 +1772,7 @@ fn verify_cloud_inner(
         duplicate_remote_paths,
         ignored_mac_metadata_count: local_mac + remote_mac,
         pending_bytes,
+        list_totals: HashMap::new(),
     };
 
     Ok(CloudVerifyContext {
@@ -2594,6 +2628,13 @@ where
         ));
     }
 
+    // When Drive is full or offline every file can fail; keep the notes saved to run history short.
+    if notes.len() > REPORT_LIST_LIMIT {
+        let more = notes.len() - REPORT_LIST_LIMIT;
+        notes.truncate(REPORT_LIST_LIMIT);
+        notes.push(format!("…and {more} more problems not listed."));
+    }
+
     Ok(CloudSyncResult {
         profile_id: profile.id.clone(),
         downloaded_count,
@@ -2627,6 +2668,40 @@ mod tests {
         assert_eq!(cached_local_md5(p, 100, 5).as_deref(), Some("abc"));
         assert_eq!(cached_local_md5(p, 101, 5), None);
         assert_eq!(cached_local_md5(p, 100, 6), None);
+    }
+
+    #[test]
+    fn report_for_window_keeps_full_counts() {
+        let item = |i: usize| SyncDiffItem {
+            rel_path: format!("DCIM/IMG_{i}.CR3"),
+            direction: "upload".into(),
+            local_bytes: Some(1),
+            remote_bytes: None,
+            note: None,
+        };
+        let report = CloudVerifyReport {
+            profile_id: "p".into(),
+            checked_at: "now".into(),
+            local_file_count: 300_000,
+            remote_file_count: 0,
+            up_to_date_count: 0,
+            missing_on_remote: (0..300_000).map(item).collect(),
+            missing_on_local: vec![item(1)],
+            tombstoned_local: Vec::new(),
+            backfill_updates: Vec::new(),
+            conflicts: Vec::new(),
+            cross_path_duplicates: Vec::new(),
+            duplicate_remote_paths: Vec::new(),
+            ignored_mac_metadata_count: 0,
+            pending_bytes: 300_000,
+            list_totals: HashMap::new(),
+        }
+        .for_window();
+        assert_eq!(report.missing_on_remote.len(), REPORT_LIST_LIMIT);
+        assert_eq!(report.list_totals["missing_on_remote"], 300_000);
+        assert_eq!(report.missing_on_local.len(), 1);
+        assert_eq!(report.list_totals["missing_on_local"], 1);
+        assert_eq!(report.list_totals["conflicts"], 0);
     }
 
     fn remote_meta(raw_path: &str, size: u64, md5: Option<&str>) -> RemoteFileMeta {

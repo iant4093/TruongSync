@@ -12,7 +12,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { api, formatBytes, pickDirectory, pickFiles } from '../../lib/tauri';
+import { api, formatBytes, listTotal, pickDirectory, pickFiles } from '../../lib/tauri';
 import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { CloudProfile, CloudVerifyReport } from '../../types/api';
@@ -243,13 +243,13 @@ export const CloudSyncView: React.FC = () => {
         setReportSyncStamps((prev) => ({ ...prev, [profileId]: cloudVerifyStamp(freshProfile) }));
         setVerifyReports((prev) => ({ ...prev, [profileId]: rep }));
         const isPushOnly = freshProfile.direction === 'push_only';
-        const dupCount = rep.cross_path_duplicates?.length ?? 0;
+        const dupCount = listTotal(rep, 'cross_path_duplicates');
         const dupSuffix =
           dupCount > 0 ? `, ${dupCount} duplicate${dupCount === 1 ? '' : 's'} already on Drive (skipped)` : '';
         notifySuccess(
           isPushOnly
-            ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} to upload${dupSuffix}.`
-            : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${rep.missing_on_remote.length} upload, ↓${rep.missing_on_local.length} download${dupSuffix}.`,
+            ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${listTotal(rep, 'missing_on_remote')} to upload${dupSuffix}.`
+            : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${listTotal(rep, 'missing_on_remote')} upload, ↓${listTotal(rep, 'missing_on_local')} download${dupSuffix}.`,
         );
       } else {
         setVerifyReports((prev) => {
@@ -781,39 +781,39 @@ export const CloudSyncView: React.FC = () => {
                         <Badge tone="ok">
                           <CheckCircle2 size={12} /> {report.up_to_date_count.toLocaleString()} up to date
                         </Badge>
-                        <Badge tone={report.missing_on_remote.length > 0 ? 'info' : 'muted'}>
-                          ↑ {report.missing_on_remote.length} to upload
+                        <Badge tone={listTotal(report, 'missing_on_remote') > 0 ? 'info' : 'muted'}>
+                          ↑ {listTotal(report, 'missing_on_remote')} to upload
                         </Badge>
                         {isPushOnly ? (
                           <Badge>Upload Only (Drive downloads off)</Badge>
                         ) : (
-                          <Badge tone={report.missing_on_local.length > 0 ? 'info' : 'muted'}>
-                            ↓ {report.missing_on_local.length} new on Drive
+                          <Badge tone={listTotal(report, 'missing_on_local') > 0 ? 'info' : 'muted'}>
+                            ↓ {listTotal(report, 'missing_on_local')} new on Drive
                           </Badge>
                         )}
-                        {report.backfill_updates.length > 0 && (
-                          <Badge tone="ok">{report.backfill_updates.length} updates</Badge>
+                        {listTotal(report, 'backfill_updates') > 0 && (
+                          <Badge tone="ok">{listTotal(report, 'backfill_updates')} updates</Badge>
                         )}
-                        {report.tombstoned_local.length > 0 && (
-                          <Badge>{report.tombstoned_local.length} removed locally (can Restore)</Badge>
+                        {listTotal(report, 'tombstoned_local') > 0 && (
+                          <Badge>{listTotal(report, 'tombstoned_local')} removed locally (can Restore)</Badge>
                         )}
-                        {report.conflicts.length > 0 && (
-                          <Badge tone="danger">{report.conflicts.length} conflicts</Badge>
+                        {listTotal(report, 'conflicts') > 0 && (
+                          <Badge tone="danger">{listTotal(report, 'conflicts')} conflicts</Badge>
                         )}
-                        {(report.cross_path_duplicates?.length ?? 0) > 0 && (
+                        {listTotal(report, 'cross_path_duplicates') > 0 && (
                           <Badge tone="warn">
-                            {report.cross_path_duplicates.length} duplicate
-                            {report.cross_path_duplicates.length === 1 ? '' : 's'} already on Drive (skipped)
+                            {listTotal(report, 'cross_path_duplicates')} duplicate
+                            {listTotal(report, 'cross_path_duplicates') === 1 ? '' : 's'} already on Drive (skipped)
                           </Badge>
                         )}
-                        {report.duplicate_remote_paths.length > 0 && (
-                          <Badge tone="warn">{report.duplicate_remote_paths.length} duplicate Drive paths</Badge>
+                        {listTotal(report, 'duplicate_remote_paths') > 0 && (
+                          <Badge tone="warn">{listTotal(report, 'duplicate_remote_paths')} duplicate Drive paths</Badge>
                         )}
                       </div>
                       <div className="row">
-                        {(report.missing_on_remote.length > 0 ||
-                          report.missing_on_local.length > 0 ||
-                          report.backfill_updates.length > 0) && (
+                        {(listTotal(report, 'missing_on_remote') > 0 ||
+                          listTotal(report, 'missing_on_local') > 0 ||
+                          listTotal(report, 'backfill_updates') > 0) && (
                           <button
                             type="button"
                             className="button button-primary"
@@ -833,11 +833,11 @@ export const CloudSyncView: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                    {(report.missing_on_remote.length > 0 ||
-                      report.missing_on_local.length > 0 ||
-                      report.backfill_updates.length > 0 ||
-                      report.conflicts.length > 0 ||
-                      (report.cross_path_duplicates?.length ?? 0) > 0) && (
+                    {(listTotal(report, 'missing_on_remote') > 0 ||
+                      listTotal(report, 'missing_on_local') > 0 ||
+                      listTotal(report, 'backfill_updates') > 0 ||
+                      listTotal(report, 'conflicts') > 0 ||
+                      listTotal(report, 'cross_path_duplicates') > 0) && (
                       <div className="data-table-wrap">
                         <table className="data-table">
                           <thead>

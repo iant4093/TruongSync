@@ -157,6 +157,15 @@ export const api = {
     invoke<JobItemRecord[]>('list_job_items', { jobId, limit }),
 };
 
+/** How many items a verify report list really has (the lists sent to the window are cut short). */
+export function listTotal<R extends { list_totals?: Record<string, number> }>(
+  report: R,
+  key: keyof R & string,
+): number {
+  const list: unknown = report[key];
+  return report.list_totals?.[key] ?? (Array.isArray(list) ? list.length : 0);
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes)) return '—';
   if (bytes < 1024) return `${bytes} B`;
