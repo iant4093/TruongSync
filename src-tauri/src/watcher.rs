@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
-use truongsync_ingest::volumes::{list_mounted_volumes, DetectedVolume};
+use truongsync_ingest::volumes::{fast_volume_snapshot, list_mounted_volumes, DetectedVolume};
 
 use crate::commands::{
     run_locked_cloud_sync_background, run_locked_external_sync_background, AppState,
@@ -40,40 +40,25 @@ fn external_profile_matches_volume(
     !p.volume_label.trim().is_empty() && p.volume_label.eq_ignore_ascii_case(&vol.label)
 }
 
-#[cfg(target_os = "macos")]
-fn fast_volumes_dir_snapshot() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir("/Volumes")
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-    names.sort();
-    names
-}
-
 /// Starts the background volume watcher that detects newly inserted SD cards (`DCIM/`)
 /// and known external backup drives across macOS and Windows.
-/// On macOS, fast-checks `/Volumes` directory entries before invoking `diskutil info -plist`
-/// so idle polling never wakes sleeping external HDDs or burns CPU.
+/// On both macOS and Windows, a cheap snapshot of what is mounted is taken first; the full
+/// scan runs only when it changes (or every 30 s), so idle polling never wakes sleeping
+/// external HDDs or burns CPU.
 pub fn start_volume_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let initial = tokio::task::spawn_blocking(list_mounted_volumes)
             .await
             .unwrap_or_default();
         let mut seen: HashSet<(String, String)> = initial.iter().map(volume_key).collect();
-        #[cfg(target_os = "macos")]
-        let mut last_dir_snap = fast_volumes_dir_snapshot();
-        #[cfg(target_os = "macos")]
+        let mut last_dir_snap = fast_volume_snapshot();
         let mut last_full_poll = Instant::now();
 
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
 
-            #[cfg(target_os = "macos")]
             {
-                let cur_snap = tokio::task::spawn_blocking(fast_volumes_dir_snapshot)
+                let cur_snap = tokio::task::spawn_blocking(fast_volume_snapshot)
                     .await
                     .unwrap_or_default();
                 if cur_snap == last_dir_snap && last_full_poll.elapsed() < Duration::from_secs(30) {

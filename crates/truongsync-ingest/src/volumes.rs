@@ -217,6 +217,92 @@ pub fn has_dcim_dir(mount: &Path) -> bool {
 }
 
 /// Enumerates mounted removable and external volumes across macOS and Windows.
+/// Cheap fingerprint of what is mounted, for the 2-second watcher. When it doesn't change, the
+/// full scan (which opens each drive and lists its top folder) can be skipped, so idle polling
+/// doesn't keep sleeping backup hard drives awake.
+/// - macOS: the names in `/Volumes`.
+/// - Windows: which drive letters exist, plus the volume serial of removable drives only, so a
+///   card put into an always-plugged card reader (same letter) is still seen at once. Fixed USB
+///   drives are not touched.
+pub fn fast_volume_snapshot() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut names: Vec<String> = std::fs::read_dir("/Volumes")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+        };
+        use windows::Win32::System::Diagnostics::Debug::{
+            SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
+        };
+
+        struct ErrorModeGuard(THREAD_ERROR_MODE);
+        impl Drop for ErrorModeGuard {
+            fn drop(&mut self) {
+                let mut prev = THREAD_ERROR_MODE(0);
+                let _ = unsafe { SetThreadErrorMode(self.0, Some(&mut prev)) };
+            }
+        }
+        let mut old_mode = THREAD_ERROR_MODE(0);
+        let _guard = unsafe {
+            if SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut old_mode)).is_ok() {
+                Some(ErrorModeGuard(old_mode))
+            } else {
+                None
+            }
+        };
+
+        const DRIVE_REMOVABLE: u32 = 2;
+        let mask = unsafe { GetLogicalDrives() };
+        let mut out = vec![format!("{mask:08X}")];
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let root: Vec<u16> = format!("{}:\\", (b'A' + i as u8) as char)
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_REMOVABLE {
+                continue;
+            }
+            let mut serial: u32 = 0;
+            let has_media = unsafe {
+                GetVolumeInformationW(
+                    PCWSTR(root.as_ptr()),
+                    None,
+                    Some(&mut serial),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .is_ok();
+            out.push(if has_media {
+                format!("{i}:{serial:08X}")
+            } else {
+                format!("{i}:empty")
+            });
+        }
+        out
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn list_mounted_volumes() -> Vec<DetectedVolume> {
     #[cfg(target_os = "macos")]
     {
