@@ -133,6 +133,77 @@ fn hide_popover(popover: &WebviewWindow) {
     });
 }
 
+/// Windows doesn't always hand the focus to a window shown from a tray click (the taskbar or
+/// the hidden-icons flyout keeps it), and then no blur event ever comes and the popover stays
+/// floating. While it is shown, check a few times a second and hide it once another window is
+/// in front or a mouse button goes down outside it, like the system's own tray flyouts.
+#[cfg(target_os = "windows")]
+fn watch_for_click_away(popover: WebviewWindow, shown: u64) {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+        fn GetAsyncKeyState(key: i32) -> i16;
+        fn GetCursorPos(point: *mut Point) -> i32;
+    }
+    const GA_ROOT: u32 = 2;
+    const MOUSE_BUTTONS: [i32; 3] = [0x01, 0x02, 0x04];
+
+    let Ok(hwnd) = popover.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as isize;
+    tauri::async_runtime::spawn(async move {
+        let started = std::time::Instant::now();
+        let mut had_focus = false;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if POPOVER_SHOWN.load(Ordering::Acquire) != shown
+                || !popover.is_visible().unwrap_or(false)
+            {
+                return;
+            }
+            // SAFETY: plain Win32 queries; the only pointer is to a local struct.
+            let (front, button_down, cursor) = unsafe {
+                let front = GetAncestor(GetForegroundWindow(), GA_ROOT);
+                let down = MOUSE_BUTTONS.iter().any(|&key| GetAsyncKeyState(key) < 0);
+                let mut point = Point { x: 0, y: 0 };
+                let cursor = (GetCursorPos(&mut point) != 0).then_some((point.x, point.y));
+                (front, down, cursor)
+            };
+            if front == hwnd {
+                had_focus = true;
+            }
+            let clicked_outside =
+                button_down && cursor.is_some_and(|(x, y)| !popover_contains(&popover, x, y));
+            let lost_focus = had_focus && front != hwnd && started.elapsed() > SHOW_BLUR_GRACE;
+            if clicked_outside || lost_focus {
+                *LAST_BLUR_HIDE.lock() = Some(std::time::Instant::now());
+                hide_popover(&popover);
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn popover_contains(popover: &WebviewWindow, x: i32, y: i32) -> bool {
+    match (popover.outer_position(), popover.outer_size()) {
+        (Ok(pos), Ok(size)) => {
+            x >= pos.x
+                && y >= pos.y
+                && x < pos.x + size.width as i32
+                && y < pos.y + size.height as i32
+        }
+        _ => true,
+    }
+}
+
 pub fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
     if app
         .get_webview_window(POPOVER_LABEL)
@@ -259,6 +330,8 @@ pub fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
     *LAST_SHOWN_AT.lock() = Some(std::time::Instant::now());
     let _ = popover.show();
     let _ = popover.set_focus();
+    #[cfg(target_os = "windows")]
+    watch_for_click_away(popover.clone(), POPOVER_SHOWN.load(Ordering::Acquire));
 }
 
 /// Physical-pixel rectangle for monitor-aware popover placement.
