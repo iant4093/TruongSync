@@ -2709,6 +2709,26 @@ pub fn show_main_window_cmd(app: AppHandle) {
     show_main_window(&app);
 }
 
+/// Opens the main window on one of its pages (the tray mini view's Import SD Card button).
+#[tauri::command]
+pub fn open_main_tab(app: AppHandle, tab: String) -> Result<(), String> {
+    if !matches!(
+        tab.as_str(),
+        "import" | "geotag" | "cloud" | "backup" | "activity" | "settings"
+    ) {
+        return Err(format!("Unknown page: {tab}"));
+    }
+    show_main_window(&app);
+    let _ = app.emit("navigate-tab", tab);
+    Ok(())
+}
+
+/// Starts a sync of every enabled cloud profile in the background (the tray mini view's Sync Now).
+#[tauri::command]
+pub fn sync_all_cloud_now(app: AppHandle) {
+    tauri::async_runtime::spawn(crate::watcher::trigger_all_enabled_cloud_syncs(app));
+}
+
 #[tauri::command]
 pub fn quit_app_cmd(app: AppHandle, state: State<'_, AppState>) {
     state.begin_shutdown();
