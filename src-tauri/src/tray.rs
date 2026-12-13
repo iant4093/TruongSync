@@ -1,4 +1,4 @@
-//! System tray icon, native context menu, and main window show/focus helpers.
+//! System tray icon: left click opens the mini view, right click the menu; main window helpers.
 
 use tauri::{
     image::Image,
@@ -79,10 +79,11 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                crate::tray_popover::toggle_tray_popover(tray.app_handle(), rect);
             }
         });
 

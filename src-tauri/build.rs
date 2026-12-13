@@ -37,6 +37,8 @@ const APP_COMMANDS: &[&str] = &[
     "list_job_items",
     "show_main_window_cmd",
     "quit_app_cmd",
+    "open_main_tab",
+    "sync_all_cloud_now",
     "check_update_feed",
     "install_native_update",
     "get_auto_update",

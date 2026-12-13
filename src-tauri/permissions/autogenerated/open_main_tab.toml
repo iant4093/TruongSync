@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-main-tab"
+description = "Enables the open_main_tab command without any pre-configured scope."
+commands.allow = ["open_main_tab"]
+
+[[permission]]
+identifier = "deny-open-main-tab"
+description = "Denies the open_main_tab command without any pre-configured scope."
+commands.deny = ["open_main_tab"]

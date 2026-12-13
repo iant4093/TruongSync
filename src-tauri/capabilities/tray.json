@@ -1,0 +1,20 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tray",
+  "description": "Capabilities of the TruongSync menu bar / tray mini view",
+  "windows": ["tray-popover"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "allow-list-jobs",
+    "allow-list-cloud-profiles",
+    "allow-list-volumes",
+    "allow-cancel-active-job",
+    "allow-open-main-tab",
+    "allow-sync-all-cloud-now",
+    "allow-show-main-window-cmd",
+    "allow-quit-app-cmd"
+  ]
+}

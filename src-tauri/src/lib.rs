@@ -4,6 +4,7 @@ pub mod commands;
 pub mod post_update;
 pub mod power;
 pub mod tray;
+mod tray_popover;
 pub mod watcher;
 
 use tauri::{Emitter, Manager};
@@ -217,6 +218,8 @@ pub fn run() {
             commands::list_job_items,
             commands::show_main_window_cmd,
             commands::quit_app_cmd,
+            commands::open_main_tab,
+            commands::sync_all_cloud_now,
             commands::check_update_feed,
             commands::install_native_update,
             auto_update::get_auto_update,
