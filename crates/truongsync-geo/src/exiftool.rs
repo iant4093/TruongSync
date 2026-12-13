@@ -45,15 +45,15 @@ pub struct GeotagExecutionResult {
     pub failures: Vec<(String, String)>,
 }
 
-/// On Windows, assigns a spawned ExifTool launcher process to a Job Object with
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so dropping the guard terminates BOTH
-/// `exiftool.exe` and its child `exiftool_files\perl.exe` process tree cleanly.
+/// On Windows, assigns a spawned helper (ExifTool, rclone) to a Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping the guard, or TruongSync quitting or
+/// crashing, ends the helper and everything it started (`exiftool_files\perl.exe`).
 #[cfg(windows)]
-struct ChildJobGuard(Option<windows::Win32::Foundation::HANDLE>);
+pub struct ChildJobGuard(Option<windows::Win32::Foundation::HANDLE>);
 
 #[cfg(windows)]
 impl ChildJobGuard {
-    fn attach(pid: u32) -> Self {
+    pub fn attach(pid: u32) -> Self {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::JobObjects::{
@@ -113,11 +113,11 @@ impl Drop for ChildJobGuard {
 }
 
 #[cfg(not(windows))]
-struct ChildJobGuard;
+pub struct ChildJobGuard;
 
 #[cfg(not(windows))]
 impl ChildJobGuard {
-    fn attach(_pid: u32) -> Self {
+    pub fn attach(_pid: u32) -> Self {
         Self
     }
 
