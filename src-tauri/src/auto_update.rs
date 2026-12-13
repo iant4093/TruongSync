@@ -96,22 +96,12 @@ pub struct AutoUpdateStatus {
 pub struct AutoUpdater {
     settings_path: PathBuf,
     enabled: AtomicBool,
-    installing: AtomicBool,
     ui_busy: Mutex<Option<String>>,
     status: Mutex<AutoUpdateStatus>,
     /// The version whose install last failed, when, and why.
     failed: Mutex<Option<(String, Instant, String)>>,
     busy: OnceLock<BusyCheck>,
     wake: Notify,
-}
-
-/// Held while an install runs, manual or automatic, so two never overlap.
-pub struct InstallGuard(Arc<AutoUpdater>);
-
-impl Drop for InstallGuard {
-    fn drop(&mut self) {
-        self.0.installing.store(false, Ordering::SeqCst);
-    }
 }
 
 impl AutoUpdater {
@@ -125,7 +115,6 @@ impl AutoUpdater {
         Arc::new(Self {
             settings_path,
             enabled: AtomicBool::new(settings.enabled),
-            installing: AtomicBool::new(false),
             ui_busy: Mutex::new(None),
             status: Mutex::new(AutoUpdateStatus {
                 enabled: settings.enabled,
@@ -140,14 +129,6 @@ impl AutoUpdater {
 
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::SeqCst)
-    }
-
-    /// Call at the start of every install. `None` while another install is running.
-    pub fn begin_install(self: &Arc<Self>) -> Option<InstallGuard> {
-        self.installing
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()
-            .map(|_| InstallGuard(Arc::clone(self)))
     }
 
     /// Why now is not a good time to restart for an update, or `None` when it is.
@@ -503,15 +484,6 @@ mod tests {
         std::fs::write(dir.join(SETTINGS_FILE), b"not json").unwrap();
         assert!(!AutoUpdater::load(&dir).enabled());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_one_install_runs_at_a_time() {
-        let au = AutoUpdater::load(Path::new("auto-update-test-missing-dir"));
-        let first = au.begin_install().expect("first install");
-        assert!(au.begin_install().is_none());
-        drop(first);
-        assert!(au.begin_install().is_some());
     }
 
     #[test]
