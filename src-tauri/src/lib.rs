@@ -1,5 +1,7 @@
 pub mod auto_launch;
+pub mod auto_update;
 pub mod commands;
+pub mod post_update;
 pub mod power;
 pub mod tray;
 pub mod watcher;
@@ -30,8 +32,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // Consume one-shot post-update relaunch marker so stale `--autostart` / `--import-volume` CLI
     // args replayed by macOS `open -n` or Windows NSIS `/ARGS` do not hide the window or re-scan old drives.
-    let post_update_marker = paths.data_dir.join("post_update_relaunch");
-    let post_update_relaunch = std::fs::remove_file(&post_update_marker).is_ok();
+    let relaunch = post_update::take(&paths.data_dir);
+    let post_update_relaunch = relaunch.is_some();
 
     let initial_vol = if post_update_relaunch {
         None
@@ -46,8 +48,26 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let state = commands::AppState::new(db, paths, initial_vol);
     app.manage(state);
 
-    let autostart_launch =
-        !post_update_relaunch && std::env::args().any(|arg| arg == AUTOSTART_ARG);
+    let auto_updater =
+        auto_update::AutoUpdater::load(&app.state::<commands::AppState>().paths.data_dir);
+    app.manage(std::sync::Arc::clone(&auto_updater));
+    auto_update::start(
+        app.handle(),
+        auto_updater,
+        auto_update::busy_check(|app| async move {
+            app.try_state::<commands::AppState>()
+                .and_then(|state| state.busy_reason())
+        }),
+        auto_update::installer(|app| commands::install_update(app, true)),
+    );
+
+    // After an update the user started, the window opens even if the old copy was started at
+    // login; after an automatic one it comes back as it was.
+    let autostart_launch = match relaunch {
+        Some(post_update::Relaunch::Hidden) => true,
+        Some(_) => false,
+        None => std::env::args().any(|arg| arg == AUTOSTART_ARG),
+    };
     let main_url = tauri::WebviewUrl::App("index.html".into());
 
     let builder = tauri::WebviewWindowBuilder::new(app, "main", main_url)
@@ -97,6 +117,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     if autostart_launch {
         let _ = window.hide();
+    } else if relaunch == Some(post_update::Relaunch::Background) {
+        let _ = window.show();
     } else {
         tray::show_main_window(app.handle());
     }
@@ -197,6 +219,9 @@ pub fn run() {
             commands::quit_app_cmd,
             commands::check_update_feed,
             commands::install_native_update,
+            auto_update::get_auto_update,
+            auto_update::set_auto_update,
+            auto_update::set_auto_update_busy,
         ])
         .build(context)
         .expect("error while building TruongSync");

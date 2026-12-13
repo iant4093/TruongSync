@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { Download, ExternalLink, FolderOpen, RefreshCw, Save } from 'lucide-react';
+import {
+  AUTO_UPDATE_LABEL,
+  autoUpdateDescription,
+  describeAutoUpdate,
+  useAutoUpdate,
+} from '../../lib/autoUpdate';
 import { api, formatBytes, isTauri, openExternalUrl, pickDirectory } from '../../lib/tauri';
 import { notifyError, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
@@ -58,6 +64,8 @@ export const SettingsView: React.FC = () => {
   const checkingUpdates = useSyncStore((s) => s.checkingUpdates);
   const updateStatus = useSyncStore((s) => s.updateStatus);
   const installingUpdate = useSyncStore((s) => s.installingUpdate);
+  const autoUpdate = useAutoUpdate(notifyError);
+  const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
   const updateProgress = useSyncStore((s) => s.updateProgress);
   const checkForUpdates = useSyncStore((s) => s.checkForUpdates);
   const installUpdate = useSyncStore((s) => s.installUpdate);
@@ -591,6 +599,21 @@ export const SettingsView: React.FC = () => {
                 <RefreshCw size={14} /> {checkingUpdates ? 'Checking…' : 'Check for Updates'}
               </button>
             </div>
+          </div>
+
+          <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+            <ToggleRow
+              label={AUTO_UPDATE_LABEL}
+              description={autoUpdateDescription('TruongSync')}
+              checked={autoUpdate.status?.enabled ?? false}
+              disabled={!autoUpdate.status}
+              onChange={(next) => void autoUpdate.setEnabled(next)}
+            />
+            {autoUpdateLine && (
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }} role="status">
+                {autoUpdateLine}
+              </div>
+            )}
           </div>
 
           {updateStatus && (

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-auto-update-busy"
+description = "Enables the set_auto_update_busy command without any pre-configured scope."
+commands.allow = ["set_auto_update_busy"]
+
+[[permission]]
+identifier = "deny-set-auto-update-busy"
+description = "Denies the set_auto_update_busy command without any pre-configured scope."
+commands.deny = ["set_auto_update_busy"]

@@ -55,6 +55,9 @@
     "allow-show-main-window-cmd",
     "allow-quit-app-cmd",
     "allow-check-update-feed",
-    "allow-install-native-update"
+    "allow-install-native-update",
+    "allow-get-auto-update",
+    "allow-set-auto-update",
+    "allow-set-auto-update-busy"
   ]
 }
