@@ -39,6 +39,9 @@ const APP_COMMANDS: &[&str] = &[
     "quit_app_cmd",
     "check_update_feed",
     "install_native_update",
+    "get_auto_update",
+    "set_auto_update",
+    "set_auto_update_busy",
 ];
 
 fn main() {

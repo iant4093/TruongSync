@@ -335,6 +335,26 @@ impl AppState {
         }
     }
 
+    /// What an automatic update must not cut short, in plain words, or `None` when idle.
+    pub fn busy_reason(&self) -> Option<String> {
+        if self.is_import_running() {
+            return Some("Photos are being imported".into());
+        }
+        if self.is_geotag_running() {
+            return Some("Photos are being geotagged".into());
+        }
+        if !self.cloud_locks.lock().active.is_empty() {
+            return Some("A cloud sync is running".into());
+        }
+        if !self.external_locks.lock().active.is_empty() {
+            return Some("A drive backup is running".into());
+        }
+        if !self.active_cancels.lock().is_empty() || !self.active_write_roots.lock().is_empty() {
+            return Some("A job is running".into());
+        }
+        None
+    }
+
     pub fn is_cloud_locked(&self, profile_id: &str) -> bool {
         self.cloud_locks.lock().active.contains(profile_id)
     }
@@ -2745,15 +2765,23 @@ pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, Strin
 /// Downloads and installs a signed desktop update while guarding against concurrent installs,
 /// cancelling active background jobs cleanly, and marking a clean post-update relaunch.
 #[tauri::command]
-pub async fn install_native_update(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub async fn install_native_update(app: AppHandle) -> Result<(), String> {
+    install_update(app, false).await
+}
+
+/// The install behind the Settings button (`auto` false) and automatic updates (`auto` true).
+/// An automatic update checks that it can finish on its own before downloading, checks again
+/// that no job started meanwhile before stopping anything, and reopens the app as it was.
+pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), String> {
     use tauri_plugin_updater::UpdaterExt;
 
+    let state = app.state::<AppState>();
     let Some(_update_guard) = state.try_lock_update() else {
         return Err("An update installation is already in progress.".into());
     };
+    if auto {
+        crate::auto_update::can_install_unattended(&app)?;
+    }
 
     let exit_handle = app.clone();
     let updater = app
@@ -2775,9 +2803,6 @@ pub async fn install_native_update(
     else {
         return Err("No update available.".to_string());
     };
-
-    let marker_path = state.paths.data_dir.join("post_update_relaunch");
-    let marker_for_finish = marker_path.clone();
 
     let downloaded = Arc::new(AtomicU64::new(0));
     let last_emitted = Arc::new(AtomicU64::new(0));
@@ -2807,9 +2832,6 @@ pub async fn install_native_update(
                 }
             },
             move || {
-                // Write the one-shot relaunch marker ONLY once download finishes (right before
-                // installer handoff) so quitting mid-download never leaves a stale marker behind.
-                let _ = std::fs::write(&marker_for_finish, "1");
                 let _ = finish_app.emit(
                     "desktop-update-progress",
                     serde_json::json!({
@@ -2823,11 +2845,25 @@ pub async fn install_native_update(
         .await
     {
         Ok(b) => b,
-        Err(e) => {
-            let _ = std::fs::remove_file(&marker_path);
-            return Err(format!("Failed to download update: {e}"));
-        }
+        Err(e) => return Err(format!("Failed to download update: {e}")),
     };
+
+    let hidden = if auto {
+        // A job may have started during the download.
+        let blocker = match app.try_state::<std::sync::Arc<crate::auto_update::AutoUpdater>>() {
+            Some(au) => au.blocker(&app).await,
+            None => None,
+        };
+        if let Some(reason) = blocker {
+            return Err(format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX));
+        }
+        Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
+    } else {
+        None
+    };
+    // Written only once the download is done, so quitting mid-download leaves no marker. The
+    // copy that starts after the install opens the way this update asks.
+    crate::post_update::mark(&state.paths.data_dir, hidden);
 
     // Quiesce new background launches & stop active sidecar jobs (rclone / exiftool) BEFORE
     // replacing the app bundle on disk so macOS bundle swaps never race running sidecars.
@@ -2842,12 +2878,12 @@ pub async fn install_native_update(
     .await;
 
     if let Err(e) = update.install(bytes) {
-        let _ = std::fs::remove_file(&marker_path);
+        crate::post_update::clear(&state.paths.data_dir);
         return Err(format!("Failed to install update: {e}"));
     }
 
     state.begin_shutdown();
-    relaunch_after_update(&app);
+    relaunch_after_update(&app, auto);
 }
 
 /// Restarts the app after installing an update without spawning a duplicate macOS Dock icon.
@@ -2856,7 +2892,10 @@ pub async fn install_native_update(
 /// exits, causing macOS Dock to create a second tile while the pinned tile is still held by the
 /// exiting PID. On macOS we wait for this PID to exit first, refresh LaunchServices, and open
 /// the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
-fn relaunch_after_update(app: &AppHandle) -> ! {
+/// `background` keeps the new copy from coming to the front (an automatic update).
+fn relaunch_after_update(app: &AppHandle, background: bool) -> ! {
+    #[cfg(not(target_os = "macos"))]
+    let _ = background;
     #[cfg(target_os = "macos")]
     {
         if let Ok(exe) = tauri::process::current_binary(&app.env()) {
@@ -2870,13 +2909,14 @@ fn relaunch_after_update(app: &AppHandle) -> ! {
                                 sleep 0.05; i=$((i + 1)); \
                               done; \
                               /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              /usr/bin/open \"$app\"";
+                              if [ \"$3\" = 1 ]; then /usr/bin/open -g \"$app\"; else /usr/bin/open \"$app\"; fi";
                 let spawned = Command::new("/bin/sh")
                     .arg("-c")
                     .arg(script)
                     .arg("--")
                     .arg(&pid)
                     .arg(&bundle_root)
+                    .arg(if background { "1" } else { "0" })
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
