@@ -78,6 +78,23 @@ where
 struct Settings {
     #[serde(default)]
     enabled: bool,
+    /// The last failed install, kept so a restart does not retry it right away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<SavedFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedFailure {
+    version: String,
+    /// Seconds since 1970.
+    at: u64,
+    error: String,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// What Settings shows under the toggle.
@@ -112,6 +129,14 @@ impl AutoUpdater {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        // A failure saved before a restart still counts until its retry time.
+        let failed = settings.failed.and_then(|f| {
+            let age = Duration::from_secs(unix_now().saturating_sub(f.at));
+            (age < RETRY_AFTER_FAILURE)
+                .then(|| Instant::now().checked_sub(age))
+                .flatten()
+                .map(|at| (f.version, at, f.error))
+        });
         Arc::new(Self {
             settings_path,
             enabled: AtomicBool::new(settings.enabled),
@@ -121,7 +146,7 @@ impl AutoUpdater {
                 state: if settings.enabled { "checking" } else { "off" },
                 ..Default::default()
             }),
-            failed: Mutex::new(None),
+            failed: Mutex::new(failed),
             busy: OnceLock::new(),
             wake: Notify::new(),
         })
@@ -165,11 +190,28 @@ impl AutoUpdater {
             .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
     }
 
+    /// Remembers that `version` did not install, also across a restart, so it is tried again
+    /// only after [`RETRY_AFTER_FAILURE`]. An app whose failed install had to restart it anyway
+    /// calls this before restarting.
+    pub fn record_failure(&self, version: &str, error: &str) {
+        if let Ok(mut failed) = self.failed.lock() {
+            *failed = Some((version.to_string(), Instant::now(), error.to_string()));
+        }
+        let _ = self.save(self.enabled());
+    }
+
     fn save(&self, enabled: bool) -> Result<(), String> {
         if let Some(dir) = self.settings_path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let bytes = serde_json::to_vec(&Settings { enabled }).map_err(|e| e.to_string())?;
+        let failed = self.failed.lock().ok().and_then(|f| {
+            f.as_ref().map(|(version, at, error)| SavedFailure {
+                version: version.clone(),
+                at: unix_now().saturating_sub(at.elapsed().as_secs()),
+                error: error.clone(),
+            })
+        });
+        let bytes = serde_json::to_vec(&Settings { enabled, failed }).map_err(|e| e.to_string())?;
         let tmp = self.settings_path.with_extension("json.tmp");
         std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &self.settings_path).map_err(|e| e.to_string())
@@ -290,9 +332,7 @@ async fn run(app: AppHandle, au: Arc<AutoUpdater>, install: Installer) {
                 au.sleep_or_wake(Duration::from_secs(10 * 60)).await;
             }
             Err(err) => {
-                if let Ok(mut failed) = au.failed.lock() {
-                    *failed = Some((version.clone(), Instant::now(), err.clone()));
-                }
+                au.record_failure(&version, &err);
                 au.set_status(&app, "failed", Some(version), Some(err));
             }
         }
@@ -481,6 +521,15 @@ mod tests {
         assert!(!AutoUpdater::load(&dir).enabled());
         AutoUpdater::load(&dir).save(true).unwrap();
         assert!(AutoUpdater::load(&dir).enabled());
+        let au = AutoUpdater::load(&dir);
+        au.record_failure("9.9.9", "disk full");
+        let reloaded = AutoUpdater::load(&dir);
+        assert!(reloaded.enabled());
+        let failed = reloaded.failed.lock().unwrap().clone();
+        assert_eq!(
+            failed.map(|(v, _, e)| (v, e)),
+            Some(("9.9.9".into(), "disk full".into()))
+        );
         std::fs::write(dir.join(SETTINGS_FILE), b"not json").unwrap();
         assert!(!AutoUpdater::load(&dir).enabled());
         let _ = std::fs::remove_dir_all(&dir);
