@@ -3,7 +3,6 @@ import type { CSSProperties, KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { useSyncStore } from '../store/useSyncStore';
 
 type Option<T> = readonly [value: T, label: string];
 
@@ -32,13 +31,6 @@ export function Dropdown<T extends string | number>({
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState<CSSProperties>({});
   const selected = options.findIndex(([key]) => key === value);
-  const activeNav = useSyncStore((s) => s.activeNav);
-
-  // Close any open portaled menu when switching tabs so hidden views never keep portals visible
-  // or swallow Escape key events.
-  useEffect(() => {
-    setOpen(false);
-  }, [activeNav]);
 
   const choose = (index: number) => {
     const option = options[index];
@@ -81,6 +73,19 @@ export function Dropdown<T extends string | number>({
       window.removeEventListener('scroll', schedule, true);
     };
   }, [open, options.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const button = trigger.current;
+    if (!button || typeof IntersectionObserver === 'undefined') return;
+    // Close once the button leaves the screen: its view was hidden (a shortcut opened Settings or
+    // another tab) or scrolled away, so the menu never floats over a page it doesn't belong to.
+    const watcher = new IntersectionObserver(([entry]) => {
+      if (entry && !entry.isIntersecting) setOpen(false);
+    });
+    watcher.observe(button);
+    return () => watcher.disconnect();
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;

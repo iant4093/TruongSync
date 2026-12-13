@@ -16,7 +16,16 @@ const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
 };
 
 const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> = ({ kind }) => (
-  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1" shapeRendering="crispEdges">
+  <svg
+    width="10"
+    height="10"
+    viewBox="0 0 10 10"
+    aria-hidden="true"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1"
+    shapeRendering="crispEdges"
+  >
     {kind === 'minimize' && <path d="M0 5.5h10" />}
     {kind === 'maximize' && <rect x="0.5" y="0.5" width="9" height="9" rx="1" />}
     {kind === 'restore' && (
@@ -32,39 +41,53 @@ const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> =
 let sharedMaximized = false;
 const listeners = new Set<(m: boolean) => void>();
 let initialized = false;
+let syncSeq = 0;
 
-export function ensureWindowStateWatcher(): void {
-  if (initialized || !isTauri()) return;
-  initialized = true;
-  const sync = () => {
-    try {
-      const win = getCurrentWindow();
-      void Promise.all([
-        win.isMaximized().catch(() => false),
-        win.isFullscreen().catch(() => false),
-      ]).then(([m, fs]) => {
-        sharedMaximized = m;
-        document.documentElement.classList.toggle('is-maximized', m);
-        document.documentElement.classList.toggle('is-fullscreen', fs);
-        listeners.forEach((fn) => fn(m));
-      });
-    } catch {
-      // ignore
-    }
-  };
-  sync();
+function syncWindowState(): void {
+  // Resize events arrive in bursts; only the newest answer may update the classes.
+  const seq = ++syncSeq;
   try {
-    void getCurrentWindow().onResized(sync).catch(() => {});
+    const win = getCurrentWindow();
+    void Promise.all([
+      win.isMaximized().catch(() => false),
+      win.isFullscreen().catch(() => false),
+    ]).then(([m, fs]) => {
+      if (seq !== syncSeq) return;
+      sharedMaximized = m;
+      document.documentElement.classList.toggle('is-maximized', m);
+      document.documentElement.classList.toggle('is-fullscreen', fs);
+      listeners.forEach((fn) => fn(m));
+    });
   } catch {
     // ignore
   }
 }
 
+/**
+ * Keeps `html.is-maximized` and `html.is-fullscreen` in sync with native Tauri window state
+ * so frameless window corner radii and macOS fullscreen padding adjust cleanly.
+ */
+export function ensureWindowStateWatcher(): void {
+  if (initialized || !isTauri()) return;
+  initialized = true;
+  syncWindowState();
+  try {
+    void getCurrentWindow().onResized(syncWindowState).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Custom Windows 11 caption buttons for frameless Tauri windows.
+ * Close hides to the system tray by default (change `w.hide()` to `w.close()` if trayless).
+ */
 export const WindowsCaptionButtons: React.FC = () => {
   const [maximized, setMaximized] = useState(sharedMaximized);
   useEffect(() => {
     if (!isTauri()) return;
     ensureWindowStateWatcher();
+    setMaximized(sharedMaximized);
     listeners.add(setMaximized);
     return () => {
       listeners.delete(setMaximized);
@@ -72,23 +95,34 @@ export const WindowsCaptionButtons: React.FC = () => {
   }, []);
   return (
     <div className="caption-buttons">
-      <button type="button" className="caption-button" aria-label="Minimize" onClick={run((w) => w.minimize())}>
+      <button
+        type="button"
+        className="caption-button"
+        aria-label="Minimize window"
+        title="Minimize"
+        onClick={run((w) => w.minimize())}
+      >
         <Glyph kind="minimize" />
       </button>
       <button
         type="button"
         className="caption-button"
-        aria-label={maximized ? 'Restore' : 'Maximize'}
+        aria-label={maximized ? 'Restore window' : 'Maximize window'}
+        title={maximized ? 'Restore Down' : 'Maximize'}
         onClick={run(async (w) => {
           await w.toggleMaximize();
-          const m = await w.isMaximized();
-          sharedMaximized = m;
-          setMaximized(m);
+          syncWindowState();
         })}
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
-      <button type="button" className="caption-button caption-close" aria-label="Close" onClick={run((w) => w.hide())}>
+      <button
+        type="button"
+        className="caption-button caption-close"
+        aria-label="Close window"
+        title="Close"
+        onClick={run((w) => w.hide())}
+      >
         <Glyph kind="close" />
       </button>
     </div>

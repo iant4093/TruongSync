@@ -16,7 +16,9 @@ use truongsync_db::models::{
     AppSettings, CloudProfile, IntentionalUpdate, ManifestEntry,
 };
 use truongsync_db::DbHandle;
-use truongsync_geo::exiftool::{compute_file_md5, compute_file_md5_with_buf, ToolAvailability};
+use truongsync_geo::exiftool::{
+    compute_file_md5, compute_file_md5_with_buf, ChildJobGuard, ToolAvailability,
+};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +268,8 @@ fn run_rclone_cancellable_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("failed to spawn rclone")?;
+    // Ends rclone if TruongSync quits or crashes mid-transfer (Windows).
+    let _job = ChildJobGuard::attach(child.id());
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
 
@@ -394,6 +398,8 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("failed to spawn rclone")?;
+    // Ends rclone if TruongSync quits or crashes mid-transfer (Windows).
+    let _job = ChildJobGuard::attach(child.id());
     let mut out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
 
