@@ -54,23 +54,19 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(window) = app.get_webview_window(POPOVER_LABEL) {
         return Some(window);
     }
-    let window = WebviewWindowBuilder::new(
-        app,
-        POPOVER_LABEL,
-        WebviewUrl::App("tray.html".into()),
-    )
-    .title("TruongSync")
-    .inner_size(POPOVER_WIDTH, POPOVER_HEIGHT)
-    .resizable(false)
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .visible(false)
-    .theme(Some(tauri::Theme::Dark))
-    .build()
-    .map_err(|err| tracing::warn!("tray popover build failed: {err}"))
-    .ok()?;
+    let window = WebviewWindowBuilder::new(app, POPOVER_LABEL, WebviewUrl::App("tray.html".into()))
+        .title("TruongSync")
+        .inner_size(POPOVER_WIDTH, POPOVER_HEIGHT)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .theme(Some(tauri::Theme::Dark))
+        .build()
+        .map_err(|err| tracing::warn!("tray popover build failed: {err}"))
+        .ok()?;
     #[cfg(target_os = "macos")]
     float_over_full_screen_apps(&window);
     let handle = window.clone();
