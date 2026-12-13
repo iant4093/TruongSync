@@ -54,7 +54,9 @@ export const TrayApp: React.FC = () => {
     }
   }, []);
 
+  const visible = useRef(false);
   const stopListening = useCallback(() => {
+    visible.current = false;
     for (const unlisten of unlistens.current) unlisten();
     unlistens.current = [];
   }, []);
@@ -63,7 +65,8 @@ export const TrayApp: React.FC = () => {
   useMiniViewVisibility(
     () => {
       void refresh();
-      if (!isTauri() || unlistens.current.length > 0) return;
+      if (!isTauri() || visible.current) return;
+      visible.current = true;
       const pending = [
         listen('jobs-updated', () => void refresh()),
         listen('profiles-updated', () => void refresh()),
@@ -73,7 +76,9 @@ export const TrayApp: React.FC = () => {
         listen<JobProgressEvent>('job-progress', (ev) => setProgress(ev.payload)),
       ];
       void Promise.all(pending).then((fns) => {
-        unlistens.current.push(...fns);
+        // Hidden again before the listeners were ready: drop them.
+        if (visible.current) unlistens.current.push(...fns);
+        else for (const fn of fns) fn();
       });
     },
     stopListening,
