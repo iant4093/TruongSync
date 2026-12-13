@@ -1,6 +1,22 @@
 import { useEffect, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+
+/** True inside the desktop app; false in a browser or a test, where these calls do nothing. */
+function isTauri(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+/** Loads the Tauri APIs only inside the desktop app. */
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauri()) throw new Error('Only available in the desktop app.');
+  const core = await import('@tauri-apps/api/core');
+  return core.invoke<T>(cmd, args);
+}
+
+async function listen<T>(event: string, handler: (ev: { payload: T }) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const api = await import('@tauri-apps/api/event');
+  return api.listen<T>(event, handler);
+}
 
 /** Mirrors `AutoUpdateStatus` in `auto_update.rs`. */
 export interface AutoUpdateStatus {
@@ -43,6 +59,7 @@ export function describeAutoUpdate(status: AutoUpdateStatus | null): string | nu
 export function useAutoUpdate(onError?: (err: unknown, context: string) => void) {
   const [status, setStatus] = useState<AutoUpdateStatus | null>(null);
   useEffect(() => {
+    if (!isTauri()) return;
     let stopped = false;
     let unlisten: (() => void) | undefined;
     void invoke<AutoUpdateStatus>('get_auto_update')
@@ -77,6 +94,7 @@ export function useAutoUpdate(onError?: (err: unknown, context: string) => void)
  */
 export function useAutoUpdateBusy(reason: string | null): void {
   useEffect(() => {
+    if (!isTauri()) return;
     void invoke('set_auto_update_busy', { reason }).catch(() => {});
   }, [reason]);
 }
