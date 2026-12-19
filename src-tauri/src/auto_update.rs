@@ -1,4 +1,4 @@
-//! Automatic updates: when the user turns them on, the app installs a new release by itself at a
+//! Automatic updates (optional per app): when the user turns them on, the app installs a new release by itself at a
 //! quiet moment and comes back the way it was (hidden in the tray stays hidden).
 //!
 //! A quiet moment means all of these hold:
@@ -13,6 +13,8 @@
 //! The setting lives in `auto_update.json` in the app's local data folder, so a launcher can read
 //! and change it too. Timers only: nothing polls while the app waits, and the update feed is
 //! checked a few minutes after launch and then every [`CHECK_EVERY`].
+//!
+//! Each app sets its own busy check and may tune the timing constants below to suit it.
 //!
 //! Wiring (see `updater/README.md`): manage [`AutoUpdater::load`], call [`start`] in `setup` with
 //! the app's busy check and an installer that runs the normal install in its automatic mode, and

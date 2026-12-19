@@ -15,7 +15,7 @@ use crate::commands::{
     run_locked_cloud_sync_background, run_locked_external_sync_background, AppState,
 };
 use crate::power::is_on_battery;
-use crate::tray::show_main_window;
+use crate::main_window::show as show_main_window;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupDriveEvent {
