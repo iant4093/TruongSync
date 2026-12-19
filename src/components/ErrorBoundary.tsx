@@ -2,10 +2,38 @@ import React from 'react';
 
 interface ErrorBoundaryState {
   error: Error | null;
+  copied?: boolean;
+}
+
+/** Self-contained on purpose: the crash screen can't lean on code that may have crashed. */
+function copyError(error: Error): Promise<boolean> {
+  const text = [error.message || 'Unknown error', error.stack ?? ''].join('\n').trim();
+  const fallback = () => {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    return ok;
+  };
+  return navigator.clipboard
+    ? navigator.clipboard.writeText(text).then(() => true, fallback)
+    : Promise.resolve(fallback());
 }
 
 /** Shows a crash screen instead of a blank window when the UI throws while rendering. */
-export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, ErrorBoundaryState> {
+export class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
   state: ErrorBoundaryState = { error: null };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
@@ -47,6 +75,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
         >
           <strong>Something went wrong</strong>
           <div
+            className="selectable"
             style={{
               fontSize: 12,
               fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
@@ -57,11 +86,26 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
             {error.message || 'Unknown error'}
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="button button-primary" onClick={() => this.setState({ error: null })}>
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => this.setState({ error: null, copied: false })}
+            >
               Try Again
             </button>
             <button type="button" className="button" onClick={() => window.location.reload()}>
               Reload
+            </button>
+            <button
+              type="button"
+              className="button"
+              onClick={() =>
+                void copyError(error).then((ok) => {
+                  if (ok) this.setState({ copied: true });
+                })
+              }
+            >
+              {this.state.copied ? 'Copied' : 'Copy error'}
             </button>
           </div>
         </div>

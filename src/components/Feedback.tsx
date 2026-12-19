@@ -1,12 +1,45 @@
 // Toast stack, sidebar status banner and confirm dialog. Mount <FeedbackHost /> once per window.
+// Apps keep this at src/components/Feedback.tsx and import from '../lib/escapeStack' and
+// '../store/feedback', '../lib/clipboard' and '../lib/motion'.
 import React, { useCallback, useEffect, useId, useRef } from 'react';
-import { X } from 'lucide-react';
+import { Check, Copy, X } from 'lucide-react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { TOAST_ERROR_MS, TOAST_MS, useFeedback, type Toast } from '../store/feedback';
-import { useLeaving } from '../lib/motion';
+import { copyText } from '../lib/clipboard';
+import { useDoneFlash, useLeaving } from '../lib/motion';
 
 const runUndo = (undo: Toast['undo']) => {
   void Promise.resolve(undo?.()).catch(() => {});
+};
+
+/** Copies an error's text, so it can be pasted into a bug report. */
+const CopyMessage: React.FC<{ text: string; variant: 'toast' | 'banner' }> = ({
+  text,
+  variant,
+}) => {
+  const [copied, flashCopied] = useDoneFlash();
+  const copy = () => {
+    void copyText(text).then((ok) => {
+      if (ok) flashCopied();
+    });
+  };
+  if (variant === 'banner') {
+    return (
+      <button
+        type="button"
+        className="status-banner-close status-banner-copy"
+        aria-label={copied ? 'Copied' : 'Copy message'}
+        onClick={copy}
+      >
+        {copied ? <Check size={12} className="is-done" /> : <Copy size={12} />}
+      </button>
+    );
+  }
+  return (
+    <button type="button" className="button toast-undo toast-copy" onClick={copy}>
+      {copied ? 'Copied' : 'Copy'}
+    </button>
+  );
 };
 
 const ToastItem: React.FC<{ toast: Toast; leaving?: boolean }> = ({ toast, leaving = false }) => {
@@ -53,6 +86,7 @@ const ToastItem: React.FC<{ toast: Toast; leaving?: boolean }> = ({ toast, leavi
           Undo
         </button>
       )}
+      {toast.tone === 'error' && <CopyMessage text={toast.message} variant="toast" />}
       <button
         type="button"
         className="icon-button toast-close"
@@ -138,9 +172,7 @@ const ConfirmDialog: React.FC = () => {
 };
 
 /** Set floatingToasts={false} where the sidebar's <StatusBanner /> is on screen. */
-export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({
-  floatingToasts = true,
-}) => {
+export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingToasts = true }) => {
   const toasts = useFeedback((s) => s.toasts);
   const shown = useLeaving(toasts, (t) => t.id);
   return (
@@ -206,6 +238,7 @@ export const StatusBanner: React.FC = () => {
               Undo
             </button>
           )}
+          {latest.tone === 'error' && <CopyMessage text={latest.message} variant="banner" />}
           <button
             type="button"
             className="status-banner-close"

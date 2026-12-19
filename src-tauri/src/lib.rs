@@ -1,3 +1,4 @@
+mod about;
 pub mod auto_launch;
 pub mod auto_update;
 pub mod commands;
@@ -183,6 +184,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             theme::get_theme,
             theme::set_theme,
+            about::about_info,
+            about::open_data_folder,
+            about::open_release_notes,
+            about::take_version_change,
             commands::get_bootstrap_info,
             commands::check_tools,
             commands::get_settings,

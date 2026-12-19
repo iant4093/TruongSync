@@ -13,6 +13,7 @@
     "core:window:allow-hide",
     "core:window:allow-show",
     "core:window:allow-set-focus",
+    "core:window:allow-set-title",
     "dialog:allow-open",
     "shell:allow-open",
     "autostart:default",
@@ -60,6 +61,10 @@
     "allow-set-auto-update",
     "allow-set-auto-update-busy",
     "allow-get-theme",
-    "allow-set-theme"
+    "allow-set-theme",
+    "allow-about-info",
+    "allow-open-data-folder",
+    "allow-open-release-notes",
+    "allow-take-version-change"
   ]
 }

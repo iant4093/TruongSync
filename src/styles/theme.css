@@ -46,6 +46,17 @@ button { -webkit-appearance: none; appearance: none; -webkit-user-select: none; 
 button:disabled { cursor: default; opacity: .4; }
 button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent, #aaa); outline-offset: 3px; }
 input, textarea { -webkit-user-select: text; user-select: text; min-width: 0; }
+/* Dragging across buttons, labels or the sidebar doesn't highlight them. Text worth copying stays
+   selectable: text boxes, paths, web addresses, errors, messages, code and anything `.selectable`. */
+body { -webkit-user-select: none; user-select: none; }
+[contenteditable='true'], .selectable, .mono, .tabular-mono, .property-value, code, pre, kbd,
+[class*='error'], [class*='path'], [class*='url'], [class*='message'], .toast-text, .status-banner-text { -webkit-user-select: text; user-select: text; }
+/* Icons, pictures and links don't drag out of the window by accident (appShell.ts does the same where
+   this property isn't supported). Mark an element draggable="true" to let it drag. */
+img, a, svg { -webkit-user-drag: none; }
+[draggable='true'] { -webkit-user-drag: element; }
+/* Search boxes use the app's own clear button, so the web view's is hidden everywhere. */
+input[type='search']::-webkit-search-cancel-button, input[type='search']::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
 input[type='checkbox'] { accent-color: var(--accent, #dedede); width: 14px; height: 14px; flex-shrink: 0; }
 ::placeholder { color: var(--text-muted); opacity: 1; }
 ::selection { background: var(--n-55, #555); }
