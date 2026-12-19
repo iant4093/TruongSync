@@ -9,7 +9,7 @@
 //!
 //! Wire up: call `toggle_tray_popover(app, rect)` from `TrayIconBuilder::on_tray_icon_event` on a
 //! left-button `Up` click. Needs `parking_lot`, `tokio` (time) and `tracing`; on macOS also `objc2`
-//! and `objc2-app-kit` (feature `NSWindow`).
+//! and `objc2-app-kit` (features `NSWindow`, `NSPanel`).
 //! Shared from TruongTemplate desktop-shell/tray_popover.rs.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,32 +91,19 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
     Some(window)
 }
 
-/// Lets the popover open on whichever Space is active, including another app's full-screen Space
-/// (without this macOS shows it on the desktop Space only), above that app's windows, and keeps it
-/// out of Mission Control and the Cmd-` window cycle like a menu.
+/// Lets the popover open on whichever Space is active, including another app's full-screen Space,
+/// above that app's windows, and keeps it out of Mission Control and the Cmd-` window cycle like a
+/// menu. See [`macos_panel`].
 #[cfg(target_os = "macos")]
 fn float_over_full_screen_apps(window: &WebviewWindow) {
-    use objc2_app_kit::{NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior};
-
     let popover = window.clone();
     // Tray events already run on the main thread, where this runs synchronously before `show()`.
     let _ = window.run_on_main_thread(move || {
-        let Ok(ptr) = popover.ns_window() else {
-            return;
-        };
-        if ptr.is_null() {
-            return;
+        if let Some(ns_window) = macos_panel::ns_window(&popover) {
+            if !macos_panel::make_non_activating(ns_window) {
+                tracing::warn!("tray popover: could not open it over full-screen apps");
+            }
         }
-        // SAFETY: `ns_window` returns this window's live `NSWindow`, and we are on the main thread.
-        let ns_window = unsafe { &*ptr.cast::<NSWindow>() };
-        ns_window.setCollectionBehavior(
-            ns_window.collectionBehavior()
-                | NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Transient
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-        ns_window.setLevel(NSStatusWindowLevel);
     });
 }
 
@@ -328,10 +315,126 @@ pub fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
     )));
     POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
     *LAST_SHOWN_AT.lock() = Some(std::time::Instant::now());
-    let _ = popover.show();
-    let _ = popover.set_focus();
+    show_popover(&popover);
     #[cfg(target_os = "windows")]
     watch_for_click_away(popover.clone(), POPOVER_SHOWN.load(Ordering::Acquire));
+}
+
+/// Shows the popover and gives it the keyboard. On macOS this happens without activating the app,
+/// so the user stays on the full-screen app they were in instead of being taken to the desktop.
+fn show_popover(popover: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let window = popover.clone();
+        let dispatched = popover.run_on_main_thread(move || {
+            let shown =
+                macos_panel::ns_window(&window).is_some_and(macos_panel::show_without_activating);
+            if !shown {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        });
+        if dispatched.is_err() {
+            let _ = popover.show();
+            let _ = popover.set_focus();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = popover.show();
+        let _ = popover.set_focus();
+    }
+}
+
+/// The popover as a non-activating panel, the only kind of window macOS opens over another app's
+/// full-screen Space. A plain window activates the app when it is shown, and macOS then switches
+/// to the Space where the app's other windows are, so the popover only ever opened on the desktop.
+#[cfg(target_os = "macos")]
+mod macos_panel {
+    use objc2::runtime::{AnyObject, NSObject};
+    use objc2::{define_class, ClassType, MainThreadOnly};
+    use objc2_app_kit::{
+        NSPanel, NSResponder, NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior,
+        NSWindowStyleMask,
+    };
+    use tauri::WebviewWindow;
+
+    define_class!(
+        #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "TruongTrayPopoverPanel"]
+        struct PopoverPanel;
+
+        impl PopoverPanel {
+            #[unsafe(method(canBecomeKeyWindow))]
+            fn can_become_key_window(&self) -> bool {
+                true
+            }
+
+            #[unsafe(method(canBecomeMainWindow))]
+            fn can_become_main_window(&self) -> bool {
+                false
+            }
+        }
+    );
+
+    /// The popover's live `NSWindow`. Call on the main thread only.
+    pub(super) fn ns_window(window: &WebviewWindow) -> Option<&NSWindow> {
+        let ptr = window.ns_window().ok()?;
+        // SAFETY: Tauri returns this window's live `NSWindow`, borrowed for as long as `window`.
+        (!ptr.is_null()).then(|| unsafe { &*ptr.cast::<NSWindow>() })
+    }
+
+    fn is_panel(ns_window: &NSWindow) -> bool {
+        let object: &AnyObject = ns_window.as_ref();
+        object.class() == PopoverPanel::class()
+    }
+
+    /// Turns the window into a panel that floats over every Space, full-screen apps included, at
+    /// the menu bar's level and out of Mission Control and the Cmd-` cycle. Returns false if it
+    /// could not be changed; the popover then opens the way it did before.
+    pub(super) fn make_non_activating(ns_window: &NSWindow) -> bool {
+        ns_window.setCollectionBehavior(
+            ns_window.collectionBehavior()
+                | NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Transient
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        ns_window.setLevel(NSStatusWindowLevel);
+        if !is_panel(ns_window) {
+            let object: &AnyObject = ns_window.as_ref();
+            let panel_class = PopoverPanel::class();
+            // The panel class adds no storage of its own; never swap if AppKit's panel ever
+            // needs more room than this window was given.
+            if panel_class.instance_size() > object.class().instance_size() {
+                return false;
+            }
+            // SAFETY: main thread; the panel class is an NSWindow subclass that fits in this
+            // object and only overrides two getters.
+            unsafe {
+                AnyObject::set_class(object, panel_class);
+            }
+        }
+        ns_window.setStyleMask(ns_window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+        if let Some(panel) = ns_window.downcast_ref::<NSPanel>() {
+            panel.setFloatingPanel(true);
+            panel.setBecomesKeyOnlyIfNeeded(false);
+        }
+        ns_window.setHidesOnDeactivate(false);
+        true
+    }
+
+    /// Brings the panel to the front of the active Space and makes it key without activating the
+    /// app. Returns false if the window is not a panel.
+    pub(super) fn show_without_activating(ns_window: &NSWindow) -> bool {
+        if !is_panel(ns_window) {
+            return false;
+        }
+        ns_window.orderFrontRegardless();
+        ns_window.makeKeyWindow();
+        true
+    }
 }
 
 /// Physical-pixel rectangle for monitor-aware popover placement.
