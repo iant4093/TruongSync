@@ -1,5 +1,4 @@
 // TruongSync's own right-click items, shown below the shared Cut/Copy/Paste items.
-import React from 'react';
 import { Copy, Eye, HardDriveDownload, RefreshCw } from 'lucide-react';
 import { api } from '../lib/tauri';
 import { notifyError, notifySuccess } from '../store/feedback';

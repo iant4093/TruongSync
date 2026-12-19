@@ -1,6 +1,6 @@
 {
   "template": "iant4093/TruongTemplate",
-  "commit": "250527c7735f65509c6861f87825d3aa09357ba1",
+  "commit": "75437bd942046ea63fca5167291db180bed9020e",
   "values": {
     "APP_NAME": "TruongSync",
     "PRODUCT_NAME": "TruongSync",
@@ -63,7 +63,7 @@
     },
     "src/components/AboutCard.tsx": {
       "from": "desktop-shell/AboutCard.tsx",
-      "sha256": "5f864bbdfe8cec763ef099178f36a6de835554cecd0b088d8e34c25aa9da14fc"
+      "sha256": "39b336e8f7709d7c3e424a6723600700068d33393cb18f63caa1e6f2fa3c9e7c"
     },
     "src/components/ContextMenu.tsx": {
       "from": "desktop-shell/ContextMenu.tsx",
