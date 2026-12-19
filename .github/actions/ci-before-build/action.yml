@@ -1,0 +1,8 @@
+name: "TruongSync: Stage bundled sidecars"
+description: "Stage bundled sidecars, run by the shared CI workflow (ci-before-build)."
+runs:
+  using: composite
+  steps:
+    - name: Stage bundled sidecars
+      shell: bash
+      run: node scripts/fetch-sidecars.mjs
