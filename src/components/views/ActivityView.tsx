@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Activity, RefreshCw, X } from 'lucide-react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { api, formatBytes, formatRelativeAge } from '../../lib/tauri';
+import { useLeaving } from '../../lib/motion';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { JobItemRecord } from '../../types/api';
 import { Badge, EmptyState, SectionTitle, SegmentedControl, ViewHeader } from '../ui';
@@ -48,6 +49,7 @@ export const ActivityView: React.FC = () => {
   const jobs = useSyncStore((s) => s.jobs);
   const activeJobs = useSyncStore((s) => s.activeJobs);
   const activeJobList = Object.values(activeJobs);
+  const shownJobs = useLeaving(activeJobList, (j) => j.job_id);
   const refreshJobs = useSyncStore((s) => s.refreshJobs);
   const inspectorJobId = useSyncStore((s) => s.inspectorJobId);
   const setInspectorJobId = useSyncStore((s) => s.setInspectorJobId);
@@ -72,7 +74,7 @@ export const ActivityView: React.FC = () => {
         }
       />
 
-      {activeJobList.map((prog) => {
+      {shownJobs.map(({ item: prog, leaving }) => {
         const isIndeterminate = prog.files_total === 0 && prog.bytes_total === 0;
         const pct =
           prog.bytes_total > 0
@@ -82,7 +84,11 @@ export const ActivityView: React.FC = () => {
               : 0;
         const sdDoneInPipeline = prog.job_kind === 'pipeline' && prog.stage !== 'import';
         return (
-          <div key={prog.job_id} className="card" style={{ marginBottom: 16 }}>
+          <div
+            key={prog.job_id}
+            className={`card row-enter${leaving ? ' is-leaving' : ''}`}
+            style={{ marginBottom: 16 }}
+          >
             <div className="card-body stack">
               <div className="row-between">
                 <div className="row-wrap">

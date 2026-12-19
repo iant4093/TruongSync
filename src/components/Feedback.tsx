@@ -3,15 +3,17 @@ import React, { useCallback, useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { TOAST_ERROR_MS, TOAST_MS, useFeedback, type Toast } from '../store/feedback';
+import { useLeaving } from '../lib/motion';
 
 const runUndo = (undo: Toast['undo']) => {
   void Promise.resolve(undo?.()).catch(() => {});
 };
 
-const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
+const ToastItem: React.FC<{ toast: Toast; leaving?: boolean }> = ({ toast, leaving = false }) => {
   const dismiss = useFeedback((s) => s.dismiss);
   const hovered = useRef(false);
   useEffect(() => {
+    if (leaving) return;
     let timer: number;
     const arm = () => {
       timer = window.setTimeout(
@@ -25,10 +27,10 @@ const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
     };
     arm();
     return () => window.clearTimeout(timer);
-  }, [toast.id, toast.tone, dismiss]);
+  }, [toast.id, toast.tone, dismiss, leaving]);
   return (
     <div
-      className={`toast toast-${toast.tone}`}
+      className={`toast toast-${toast.tone}${leaving ? ' is-leaving' : ''}`}
       role={toast.tone === 'error' ? 'alert' : 'status'}
       onMouseEnter={() => {
         hovered.current = true;
@@ -140,12 +142,13 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({
   floatingToasts = true,
 }) => {
   const toasts = useFeedback((s) => s.toasts);
+  const shown = useLeaving(toasts, (t) => t.id);
   return (
     <>
       {floatingToasts && (
         <div className="toast-stack" aria-live="polite">
-          {toasts.map((t) => (
-            <ToastItem key={t.id} toast={t} />
+          {shown.map(({ item: t, leaving }) => (
+            <ToastItem key={t.id} toast={t} leaving={leaving} />
           ))}
         </div>
       )}
@@ -162,25 +165,30 @@ const STATUS_MS = 2500;
  * fades on its own (errors and messages with Undo stay a little longer).
  */
 export const StatusBanner: React.FC = () => {
-  const latest = useFeedback((s) => s.toasts[s.toasts.length - 1]);
+  const newest = useFeedback((s) => s.toasts[s.toasts.length - 1]);
+  // The last message slides out after it is dismissed; a newer one replaces it at once.
+  const presence = useLeaving(newest ? [newest] : [], (t) => t.id);
+  const shown = presence.find((p) => !p.leaving) ?? presence[0];
+  const latest = shown?.item;
+  const leaving = shown?.leaving ?? false;
   const clearAll = useCallback(() => {
     const { toasts, dismiss } = useFeedback.getState();
     for (const t of toasts) dismiss(t.id);
   }, []);
   useEffect(() => {
-    if (!latest) return;
+    if (!latest || leaving) return;
     const timer = window.setTimeout(
       clearAll,
       latest.tone === 'error' ? TOAST_ERROR_MS : latest.undo ? TOAST_MS : STATUS_MS,
     );
     return () => window.clearTimeout(timer);
-  }, [latest, clearAll]);
+  }, [latest, leaving, clearAll]);
   return (
     <div className="status-banner-slot" aria-live="polite">
       {latest && (
         <div
           key={latest.id}
-          className={`status-banner status-${latest.tone}`}
+          className={`status-banner status-${latest.tone}${leaving ? ' is-leaving' : ''}`}
           role={latest.tone === 'error' ? 'alert' : 'status'}
           title={latest.message}
         >
