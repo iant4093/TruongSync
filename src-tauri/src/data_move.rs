@@ -49,7 +49,8 @@ fn items(old: &Path) -> Vec<Item> {
         Item::copy(
             "auto_update",
             old.join("auto_update.json"),
-            "data/auto_update.json",
+            // In the folder root, where TruongLauncher reads and sets the switch.
+            "auto_update.json",
         ),
         Item::copy(
             "seen_mounts",
@@ -187,11 +188,22 @@ fn tidy_old_folder(home: &Home, old: &Path) {
     }
 }
 
+/// Version 1.0.148 moved auto_update.json into `data/`; it belongs in the folder root.
+fn move_auto_update_to_root(home: &Home) {
+    let in_data = home.data().join("auto_update.json");
+    let in_root = home.root.join("auto_update.json");
+    if in_data.is_file() && !in_root.exists() {
+        let _ = std::fs::rename(&in_data, &in_root);
+    }
+}
+
 /// Where this run keeps its files, after the move (or not).
 pub struct Placement {
     pub home: Home,
     /// Holds state.db and rclone.conf for this run.
     pub data_dir: PathBuf,
+    /// Holds auto_update.json: the folder root once moved, else the old folder.
+    pub auto_update_dir: PathBuf,
     /// Why the files stayed in the old place, for the error log.
     pub error: Option<String>,
 }
@@ -208,6 +220,7 @@ pub fn prepare() -> Placement {
         tracing::warn!("Drive didn't answer with the moved sign-in; moving at a later start");
         return Placement {
             home,
+            auto_update_dir: old.clone(),
             data_dir: old,
             error: None,
         };
@@ -215,15 +228,22 @@ pub fn prepare() -> Placement {
     let outcome = data_home::migrate(&home, &items(&old));
     if outcome.current {
         tidy_old_folder(&home, &old);
+        move_auto_update_to_root(&home);
     }
     let data_dir = outcome
         .path("db")
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.data());
+    let auto_update_dir = if outcome.current {
+        home.root.clone()
+    } else {
+        data_dir.clone()
+    };
     Placement {
         home,
         data_dir,
+        auto_update_dir,
         error: outcome.error.map(|e| format!("data folder move: {e}")),
     }
 }
@@ -267,6 +287,10 @@ mod tests {
             "[gdrive]\ntype = drive\n"
         );
         drop(DbHandle::open(&outcome.path("db")).unwrap());
+        assert_eq!(
+            outcome.path("auto_update"),
+            home.root.join("auto_update.json")
+        );
         // The old copies went to the 30-day backup folder, and the empty old folder is gone.
         assert!(!old.exists());
         assert!(!home.root.join(CHECK_DIR).exists());
@@ -290,5 +314,26 @@ mod tests {
         // A second start does nothing.
         let again = data_home::migrate(&home, &items(&root));
         assert!(again.current && again.moved.is_empty());
+    }
+
+    #[test]
+    fn auto_update_moves_out_of_data_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path().join(APP_FOLDER));
+        home.ensure_dirs().unwrap();
+        std::fs::write(home.data().join("auto_update.json"), "{\"enabled\":true}").unwrap();
+        move_auto_update_to_root(&home);
+        assert!(!home.data().join("auto_update.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(home.root.join("auto_update.json")).unwrap(),
+            "{\"enabled\":true}"
+        );
+        // Never over a newer one in the root.
+        std::fs::write(home.data().join("auto_update.json"), "old").unwrap();
+        move_auto_update_to_root(&home);
+        assert_eq!(
+            std::fs::read_to_string(home.root.join("auto_update.json")).unwrap(),
+            "{\"enabled\":true}"
+        );
     }
 }

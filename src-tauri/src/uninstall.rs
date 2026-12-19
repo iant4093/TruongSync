@@ -258,8 +258,16 @@ pub fn run(cleanup: Cleanup) {
         // Settings, history and cloud sign-ins (rclone.conf), in the app's folder and in the
         // folder older versions used. Imported photos live in the import folders the user
         // picked, never here.
-        remove_dir_keeping(&home.root, &[]);
-        remove_dir_keeping(&old_dir, &[]);
+        // Only the app's own entries: on Windows the folder is also where the app is installed.
+        home.remove_app_data(&[]);
+        if old_dir != home.root {
+            remove_dir_keeping(&old_dir, &[]);
+        } else {
+            // On Mac the old files sat in the same folder; remove only those.
+            for name in ["state.db", "state.db-wal", "state.db-shm", "rclone.conf"] {
+                let _ = std::fs::remove_file(old_dir.join(name));
+            }
+        }
     }
 }
 
