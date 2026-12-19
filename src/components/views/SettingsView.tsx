@@ -13,6 +13,7 @@ import { useSyncStore } from '../../store/useSyncStore';
 import type { AppSettings } from '../../types/api';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 import { ThemePicker } from '../../theme/ThemePicker';
+import { AboutCard } from '../AboutCard';
 
 const RELEASES_URL = 'https://github.com/iant4093/TruongSync/releases';
 
@@ -641,6 +642,9 @@ export const SettingsView: React.FC = () => {
           )}
         </div>
       </div>
+
+      <SectionTitle>About</SectionTitle>
+      <AboutCard onError={(err, title) => notifyError(err, title)} />
     </div>
   );
 };

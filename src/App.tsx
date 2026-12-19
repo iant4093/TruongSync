@@ -15,6 +15,7 @@ import { DriveBackupView } from './components/views/DriveBackupView';
 import { GeotagView } from './components/views/GeotagView';
 import { ImportView } from './components/views/ImportView';
 import { SettingsView } from './components/views/SettingsView';
+import { WhatsNewNotice } from './components/WhatsNewNotice';
 
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
@@ -135,6 +136,7 @@ export const App: React.FC = () => {
       <JobInspectorDrawer />
       <ContextMenuHost />
       <FeedbackHost floatingToasts={false} />
+      <WhatsNewNotice appName="TruongSync" />
       <UpdateNotice
         appName="TruongSync"
         enabled={isTauri()}
