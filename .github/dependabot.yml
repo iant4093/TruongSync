@@ -1,11 +1,40 @@
 version: 2
 updates:
-  # GitHub Actions only, one grouped pull request a week. App dependencies (cargo, npm, Swift)
-  # are updated on purpose during reviews, not by a stream of bot pull requests.
+  # GitHub Actions: one grouped pull request a week.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     groups:
       actions:
+        patterns: ["*"]
+  # App libraries: one grouped pull request a month with minor and patch updates (major versions are
+  # updated by hand), plus grouped security fixes. CI merges either once every build and test passes.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      monthly:
+        applies-to: version-updates
+        patterns: ["*"]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      monthly:
+        applies-to: version-updates
+        patterns: ["*"]
+      security:
+        applies-to: security-updates
         patterns: ["*"]
