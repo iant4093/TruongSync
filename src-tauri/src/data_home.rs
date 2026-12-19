@@ -14,6 +14,10 @@
 //! view's storage and the window-state plugin's file stay in the folder Tauri names after the
 //! identifier; the app does not own those.
 //!
+//! On Windows `%LOCALAPPDATA%\TruongX` is also where the per-user installer puts the app itself,
+//! so nothing may ever delete that folder as a whole: [`Home::remove_app_data`] removes only the
+//! entries listed in [`APP_DATA_ENTRIES`].
+//!
 //! The one-time move ([`migrate`]) runs at startup, before any database is opened and before
 //! any helper process starts:
 //!
@@ -58,6 +62,20 @@ const BACKUP_DIR: &str = "backups/before-move";
 /// How long the old copies of small files are kept after the move.
 pub const KEEP_BACKUPS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+/// Everything this module and the shared modules create in the folder, and nothing else.
+pub const APP_DATA_ENTRIES: [&str; 11] = [
+    "settings.json",
+    "settings.json.tmp",
+    "settings.json.bad",
+    "auto_update.json",
+    "data",
+    "cache",
+    "logs",
+    "backups",
+    LAYOUT_FILE,
+    JOURNAL_FILE,
+    "layout.json.tmp",
+];
 
 /// The app's data folder, shown by Settings › About and its "Open data folder" button.
 pub struct DataFolder(pub PathBuf);
@@ -104,6 +122,34 @@ impl Home {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())
+    }
+
+    /// Uninstall with "delete data": removes only what this module creates, never the folder
+    /// itself (on Windows it also holds the installed app). Folders named in `keep_in_data`
+    /// (the user's own files, such as phone uploads) stay inside `data/`. Best effort.
+    pub fn remove_app_data(&self, keep_in_data: &[&str]) {
+        for name in APP_DATA_ENTRIES {
+            let path = self.root.join(name);
+            if name == "data" && !keep_in_data.is_empty() {
+                if let Ok(entries) = std::fs::read_dir(&path) {
+                    for entry in entries.flatten() {
+                        let keep = entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| keep_in_data.contains(&n));
+                        if !keep {
+                            let _ = remove_all(&entry.path());
+                        }
+                    }
+                }
+                continue;
+            }
+            if path.exists() {
+                let _ = remove_all(&path);
+            }
+        }
+        // Only removed when nothing else (the installed app, kept files) is left in it.
+        let _ = std::fs::remove_dir(&self.root);
     }
 
     /// True once the move is done or the folder was set up fresh in the new layout.
@@ -663,6 +709,29 @@ mod tests {
         assert!(out.current, "{:?}", out.error);
         assert!(out.path("wallpapers").join("a/1.jpg").is_file());
         assert_eq!(std::fs::read(out.path("db")).unwrap(), b"database");
+    }
+
+    #[test]
+    fn delete_data_leaves_the_installed_app_and_kept_files() {
+        let tmp = Tmp::new("remove");
+        let home = Home::at(tmp.0.join("TruongX"));
+        home.ensure_dirs().unwrap();
+        std::fs::write(home.root.join("TruongX.exe"), b"app").unwrap();
+        std::fs::write(home.root.join("settings.json"), b"{}").unwrap();
+        std::fs::create_dir_all(home.data().join("uploads")).unwrap();
+        std::fs::write(home.data().join("uploads/a.jpg"), b"x").unwrap();
+        std::fs::write(home.data().join("library.db"), b"x").unwrap();
+        home.remove_app_data(&["uploads"]);
+        assert!(home.root.join("TruongX.exe").is_file());
+        assert!(home.data().join("uploads/a.jpg").is_file());
+        assert!(!home.data().join("library.db").exists());
+        assert!(!home.root.join("settings.json").exists());
+        assert!(!home.cache().exists() && !home.logs().exists());
+
+        let empty = Home::at(tmp.0.join("Empty"));
+        empty.ensure_dirs().unwrap();
+        empty.remove_app_data(&[]);
+        assert!(!empty.root.exists());
     }
 
     #[test]

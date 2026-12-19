@@ -56,6 +56,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(log);
     app.manage(data_home::DataFolder(home.root.clone()));
 
+    let auto_update_dir = placement.auto_update_dir.clone();
     let paths = StoragePaths::from_data_dir(placement.data_dir);
     paths.ensure_dirs()?;
     let db = DbHandle::open(&paths.db_path)?;
@@ -90,8 +91,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     quit::install_mac_menu(app.handle())?;
 
-    let auto_updater =
-        auto_update::AutoUpdater::load(&app.state::<commands::AppState>().paths.data_dir);
+    // TruongSync/auto_update.json, where TruongLauncher reads and sets the switch.
+    let auto_updater = auto_update::AutoUpdater::load(&auto_update_dir);
     app.manage(std::sync::Arc::clone(&auto_updater));
     auto_update::start(
         app.handle(),
