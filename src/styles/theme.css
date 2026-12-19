@@ -295,9 +295,12 @@ input[type='number'].text-input { width: 110px; }
 .mini-view-actions-row > .button { flex: 1; min-height: 32px; min-width: 0; }
 .badge-muted { color: var(--text-muted); }
 
-/* Theme picker (styling/themes/ThemePicker.tsx) */
-.theme-picker { display: grid; grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); gap: 8px; }
-.theme-swatch { display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 6px; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: var(--text-secondary); font-size: 12px; text-align: left; }
+/* Theme picker (styling/themes/ThemePicker.tsx). Rows are always even: 5 per row (2 rows),
+ * or 2 per row (5 rows) when the panel is too narrow for 5. */
+.theme-picker-frame { container-type: inline-size; container-name: theme-picker; }
+.theme-picker { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@container theme-picker (min-width: 440px) { .theme-picker { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+.theme-swatch { display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: var(--text-secondary); font-size: 12px; text-align: left; }
 .theme-swatch:hover { border-color: var(--border-strong, var(--n-4a, #4a4a4a)); color: var(--text-primary); }
 .theme-swatch.is-selected { border-color: var(--accent, #d6d6d6); color: var(--text-primary); }
 .theme-swatch-preview { position: relative; display: block; height: 34px; border: 1px solid; border-radius: 5px; overflow: hidden; }
