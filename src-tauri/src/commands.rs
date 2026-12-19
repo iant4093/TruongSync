@@ -36,8 +36,8 @@ use truongsync_sync::external::{
     ExternalVerifyReport,
 };
 
-use crate::power::{is_on_battery, SleepGuard};
 use crate::main_window::show as show_main_window;
+use crate::power::{is_on_battery, SleepGuard};
 
 static CANCEL_SEQ: AtomicU64 = AtomicU64::new(1);
 
