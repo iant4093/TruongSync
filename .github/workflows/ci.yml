@@ -62,6 +62,7 @@ jobs:
       contents: read
     outputs:
       run_id: ${{ steps.find.outputs.run_id }}
+      sha: ${{ steps.find.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,10 +203,14 @@ jobs:
     permissions:
       actions: read
       contents: write
+    env:
+      # The commit being published: this one, or a newer main commit whose build replaced its build.
+      RELEASE_SHA: ${{ needs.find-build.outputs.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.RELEASE_SHA }}
           fetch-depth: 0 # full history + tags, for release notes since the previous release
       - name: Download installers from the main build
         if: needs.find-build.outputs.run_id != ''
@@ -257,9 +262,9 @@ jobs:
             cat release-notes.txt
             echo
             if [ -n "$prev" ]; then
-              echo "**Full changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${GITHUB_SHA::7}"
+              echo "**Full changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${RELEASE_SHA::7}"
             else
-              echo "Built from ${GITHUB_SHA::7}."
+              echo "Built from ${RELEASE_SHA::7}."
             fi
           } > release-body.md
           cat release-body.md
@@ -314,7 +319,7 @@ jobs:
         run: |
           gh release create "v${VERSION}" release-assets/* \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --target "$RELEASE_SHA" \
             --title "TruongSync ${VERSION}" \
             --notes-file release-body.md \
             --latest

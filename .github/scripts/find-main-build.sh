@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Finds a successful push build on main whose app code matches the commit being released,
 # so publishing can reuse its signed installers instead of rebuilding them.
-# Prints run_id=<id> (or run_id= when a fresh build is needed) to $GITHUB_OUTPUT.
+# When that commit's build was cancelled because a newer commit landed on main, the newer
+# build is used instead (main moved on, and the newest code is what should ship).
+# Prints run_id=<id> and sha=<commit> (empty run_id when a fresh build is needed) to $GITHUB_OUTPUT.
 set -euo pipefail
 repo="$GITHUB_REPOSITORY"
 sha="$GITHUB_SHA"
@@ -53,15 +55,28 @@ while :; do
   fi
   if [ "$conclusion" = "success" ]; then
     pick="$id"
-  else
-    echo "Build $id for $sha ended $conclusion; building here instead."
+    break
   fi
+  if [ "$conclusion" = "cancelled" ]; then
+    # Usually replaced by a newer commit on main: follow main to its newest build.
+    newest=$(gh api "repos/$repo/actions/workflows/$wf/runs?event=push&branch=main&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
+    if [ -n "$newest" ] && [ "$newest" != "$sha" ] \
+      && [ "$(gh api "repos/$repo/compare/$sha...$newest" --jq .status)" = "ahead" ]; then
+      echo "Build $id of $sha was replaced by a newer commit on main; publishing $newest instead."
+      sha="$newest"
+      continue
+    fi
+  fi
+  echo "Build $id for $sha ended $conclusion; building here instead."
+  sha="$GITHUB_SHA"
   break
 done
 
 if [ -n "$pick" ] && ! has_installers "$pick"; then
   echo "Build $pick has no installers left to reuse; building here instead."
   pick=""
+  sha="$GITHUB_SHA"
 fi
-[ -n "$pick" ] && echo "Reusing installers from build $pick."
+[ -n "$pick" ] && echo "Reusing installers from build $pick ($sha)."
 echo "run_id=$pick" >> "$GITHUB_OUTPUT"
+echo "sha=$sha" >> "$GITHUB_OUTPUT"
