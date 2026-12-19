@@ -45,6 +45,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: Template copies
+        # Lists shared files edited here or changed in the template since; warnings only.
+        run: node scripts/template-sync.mjs check --ci
       - name: Rust format
         # Fails a formatting slip in a minute, before the Mac and Windows builds.
         run: |
