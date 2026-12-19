@@ -21,7 +21,9 @@ export const QuickSetupCard: React.FC<{
   const refreshSettings = useSyncStore((s) => s.refreshSettings);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
 
-  const [dismissed, setDismissed] = useState<boolean>(() => getSetting<boolean>('ui.hideQuickSetup', false));
+  const [dismissed, setDismissed] = useState<boolean>(() =>
+    getSetting<boolean>('ui.hideQuickSetup', false),
+  );
 
   // Wait until the initial tool probe settles before deciding whether to show Quick Setup,
   // avoiding a layout-shift flash on cold launch for already-configured users.
