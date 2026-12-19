@@ -114,7 +114,7 @@ export const TrayApp: React.FC = () => {
       status={status}
       error={error}
       onOpen={() => invoke('show_main_window_cmd')}
-      onQuit={() => invoke('quit_app_cmd')}
+      onQuit={() => invoke('request_quit')}
       actions={
         <>
           <MiniActions>

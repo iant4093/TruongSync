@@ -114,42 +114,28 @@ pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
     false
 }
 
-/// Application storage locations (SQLite DB, managed rclone config, logs).
+/// Where state.db and the managed rclone config are. The folder comes from the desktop app's
+/// data layout (`data_move.rs` in the desktop crate).
 #[derive(Debug, Clone)]
 pub struct StoragePaths {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub rclone_config_path: PathBuf,
-    pub logs_dir: PathBuf,
 }
 
 impl StoragePaths {
-    pub fn default_data_dir() -> PathBuf {
-        if let Ok(env_dir) = std::env::var("TS_DATA_DIR") {
-            if !env_dir.trim().is_empty() {
-                return PathBuf::from(env_dir);
-            }
-        }
-        dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("TruongSync")
-    }
-
     pub fn from_data_dir(data_dir: PathBuf) -> Self {
         let db_path = data_dir.join("state.db");
         let rclone_config_path = data_dir.join("rclone.conf");
-        let logs_dir = data_dir.join("logs");
         Self {
             data_dir,
             db_path,
             rclone_config_path,
-            logs_dir,
         }
     }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
-        std::fs::create_dir_all(&self.logs_dir)?;
         Ok(())
     }
 }

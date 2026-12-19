@@ -67,6 +67,7 @@ interface MiniViewProps {
   actions?: ReactNode;
   /** Opens the main window; the mini view hides itself afterwards. */
   onOpen: () => Promise<unknown> | void;
+  /** Quits through `quit.rs`: `invoke('request_quit')`, which asks first while something runs. */
   onQuit: () => Promise<unknown> | void;
   error?: string | null;
 }

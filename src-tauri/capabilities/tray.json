@@ -16,6 +16,9 @@
     "allow-sync-all-cloud-now",
     "allow-show-main-window-cmd",
     "allow-quit-app-cmd",
-    "allow-get-theme"
+    "allow-get-theme",
+    "allow-settings-all",
+    "allow-log-error",
+    "allow-request-quit"
   ]
 }
