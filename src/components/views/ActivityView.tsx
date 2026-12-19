@@ -65,7 +65,6 @@ export const ActivityView: React.FC = () => {
     <div className="view-content">
       <ViewHeader
         title="Activity & History"
-        subtitle="Live transfer progress and history of all your imports, GPS tagging runs, Google Drive syncs, and external drive backups."
         actions={
           <button type="button" className="button" onClick={() => void refreshJobs()}>
             <RefreshCw size={14} /> Refresh
@@ -87,7 +86,7 @@ export const ActivityView: React.FC = () => {
             <div className="card-body stack">
               <div className="row-between">
                 <div className="row-wrap">
-                  {sdDoneInPipeline && <Badge tone="ok">✓ SD Import Complete</Badge>}
+                  {sdDoneInPipeline && <Badge>✓ Imported</Badge>}
                   <Badge tone="info">{prog.stage.toUpperCase()}</Badge>
                   <strong>{prog.message}</strong>
                 </div>
@@ -140,7 +139,6 @@ export const ActivityView: React.FC = () => {
         <EmptyState
           icon={<Activity size={26} strokeWidth={1.4} />}
           title="No activity yet"
-          description="Your completed imports, GPS tagging runs, Google Drive syncs, and external drive backups will show up here."
         />
       ) : (
         <div className="card">

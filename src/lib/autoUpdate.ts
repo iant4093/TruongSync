@@ -30,7 +30,7 @@ export const AUTO_UPDATE_LABEL = 'Install updates automatically';
 
 /** The line under the toggle, which says when updates install. */
 export function autoUpdateDescription(appName: string): string {
-  return `Installs new versions once you've been away from the computer for 10 minutes and nothing is running in ${appName}. ${appName} reopens the way you left it.`;
+  return `Installs while you're away and ${appName} is idle.`;
 }
 
 /** What the automatic updater is doing right now, in plain words, or null when off. */

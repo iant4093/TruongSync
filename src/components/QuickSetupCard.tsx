@@ -3,7 +3,6 @@ import { CheckCircle2, CloudUpload, FolderOpen, HardDrive, MapPin, Sparkles, X }
 import { api, pickDirectory } from '../lib/tauri';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useSyncStore } from '../store/useSyncStore';
-import { Badge } from './ui';
 
 /**
  * Guided first-run Quick Setup checklist shown until the user configures their library root
@@ -33,7 +32,6 @@ export const QuickSetupCard: React.FC<{
   const hasCloud = Boolean(tools?.rclone_config_exists && cloudProfiles.length > 0);
   const hasExternal = externalProfiles.length > 0;
   const hasGpxFolder = Boolean(settings.watched_gpx_folder);
-  const toolsReady = Boolean(tools?.exiftool.available && tools?.rclone.available);
 
   // Auto-hide once core steps are done
   if (hasLibraryRoot && hasCloud) return null;
@@ -78,15 +76,8 @@ export const QuickSetupCard: React.FC<{
       <div className="card-body stack-md">
         <div className="row-between">
           <div className="row-wrap">
-            <Sparkles size={15} color="var(--ok)" />
+            <Sparkles size={15} color="var(--text-secondary)" />
             <strong style={{ fontSize: 14 }}>Quick Setup</strong>
-            {toolsReady && (
-              <Badge tone="ok">
-                {tools?.exiftool.bundled && tools?.rclone.bundled
-                  ? 'All tools bundled (ExifTool + rclone)'
-                  : `Tools ready (${tools?.exiftool.bundled ? 'Bundled ExifTool' : 'System ExifTool'} + ${tools?.rclone.bundled ? 'Bundled rclone' : 'System rclone'})`}
-              </Badge>
-            )}
           </div>
           <button type="button" className="icon-button" title="Dismiss Quick Setup" onClick={hide}>
             <X size={14} />
@@ -97,15 +88,13 @@ export const QuickSetupCard: React.FC<{
           <div className="row-between" style={{ padding: '6px 0', borderBottom: '1px solid var(--border-subtle)' }}>
             <div className="row">
               {hasLibraryRoot ? (
-                <CheckCircle2 size={16} color="var(--ok)" />
+                <CheckCircle2 size={16} color="var(--text-secondary)" />
               ) : (
                 <FolderOpen size={16} color="var(--text-secondary)" />
               )}
               <div>
-                <div style={{ fontWeight: 500 }}>1. Choose your main photos folder</div>
-                <div className="muted">
-                  {hasLibraryRoot ? settings.default_import_root : 'Where imported shoots are organized using your folder naming pattern (customizable in Settings)'}
-                </div>
+                <div style={{ fontWeight: 500 }}>Photos folder</div>
+                {hasLibraryRoot && <div className="muted">{settings.default_import_root}</div>}
               </div>
             </div>
             <button type="button" className={`button ${hasLibraryRoot ? '' : 'button-primary'}`} onClick={() => void pickLibraryRoot()}>
@@ -116,17 +105,17 @@ export const QuickSetupCard: React.FC<{
           <div className="row-between" style={{ padding: '6px 0', borderBottom: '1px solid var(--border-subtle)' }}>
             <div className="row">
               {hasCloud ? (
-                <CheckCircle2 size={16} color="var(--ok)" />
+                <CheckCircle2 size={16} color="var(--text-secondary)" />
               ) : (
                 <CloudUpload size={16} color="var(--text-secondary)" />
               )}
               <div>
-                <div style={{ fontWeight: 500 }}>2. Connect Cloud Backup</div>
-                <div className="muted">
-                  {hasCloud
-                    ? `${cloudProfiles.length} cloud backup folder${cloudProfiles.length === 1 ? '' : 's'} set up`
-                    : 'Sign in with Google Drive, OneDrive, or Dropbox (no API key needed) — or import an rclone.conf'}
-                </div>
+                <div style={{ fontWeight: 500 }}>Cloud backup</div>
+                {hasCloud && (
+                  <div className="muted">
+                    {cloudProfiles.length} folder{cloudProfiles.length === 1 ? '' : 's'}
+                  </div>
+                )}
               </div>
             </div>
             <button
@@ -134,22 +123,19 @@ export const QuickSetupCard: React.FC<{
               className={`button ${!hasCloud && hasLibraryRoot ? 'button-primary' : ''}`}
               onClick={() => setActiveNav('cloud')}
             >
-              {hasCloud ? 'Manage' : 'Set Up Cloud Backup'}
+              {hasCloud ? 'Manage' : 'Set Up'}
             </button>
           </div>
 
           <div className="row-between" style={{ padding: '6px 0' }}>
             <div className="row">
               {hasExternal && hasGpxFolder ? (
-                <CheckCircle2 size={16} color="var(--ok)" />
+                <CheckCircle2 size={16} color="var(--text-secondary)" />
               ) : (
                 <HardDrive size={16} color="var(--text-secondary)" />
               )}
               <div>
-                <div style={{ fontWeight: 500 }}>3. Optional: Backup Drive &amp; GPS Tracks Folder</div>
-                <div className="muted">
-                  Automatically recognize your external SSD and match GPS (.gpx) tracks when you insert an SD card
-                </div>
+                <div style={{ fontWeight: 500 }}>Backup drive and GPS folder</div>
               </div>
             </div>
             <div className="row">

@@ -230,23 +230,12 @@ export const GeotagView: React.FC = () => {
   return (
     <div className="view-content">
       <ViewHeader
-        title="GPS Photo Tagging"
-        subtitle="Add GPS locations from a .gpx track file directly into your RAW and JPEG photos. Videos and unmatched photos are never modified."
-        actions={
-          <Badge tone={!toolsReady ? 'muted' : tools?.exiftool.available ? 'ok' : 'danger'}>
-            GPS Engine:{' '}
-            {!toolsReady
-              ? 'Checking…'
-              : tools?.exiftool.available
-                ? `Ready (${tools.exiftool.bundled ? 'Built-in' : `v${tools.exiftool.version}`})`
-                : 'Not found'}
-          </Badge>
-        }
+        title="GPS Tagging"
       />
 
       {toolsReady && !tools?.exiftool.available && (
         <div className="error-banner">
-          ExifTool was not found. Install it (e.g. <code>brew install exiftool</code> on macOS) or set its path in Settings to save GPS locations into photos.
+          ExifTool is missing. Install it or set its path in Settings.
         </div>
       )}
 
@@ -280,7 +269,7 @@ export const GeotagView: React.FC = () => {
             </div>
 
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>GPS Track File(s) (.gpx)</span>
+              <span>GPS Tracks (.gpx)</span>
               <div className="row">
                 <button
                   type="button"
@@ -294,7 +283,7 @@ export const GeotagView: React.FC = () => {
                     }
                   }}
                 >
-                  <MapPin size={14} /> {gpxFiles.length > 0 ? `${gpxFiles.length} track${gpxFiles.length === 1 ? '' : 's'} selected` : 'Select .gpx files…'}
+                  <MapPin size={14} /> {gpxFiles.length > 0 ? `${gpxFiles.length} track${gpxFiles.length === 1 ? '' : 's'}` : 'Choose…'}
                 </button>
                 {gpxFiles.length > 0 && (
                   <button
@@ -313,7 +302,7 @@ export const GeotagView: React.FC = () => {
           {suggestions.length > 0 && (
             <div className="row-wrap">
               <span className="muted row">
-                <Sparkles size={13} /> Found matching tracks in your GPS folder:
+                <Sparkles size={13} /> Matching tracks:
               </span>
               {suggestions.map((m) => {
                 const selected = gpxFiles.includes(m.path);
@@ -338,7 +327,7 @@ export const GeotagView: React.FC = () => {
           {gpxFiles.length > 0 && (
             <div className="row-wrap">
               {gpxFiles.map((f) => (
-                <Badge key={f} tone="ok">
+                <Badge key={f}>
                   {f.split(/[\\/]/).pop()}
                   <button
                     type="button"
@@ -355,7 +344,7 @@ export const GeotagView: React.FC = () => {
 
           <div className="grid-2">
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Camera Clock Adjustment (seconds)</span>
+              <span>Camera Clock Offset (seconds)</span>
               <input
                 type="text"
                 inputMode="numeric"
@@ -364,18 +353,14 @@ export const GeotagView: React.FC = () => {
                 value={clockOffsetText}
                 onChange={(e) => setClockOffsetText(e.target.value)}
               />
-              {!clockOffsetValid ? (
+              {!clockOffsetValid && (
                 <span style={{ color: 'var(--danger-text)', fontSize: 11, marginTop: 3 }}>
-                  Enter a whole number between -86400 and 86400 seconds.
-                </span>
-              ) : (
-                <span className="muted" style={{ fontSize: 11, marginTop: 3 }}>
-                  Leave at 0 unless your camera clock was fast or slow.
+                  Enter a whole number from -86400 to 86400.
                 </span>
               )}
             </div>
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Max Time Gap From Track (minutes)</span>
+              <span>Max Gap From Track (minutes)</span>
               <input
                 type="text"
                 inputMode="numeric"
@@ -387,33 +372,27 @@ export const GeotagView: React.FC = () => {
                   setMaxGapText(e.target.value);
                 }}
               />
-              {!maxGapValid ? (
+              {!maxGapValid && (
                 <span style={{ color: 'var(--danger-text)', fontSize: 11, marginTop: 3 }}>
-                  Enter a whole number between 1 and 1440 minutes.
-                </span>
-              ) : (
-                <span className="muted" style={{ fontSize: 11, marginTop: 3 }}>
-                  Photos taken farther than this from a GPS point are skipped.
+                  Enter a whole number from 1 to 1440.
                 </span>
               )}
             </div>
           </div>
 
           <ToggleRow
-            label="Update existing Google Drive & external drive backups"
-            description="Lets your next sync safely update already-backed-up copies of these photos with their new GPS locations."
+            label="Update backed-up copies too"
             checked={recordBackfill}
             onChange={setRecordBackfill}
           />
           <ToggleRow
-            label="Replace existing GPS locations"
-            description="Off by default so photos that already have GPS coordinates are left untouched."
+            label="Replace existing GPS"
             checked={overwriteExisting}
             onChange={setOverwriteExisting}
           />
 
           <div className="row-between">
-            <Badge>Photos only (RAW + JPEG) · Videos &amp; unmatched photos skipped</Badge>
+            <span />
             <button
               type="button"
               className="button button-primary"
@@ -427,7 +406,7 @@ export const GeotagView: React.FC = () => {
               }
               onClick={() => void handlePreview()}
             >
-              <Play size={14} /> {loading ? 'Matching…' : 'Preview Matches on Map'}
+              <Play size={14} /> {loading ? 'Matching…' : 'Preview on Map'}
             </button>
           </div>
         </div>
@@ -450,31 +429,23 @@ export const GeotagView: React.FC = () => {
               {result.tagged_count} photos tagged, {result.skipped_count} skipped,{' '}
               {result.failed_count} failed.
             </strong>
-            {recordBackfill && result.tagged_count > 0 && (
-              <div style={{ marginTop: 4 }}>
-                Ready for backup — run Google Drive or External Drive sync whenever you want to update your backed-up copies with the new GPS locations.
-              </div>
-            )}
           </div>
         </div>
       )}
 
       {plan ? (
         <>
-          <SectionTitle>Track &amp; Photo Preview</SectionTitle>
+          <SectionTitle>Preview</SectionTitle>
           {isPlanStale && (
             <div className="offline-notice">
-              <span>
-                Your folder, GPS tracks, or options changed since this preview. Click{' '}
-                <strong>Preview Matches on Map</strong> to refresh before saving.
-              </span>
+              <span>Settings changed. Preview again before saving.</span>
             </div>
           )}
           <MapErrorBoundary resetKey={plan}>
             <React.Suspense
               fallback={
                 <div className="card">
-                  <div className="card-body muted">Loading interactive GPX map preview…</div>
+                  <div className="card-body muted">Loading map…</div>
                 </div>
               }
             >
@@ -489,7 +460,7 @@ export const GeotagView: React.FC = () => {
                 ['all', `All (${plan.items.length})`],
                 ['matched', `Matched (${plan.matched_count})`],
                 ['out_of_range', `Out of Range (${plan.out_of_range_count})`],
-                ['skipped_video', `Videos Skipped (${plan.skipped_video_count})`],
+                ['skipped_video', `Videos (${plan.skipped_video_count})`],
               ]}
               onChange={setFilter}
             />
@@ -540,7 +511,7 @@ export const GeotagView: React.FC = () => {
                       <Badge
                         tone={
                           item.status === 'matched'
-                            ? 'ok'
+                            ? 'muted'
                             : item.status === 'out_of_range'
                               ? 'warn'
                               : 'muted'
@@ -567,8 +538,7 @@ export const GeotagView: React.FC = () => {
         <div style={{ marginTop: 16 }}>
           <EmptyState
             icon={<MapPin size={26} strokeWidth={1.4} />}
-            title="Choose a shoot folder and a .gpx track to preview matches"
-            description="Every matched photo is shown on the map first so you can review everything before any GPS data is saved."
+            title="Choose a folder and a .gpx track"
           />
         </div>
       )}

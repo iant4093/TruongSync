@@ -25,16 +25,8 @@ export const Badge: React.FC<{ children: React.ReactNode; tone?: BadgeTone }> = 
   children,
   tone = 'muted',
 }) => {
-  const toneClass =
-    tone === 'warn'
-      ? 'badge-warn'
-      : tone === 'ok'
-        ? 'badge-ok'
-        : tone === 'danger'
-          ? 'badge-danger'
-          : tone === 'info'
-            ? 'badge-info'
-            : '';
+  // Only problems get a color; good and neutral states stay quiet.
+  const toneClass = tone === 'warn' ? 'badge-warn' : tone === 'danger' ? 'badge-danger' : '';
   return <span className={`badge ${toneClass}`.trim()}>{children}</span>;
 };
 
@@ -57,9 +49,9 @@ export const FreshnessBadge: React.FC<{
     return <Badge tone="warn">Stale · {age.label}</Badge>;
   }
   if (lastStatus === 'behind') {
-    return <Badge tone="info">Changes pending · {age.label}</Badge>;
+    return <Badge>Changes pending · {age.label}</Badge>;
   }
-  return <Badge tone="ok">Up to date · {age.label}</Badge>;
+  return <Badge>Up to date · {age.label}</Badge>;
 };
 
 export const ToggleRow: React.FC<{

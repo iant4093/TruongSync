@@ -101,7 +101,7 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.getByText(/Stale/)).toBeTruthy();
   });
 
-  it('distinguishes bundled vs system tools in QuickSetupCard', () => {
+  it('keeps tool details out of QuickSetupCard', () => {
     const bundledTools: ToolsStatus = {
       exiftool: { available: true, bundled: true, path: '/app/exiftool', version: '13.64' },
       rclone: { available: true, bundled: true, path: '/app/rclone', version: 'v1.76.0' },
@@ -110,7 +110,8 @@ describe('TruongSync formatting & UI components', () => {
     };
     useSyncStore.setState({ settings: BASE_SETTINGS, tools: bundledTools });
     const { rerender } = render(<QuickSetupCard />);
-    expect(screen.getByText('All tools bundled (ExifTool + rclone)')).toBeTruthy();
+    expect(screen.getByText('Photos folder')).toBeTruthy();
+    expect(screen.queryByText(/ExifTool/)).toBeNull();
 
     const mixedTools: ToolsStatus = {
       ...bundledTools,
@@ -120,7 +121,7 @@ describe('TruongSync formatting & UI components', () => {
       useSyncStore.setState({ tools: mixedTools });
     });
     rerender(<QuickSetupCard />);
-    expect(screen.getByText('Tools ready (System ExifTool + Bundled rclone)')).toBeTruthy();
+    expect(screen.queryByText(/ExifTool/)).toBeNull();
   });
 
   it('does not reset ImportView user state when background profiles refresh', () => {
@@ -246,11 +247,11 @@ describe('TruongSync formatting & UI components', () => {
 
     render(<ImportView />);
     fireEvent.click(screen.getByText('Extreme SSD'));
-    expect(screen.getByText(/Scanning card and reading photo dates/)).toBeTruthy();
+    expect(screen.getByText(/Scanning card/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Cancel Scan/i }));
     expect(cancelSpy).toHaveBeenCalledWith('card-scan');
-    expect(screen.queryByText(/Scanning card and reading photo dates/)).toBeNull();
+    expect(screen.queryByText(/Scanning card/)).toBeNull();
 
     scanSpy.mockRestore();
     cancelSpy.mockRestore();
@@ -351,10 +352,10 @@ describe('TruongSync formatting & UI components', () => {
     });
 
     render(<CloudSyncView />);
-    fireEvent.click(screen.getByRole('button', { name: /Connect Cloud Account/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Connect Account/i }));
 
     // Advanced Client ID / Secret fields are collapsed by default so new users aren't confused
-    expect(screen.queryByPlaceholderText('Leave blank for built-in sign-in')).toBeNull();
+    expect(screen.queryByPlaceholderText('Optional')).toBeNull();
     expect(screen.getByRole('button', { name: 'Sign in with Google Drive' })).toBeTruthy();
 
     // Switching provider updates sign-in CTA cleanly
@@ -362,8 +363,8 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.getByRole('button', { name: 'Sign in with OneDrive' })).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }));
-    fireEvent.click(screen.getByRole('button', { name: /Advanced: Use your own OAuth Client ID/i }));
-    expect(screen.getAllByPlaceholderText('Leave blank for built-in sign-in').length).toBe(2);
+    fireEvent.click(screen.getByRole('button', { name: /Use your own OAuth client/i }));
+    expect(screen.getAllByPlaceholderText('Optional').length).toBe(2);
     expect(screen.getByText(/Quick guide for your own Google Drive key/i)).toBeTruthy();
   });
 
@@ -381,7 +382,7 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.getByPlaceholderText('*.lrcat, *.lrdata, *.cosessiondb')).toBeTruthy();
   });
 
-  it('shows SD Import Complete badge and real file/byte progress during post-import cloud sync', () => {
+  it('shows the Imported badge and real file/byte progress during post-import cloud sync', () => {
     useSyncStore.setState({
       activeNav: 'activity',
       jobs: [],
@@ -401,7 +402,7 @@ describe('TruongSync formatting & UI components', () => {
     });
 
     render(<App />);
-    expect(screen.getByText('✓ SD Import Complete')).toBeTruthy();
+    expect(screen.getByText('✓ Imported')).toBeTruthy();
     expect(screen.getByText(/42 \/ 120 files · 64\.0 MB \/ 128 MB/)).toBeTruthy();
     expect(screen.getByText('24.0 MB/s')).toBeTruthy();
   });
