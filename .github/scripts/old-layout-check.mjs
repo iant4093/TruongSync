@@ -38,8 +38,11 @@ if (process.platform === 'darwin') {
 } else if (process.platform === 'win32') {
   home = join(process.env.LOCALAPPDATA, product);
   old = join(process.env.APPDATA, product);
-  const name = conf.mainBinaryName ? `${conf.mainBinaryName}.exe` : `${product.toLowerCase()}.exe`;
-  exe = readdirSync(home).find((f) => f.toLowerCase() === name.toLowerCase());
+  // Found the same way as the launch check (smoke-installer.mjs).
+  const exes = readdirSync(home).filter((f) => f.toLowerCase().endsWith('.exe') && !/^uninstall/i.test(f));
+  exe = conf.mainBinaryName
+    ? `${conf.mainBinaryName}.exe`
+    : exes.find((f) => f.toLowerCase() === `${product.toLowerCase()}.exe`) || exes[0];
   if (!exe) fail(`No app executable in ${home}`);
   exe = join(home, exe);
 } else {
