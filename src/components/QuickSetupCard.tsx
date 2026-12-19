@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CheckCircle2, CloudUpload, FolderOpen, HardDrive, MapPin, Sparkles, X } from 'lucide-react';
 import { api, pickDirectory } from '../lib/tauri';
 import { notifyError, notifySuccess } from '../store/feedback';
+import { getSetting, setSetting } from '../lib/appSettings';
 import { useSyncStore } from '../store/useSyncStore';
 
 /**
@@ -20,9 +21,7 @@ export const QuickSetupCard: React.FC<{
   const refreshSettings = useSyncStore((s) => s.refreshSettings);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
 
-  const [dismissed, setDismissed] = useState(
-    () => typeof localStorage !== 'undefined' && localStorage.getItem('ts_hide_quick_setup') === '1',
-  );
+  const [dismissed, setDismissed] = useState(() => getSetting('ui.hideQuickSetup', false));
 
   // Wait until the initial tool probe settles before deciding whether to show Quick Setup,
   // avoiding a layout-shift flash on cold launch for already-configured users.
@@ -64,11 +63,7 @@ export const QuickSetupCard: React.FC<{
 
   const hide = () => {
     setDismissed(true);
-    try {
-      localStorage.setItem('ts_hide_quick_setup', '1');
-    } catch {
-      // ignore
-    }
+    setSetting('ui.hideQuickSetup', true);
   };
 
   return (

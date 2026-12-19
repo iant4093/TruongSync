@@ -2,10 +2,13 @@ mod about;
 pub mod auto_launch;
 pub mod auto_update;
 pub mod commands;
-mod data_move;
+pub mod data_home;
+pub mod data_move;
+mod error_log;
 pub mod post_update;
 pub mod power;
-mod theme;
+mod quit;
+mod settings_file;
 pub mod tray;
 mod tray_popover;
 pub mod watcher;
@@ -23,16 +26,37 @@ pub(crate) const WINDOW_STATE: tauri_plugin_window_state::StateFlags =
         .union(tauri_plugin_window_state::StateFlags::MAXIMIZED);
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "truongsync_desktop_lib=info".into()),
-        )
-        .try_init();
-
     // A version before the shared folder layout left its update marker in the old folder.
-    let old_relaunch = post_update::take(&truongsync_db::layout::old_dir());
-    let paths = StoragePaths::from_data_dir(data_move::prepare());
+    let old_relaunch = post_update::take(&data_move::old_dir());
+    // Before the database opens and before any rclone starts.
+    let placement = data_move::prepare();
+    let home = placement.home.clone();
+    let _ = home.ensure_dirs();
+    data_home::prune_backups(&home);
+
+    let log = error_log::ErrorLog::open(home.logs());
+    error_log::install_panic_hook(log.clone());
+    {
+        use tracing_subscriber::prelude::*;
+        let _ = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "truongsync_desktop_lib=info".into()),
+            )
+            .with(tracing_subscriber::fmt::layer())
+            .with(error_log::layer(log.clone()))
+            .try_init();
+    }
+    if let Some(err) = &placement.error {
+        log.write("data_home", err);
+    }
+    let settings = settings_file::Settings::load(home.settings_file());
+    settings_file::import_theme_txt(&settings, app.handle());
+    app.manage(settings);
+    app.manage(log);
+    app.manage(data_home::DataFolder(home.root.clone()));
+
+    let paths = StoragePaths::from_data_dir(placement.data_dir);
     paths.ensure_dirs()?;
     let db = DbHandle::open(&paths.db_path)?;
 
@@ -53,6 +77,18 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let state = commands::AppState::new(db, paths, initial_vol);
     app.manage(state);
+
+    app.manage(std::sync::Arc::new(
+        quit::QuitGuard::new(commands::quit_now).busy_when(|app| async move {
+            let state = app.try_state::<commands::AppState>()?;
+            if state.is_updating() {
+                return Some("An update is installing".into());
+            }
+            state.busy_reason()
+        }),
+    ));
+    #[cfg(target_os = "macos")]
+    quit::install_mac_menu(app.handle())?;
 
     let auto_updater =
         auto_update::AutoUpdater::load(&app.state::<commands::AppState>().paths.data_dir);
@@ -185,8 +221,13 @@ pub fn run() {
         )
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
-            theme::get_theme,
-            theme::set_theme,
+            settings_file::settings_all,
+            settings_file::settings_set,
+            settings_file::get_theme,
+            settings_file::set_theme,
+            error_log::log_error,
+            error_log::recent_errors,
+            quit::request_quit,
             about::about_info,
             about::open_data_folder,
             about::open_release_notes,

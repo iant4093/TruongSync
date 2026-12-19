@@ -8,6 +8,10 @@
 //   draggable="true" (and what is inside it) still drags.
 // - F5, Ctrl/Cmd+R and the web view's own find bar (Ctrl/Cmd+F) are off, so a stray key can't
 //   reload the window and lose what is on screen.
+// - Ctrl+Q quits on Windows, through `quit.rs` (asks first while something is running). On Mac,
+//   Cmd+Q is the app menu's Quit item, which `quit.rs` replaces.
+// - Uncaught errors and failed promises go to the error log (`error_log.rs`), at most one copy
+//   of the same message every 10 seconds.
 // Main window only (`main: true`):
 // - Ctrl/Cmd+1 to 9 open the sidebar pages in order (`.sidebar-nav .nav-item`, sub-items skipped).
 // - Ctrl/Cmd+F, or / while not typing, puts the cursor in the page's search box
@@ -15,6 +19,7 @@
 // - Ctrl/Cmd+W does what the window's close button does.
 // - The window title follows the open sidebar page: "TruongSync · Activity".
 // The page needs `core:window:allow-close` and `core:window:allow-set-title`.
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const inTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -104,6 +109,32 @@ function followPageInTitle(appName: string) {
   window.setTimeout(schedule, 1000);
 }
 
+const isMac = () => /Mac/i.test(navigator.platform || navigator.userAgent);
+
+/** Sends an error to `logs/errors.log`; never throws. */
+export function logError(source: string, error: unknown) {
+  if (!inTauri()) return;
+  const message =
+    error instanceof Error
+      ? `${error.message}${error.stack ? ` | ${error.stack.split('\n').slice(1, 4).join(' | ')}` : ''}`
+      : String(error);
+  void invoke('log_error', { source, message: message.slice(0, 2000) }).catch(() => {});
+}
+
+function reportUncaughtErrors() {
+  const lastSent = new Map<string, number>();
+  const send = (source: string, error: unknown) => {
+    const key = String(error instanceof Error ? error.message : error);
+    const now = Date.now();
+    if ((lastSent.get(key) ?? 0) > now - 10_000) return;
+    if (lastSent.size > 50) lastSent.clear();
+    lastSent.set(key, now);
+    logError(source, error);
+  };
+  window.addEventListener('error', (event) => send('window', event.error ?? event.message));
+  window.addEventListener('unhandledrejection', (event) => send('promise', event.reason));
+}
+
 let installed = false;
 
 export function installAppShell({ appName, main = false }: { appName: string; main?: boolean }) {
@@ -126,11 +157,26 @@ export function installAppShell({ appName, main = false }: { appName: string; ma
 
   // In a plain browser (TruongPhoto's web page) these keys stay the browser's own.
   if (inTauri()) {
+    reportUncaughtErrors();
     window.addEventListener(
       'keydown',
       (event) => {
         const mod = event.ctrlKey || event.metaKey;
         const key = event.key.toLowerCase();
+        // Ctrl+Q quits on Windows; on Mac the menu's Cmd+Q does.
+        if (
+          event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          !event.shiftKey &&
+          (key === 'q' || event.code === 'KeyQ') &&
+          !event.repeat &&
+          !isMac()
+        ) {
+          event.preventDefault();
+          void invoke('request_quit').catch(() => {});
+          return;
+        }
         // Reload keys: reloading the page throws away what is on screen.
         if (
           event.key === 'F5' ||

@@ -5195,6 +5195,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "dirs 6.0.0",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -5209,6 +5210,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

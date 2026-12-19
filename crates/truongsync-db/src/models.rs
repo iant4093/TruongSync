@@ -114,40 +114,26 @@ pub fn matches_exclude_patterns(path: &str, patterns: &[String]) -> bool {
     false
 }
 
-/// Application storage locations (SQLite DB, managed rclone config, logs).
+/// Where state.db and the managed rclone config are. The folder comes from the desktop app's
+/// data layout (`data_move.rs` in the desktop crate).
 #[derive(Debug, Clone)]
 pub struct StoragePaths {
-    /// The folder that holds state.db and rclone.conf: `data/` in the app's folder, or the old
-    /// folder until the one-time move is done (see `crate::layout`).
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub rclone_config_path: PathBuf,
-    /// `logs/` in the app's folder, for the error log.
-    pub logs_dir: PathBuf,
 }
 
 impl StoragePaths {
-    /// The folder that holds state.db and rclone.conf right now, without moving anything.
-    pub fn default_data_dir() -> PathBuf {
-        crate::layout::active_data_dir(
-            &crate::layout::Layout::standard(),
-            &crate::layout::old_dir(),
-        )
-    }
-
     pub fn from_data_dir(data_dir: PathBuf) -> Self {
         let db_path = data_dir.join("state.db");
         let rclone_config_path = data_dir.join("rclone.conf");
-        let logs_dir = crate::layout::Layout::standard().logs_dir;
         Self {
             data_dir,
             db_path,
             rclone_config_path,
-            logs_dir,
         }
     }
 
-    /// Creates the data folder. The logs folder is made when the first error is written.
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         Ok(())

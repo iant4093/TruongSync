@@ -1,6 +1,11 @@
 const APP_COMMANDS: &[&str] = &[
+    "settings_all",
+    "settings_set",
     "get_theme",
     "set_theme",
+    "log_error",
+    "recent_errors",
+    "request_quit",
     "about_info",
     "open_data_folder",
     "open_release_notes",
