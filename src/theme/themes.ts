@@ -13,7 +13,13 @@
  * Import this module first in every window's entry file (main window, tray
  * mini view, toasts) so the theme is on before the first paint. Windows of the
  * same app follow a change made in any of them.
+ *
+ * The choice is saved twice: in localStorage, read at once for the first paint,
+ * and through the app's `get_theme` / `set_theme` commands (desktop-shell/theme.rs)
+ * in its config folder, which survives updates when the web view's storage may not.
  */
+
+import { invoke } from '@tauri-apps/api/core';
 
 export type ThemeId =
   | 'default'
@@ -172,13 +178,20 @@ function notify(id: ThemeId) {
   for (const listener of listeners) listener(id);
 }
 
-/** Saves and applies a theme, and tells the app's other windows. */
-export function setTheme(id: ThemeId): void {
+const inTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+function saveLocal(id: ThemeId) {
   try {
     localStorage.setItem(STORAGE_KEY, id);
   } catch {
     /* storage can be off; the theme still applies for this session */
   }
+}
+
+/** Saves and applies a theme, and tells the app's other windows. */
+export function setTheme(id: ThemeId): void {
+  saveLocal(id);
+  if (inTauri()) void invoke('set_theme', { id }).catch(() => {});
   applyTheme(id);
   channel?.postMessage(id);
   notify(id);
@@ -195,8 +208,32 @@ function follow(id: ThemeId) {
   notify(id);
 }
 
+/**
+ * Brings the theme saved in the app's config folder back when the web view's
+ * storage lost it (for example after an update), and moves a choice that only
+ * the web view had into the config folder.
+ */
+export async function restoreSavedTheme(): Promise<void> {
+  if (!inTauri()) return;
+  try {
+    const fromFile = await invoke<string | null>('get_theme');
+    const local = savedThemeId();
+    if (fromFile && findTheme(fromFile).id === fromFile) {
+      if (fromFile !== local) {
+        saveLocal(fromFile as ThemeId);
+        follow(fromFile as ThemeId);
+      }
+    } else if (local !== DEFAULT_THEME) {
+      await invoke('set_theme', { id: local });
+    }
+  } catch {
+    /* an older build without the commands keeps using localStorage alone */
+  }
+}
+
 if (typeof window !== 'undefined') {
   applyTheme(savedThemeId());
+  void restoreSavedTheme();
   try {
     channel = new BroadcastChannel(CHANNEL);
     channel.onmessage = (event) => follow(findTheme(String(event.data)).id);
