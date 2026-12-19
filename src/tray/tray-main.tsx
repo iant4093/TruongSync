@@ -3,7 +3,11 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { TrayApp } from './TrayApp';
 import '../styles/theme.css';
+import '../styles/motion.css';
+import { installMotion } from '../lib/motion';
 import '../blockPrint';
+
+installMotion();
 
 // The popover has no use for the web view's Reload / Inspect menu.
 document.addEventListener('contextmenu', (event) => event.preventDefault());

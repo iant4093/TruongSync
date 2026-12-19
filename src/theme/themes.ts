@@ -150,11 +150,18 @@ export function themeVariables(theme: Theme): Record<string, string> {
 // ---- applying and saving ----------------------------------------------------
 
 let appliedKeys: string[] = [];
+let switchTimer: number | undefined;
 
 export function applyTheme(id: string | null | undefined): Theme {
   const theme = findTheme(id);
   if (typeof document === 'undefined') return theme;
   const root = document.documentElement;
+  // Ease the colors over to a new theme (styling/codex-dark/motion.css); not on first paint.
+  if (root.dataset.theme && root.dataset.theme !== theme.id) {
+    root.classList.add('theme-switching');
+    window.clearTimeout(switchTimer);
+    switchTimer = window.setTimeout(() => root.classList.remove('theme-switching'), 320);
+  }
   for (const key of appliedKeys) root.style.removeProperty(key);
   const vars = themeVariables(theme);
   for (const [key, value] of Object.entries(vars)) root.style.setProperty(key, value);
