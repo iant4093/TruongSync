@@ -9,6 +9,7 @@
 //   />
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ClipboardPaste, Copy, Scissors, TextSelect } from 'lucide-react';
+import { popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 
 export interface ContextMenuItem {
   label: string;
@@ -163,6 +164,8 @@ export const ContextMenuHost: React.FC<{
 
   useEffect(() => {
     if (!menu) return;
+    // While the menu is open it is the top Escape layer, so Escape closes only the menu.
+    const layer = pushEscapeLayer();
     const onPointer = (event: PointerEvent) => {
       if (!listRef.current?.contains(event.target as Node)) close();
     };
@@ -175,6 +178,7 @@ export const ContextMenuHost: React.FC<{
       window.removeEventListener('blur', close);
       window.removeEventListener('resize', close);
       document.removeEventListener('scroll', close, true);
+      popEscapeLayer(layer);
     };
   }, [menu, close]);
 
@@ -188,6 +192,9 @@ export const ContextMenuHost: React.FC<{
     );
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
+    // Keys the menu uses stop here, so a viewer or dialog behind it doesn't react too.
+    if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key))
+      event.stopPropagation();
     if (event.key === 'Escape') {
       event.preventDefault();
       close();

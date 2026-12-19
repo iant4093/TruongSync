@@ -111,10 +111,10 @@ export function MiniView({
                 void Promise.resolve(onOpen()).then(hideMiniView, () => {});
               }}
             >
-              Open {name}
+              <span>Open {name}</span>
             </button>
             <button type="button" className="button" onClick={() => void onQuit()}>
-              Quit
+              <span>Quit</span>
             </button>
           </div>
         </div>
@@ -133,7 +133,7 @@ export function MiniRow({ label, children }: { label: string; children: ReactNod
   );
 }
 
-/** A row of equal-width buttons inside `actions`. */
+/** A row of fixed-size buttons inside `actions`. Put each label in a `<span>` so a long one is cut short. */
 export function MiniActions({ children }: { children: ReactNode }) {
   return <div className="mini-view-actions-row">{children}</div>;
 }

@@ -269,7 +269,10 @@ input[type='number'].text-input { width: 110px; }
 .mini-view-error { color: var(--danger-text); font-size: 12px; overflow-wrap: anywhere; }
 .mini-view-actions { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
 .mini-view-actions-row { display: flex; align-items: center; gap: 8px; }
-.mini-view-actions-row > .button { flex: 1; min-height: 32px; min-width: 0; }
+/* Every button in a row is the same fixed size, whatever its label; long labels are cut short. */
+.mini-view-actions-row > .button { flex: 1 1 0; width: 0; height: 32px; min-height: 32px; min-width: 0; padding-top: 0; padding-bottom: 0; white-space: nowrap; overflow: hidden; }
+.mini-view-actions-row > .button > svg { flex-shrink: 0; }
+.mini-view-actions-row > .button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .badge-muted { color: var(--text-muted); }
 
 /* Theme picker (styling/themes/ThemePicker.tsx). Rows are always even: 5 per row (2 rows),
