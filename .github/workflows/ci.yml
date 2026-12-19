@@ -327,8 +327,11 @@ jobs:
   automerge:
     name: Merge passing grouped Dependabot update
     needs: [checks, build]
+    # !cancelled() and explicit results: find-build is always skipped on pull requests, and a
+    # skipped job earlier in the chain would otherwise skip this one too.
     if: >-
-      github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+      !cancelled() && needs.checks.result == 'success' && needs.build.result == 'success'
+      && github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -345,7 +348,7 @@ jobs:
         run: |
           # Only the grouped updates (monthly minor/patch, security fixes, GitHub Actions).
           case "$BRANCH" in
-            dependabot/*/monthly-*|dependabot/*/security-*|dependabot/github_actions/actions-*) ;;
+            dependabot/*monthly*|dependabot/*security*|dependabot/github_actions/actions-*) ;;
             *) echo "Not a grouped update; leaving it open."; exit 0 ;;
           esac
           gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" -f merge_method=squash -f sha="$HEAD_SHA"
