@@ -1,3 +1,4 @@
+import '../theme/themes';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { TrayApp } from './TrayApp';
