@@ -1,4 +1,6 @@
 import React from 'react';
+import { logError } from '../lib/appShell';
+import { forgetLastPage } from '../lib/lastPage';
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -42,6 +44,9 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('UI crashed', error, info.componentStack);
+    logError('render', error);
+    // Don't reopen on the page that crashed.
+    forgetLastPage();
   }
 
   render() {

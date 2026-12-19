@@ -236,6 +236,35 @@ pub fn check_rclone(override_path: Option<&str>) -> ToolAvailability {
     }
 }
 
+/// Whether `remote` answers a short listing of its top folder using the sign-in in `conf`.
+/// Used before switching to a moved rclone.conf. Network or sign-in problems both read as no.
+pub fn remote_answers(bin: &Path, conf: &Path, remote: &str, timeout: Duration) -> bool {
+    let Ok(name) = validate_rclone_remote_name(remote) else {
+        return false;
+    };
+    let mut cmd = new_rclone_cmd(bin);
+    cmd.arg("--config")
+        .arg(conf)
+        .args([
+            "lsf",
+            "--max-depth",
+            "1",
+            "--dirs-only",
+            "--contimeout",
+            "5s",
+            "--timeout",
+            "10s",
+            "--retries",
+            "1",
+            "--low-level-retries",
+            "1",
+            "--",
+        ])
+        .arg(format!("{name}:"));
+    run_rclone_cancellable_with_timeout(cmd, &CancellationToken::new(), Some(timeout))
+        .is_ok_and(|out| out.success)
+}
+
 fn new_rclone_cmd(bin: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(bin);

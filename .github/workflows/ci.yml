@@ -183,6 +183,12 @@ jobs:
         shell: bash
         run: node .github/scripts/smoke-installer.mjs src-tauri/tauri.conf.json "$BUNDLE_DIR"
 
+      - name: Data folder move check
+        # Puts state.db and rclone.conf back in the pre-1.0 place, starts the app, and checks the
+        # one-time move into data/ (old copies kept, nothing moved twice).
+        shell: bash
+        run: node .github/scripts/old-layout-check.mjs src-tauri/tauri.conf.json "$BUNDLE_DIR"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installers-${{ matrix.name }}

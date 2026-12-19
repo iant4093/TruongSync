@@ -321,6 +321,10 @@ impl AppState {
         self.geotag_running.load(Ordering::SeqCst)
     }
 
+    pub fn is_updating(&self) -> bool {
+        self.update_running.load(Ordering::SeqCst)
+    }
+
     pub fn try_lock_update(&self) -> Option<FlagLockGuard> {
         if self
             .update_running
@@ -2730,10 +2734,21 @@ pub fn sync_all_cloud_now(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn quit_app_cmd(app: AppHandle, state: State<'_, AppState>) {
-    state.begin_shutdown();
-    state.cancel_all_and_wait(std::time::Duration::from_secs(2));
-    app.exit(0);
+pub fn quit_app_cmd(app: AppHandle) {
+    crate::quit::ask_to_quit(&app);
+}
+
+/// Stops running jobs (rclone, exiftool) cleanly and exits. The quit warning (`quit.rs`) calls
+/// this once the user agreed or nothing was running.
+pub fn quit_now(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.begin_shutdown();
+            state.cancel_all_and_wait(std::time::Duration::from_secs(2));
+        }
+        app.exit(0);
+    });
 }
 
 #[derive(Debug, Clone, Serialize)]

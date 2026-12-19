@@ -63,16 +63,7 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                     crate::watcher::trigger_all_enabled_cloud_syncs(app_clone).await;
                 });
             }
-            "quit" => {
-                let app_quit = app.clone();
-                std::thread::spawn(move || {
-                    if let Some(state) = app_quit.try_state::<crate::commands::AppState>() {
-                        state.begin_shutdown();
-                        state.cancel_all_and_wait(std::time::Duration::from_secs(2));
-                    }
-                    app_quit.exit(0);
-                });
-            }
+            "quit" => crate::quit::ask_to_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
