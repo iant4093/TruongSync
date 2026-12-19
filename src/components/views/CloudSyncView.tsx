@@ -12,12 +12,14 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { api, formatBytes, listTotal, pickDirectory, pickFiles } from '../../lib/tauri';
+import { formatBytes } from '../../lib/format';
+import { api, listTotal, pickDirectory, pickFiles } from '../../lib/tauri';
 import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { CloudProfile, CloudVerifyReport } from '../../types/api';
 import { Dropdown } from '../Dropdown';
-import { Badge, EmptyState, FreshnessBadge, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
+import { Badge, EmptyState, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
+import { FreshnessBadge } from '../syncUi';
 
 type CloudProvider = 'drive' | 'onedrive' | 'dropbox';
 

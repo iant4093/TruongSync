@@ -11,7 +11,8 @@ import {
   Usb,
   X,
 } from 'lucide-react';
-import { api, formatBytes, formatDurationMs, pickDirectory, pickFiles } from '../../lib/tauri';
+import { formatBytes, formatDuration } from '../../lib/format';
+import { api, pickDirectory, pickFiles } from '../../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type {
@@ -25,9 +26,9 @@ import type {
 } from '../../types/api';
 import { Dropdown } from '../Dropdown';
 import { QuickSetupCard } from '../QuickSetupCard';
+import { EjectIcon } from '../syncUi';
 import {
   Badge,
-  EjectIcon,
   EmptyState,
   SectionTitle,
   SegmentedControl,
@@ -637,7 +638,7 @@ export const ImportView: React.FC = () => {
         );
       } else if (summary.import.files_failed === 0 && stageErrs === 0) {
         notifySuccess(
-          `Imported ${summary.import.files_moved} files in ${formatDurationMs(summary.import.duration_ms)}`,
+          `Imported ${summary.import.files_moved} files in ${formatDuration(summary.import.duration_ms)}`,
         );
       } else if (summary.import.files_failed > 0) {
         notifyError(
@@ -1405,7 +1406,7 @@ export const ImportView: React.FC = () => {
               {lastSummary.import.files_moved} transferred, {lastSummary.import.files_skipped}{' '}
               skipped, {lastSummary.import.files_failed} failed (
               {formatBytes(lastSummary.import.bytes_transferred)} in{' '}
-              {formatDurationMs(lastSummary.import.duration_ms)})
+              {formatDuration(lastSummary.import.duration_ms)})
             </strong>
             {lastSummary.notes.map((n, i) => (
               <div key={i} style={{ marginTop: 4 }}>

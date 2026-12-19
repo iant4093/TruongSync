@@ -166,28 +166,6 @@ export function listTotal<R extends { list_totals?: Record<string, number> }>(
   return report.list_totals?.[key] ?? (Array.isArray(list) ? list.length : 0);
 }
 
-export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes == null || !Number.isFinite(bytes)) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let val = bytes / 1024;
-  let u = 0;
-  while (val >= 1024 && u < units.length - 1) {
-    val /= 1024;
-    u++;
-  }
-  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[u]}`;
-}
-
-export function formatDurationMs(ms: number): string {
-  if (ms < 1000) return `${ms} ms`;
-  const secs = Math.round(ms / 1000);
-  if (secs < 60) return `${secs}s`;
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
-  return `${m}m ${s}s`;
-}
-
 export function formatRelativeAge(iso: string | null | undefined): {
   label: string;
   days: number | null;

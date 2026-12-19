@@ -54,9 +54,7 @@ export function Dropdown<T extends string | number>({
         left: Math.max(inset, Math.min(rect.left, window.innerWidth - width - inset)),
         width,
         maxHeight: Math.max(0, Math.min(256, upwards ? above : below)),
-        ...(upwards
-          ? { bottom: window.innerHeight - rect.top + gap }
-          : { top: rect.bottom + gap }),
+        ...(upwards ? { bottom: window.innerHeight - rect.top + gap } : { top: rect.bottom + gap }),
       });
     };
     place();
@@ -159,9 +157,7 @@ export function Dropdown<T extends string | number>({
       const previous = now - search.current.time < 650 ? search.current.prefix : '';
       const prefix = previous + key.toLocaleLowerCase();
       search.current = { prefix, time: now };
-      const match = options.findIndex(([, text]) =>
-        text.toLocaleLowerCase().startsWith(prefix),
-      );
+      const match = options.findIndex(([, text]) => text.toLocaleLowerCase().startsWith(prefix));
       if (match >= 0) {
         event.preventDefault();
         setActive(match);

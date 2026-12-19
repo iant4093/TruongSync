@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { isTauri } from '../lib/tauri';
+
+const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 export const isWindowsPlatform = (): boolean =>
   typeof navigator !== 'undefined' && /Win/.test(navigator.platform);
@@ -72,7 +73,9 @@ export function ensureWindowStateWatcher(): void {
   initialized = true;
   syncWindowState();
   try {
-    void getCurrentWindow().onResized(syncWindowState).catch(() => {});
+    void getCurrentWindow()
+      .onResized(syncWindowState)
+      .catch(() => {});
   } catch {
     // ignore
   }

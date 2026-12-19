@@ -12,7 +12,10 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   return core.invoke<T>(cmd, args);
 }
 
-async function listen<T>(event: string, handler: (ev: { payload: T }) => void): Promise<() => void> {
+async function listen<T>(
+  event: string,
+  handler: (ev: { payload: T }) => void,
+): Promise<() => void> {
   if (!isTauri()) return () => {};
   const api = await import('@tauri-apps/api/event');
   return api.listen<T>(event, handler);
@@ -67,10 +70,12 @@ export function useAutoUpdate(onError?: (err: unknown, context: string) => void)
         if (!stopped) setStatus(s);
       })
       .catch(() => {});
-    void listen<AutoUpdateStatus>('auto-update-status', (ev) => setStatus(ev.payload)).then((fn) => {
-      if (stopped) fn();
-      else unlisten = fn;
-    });
+    void listen<AutoUpdateStatus>('auto-update-status', (ev) => setStatus(ev.payload)).then(
+      (fn) => {
+        if (stopped) fn();
+        else unlisten = fn;
+      },
+    );
     return () => {
       stopped = true;
       unlisten?.();

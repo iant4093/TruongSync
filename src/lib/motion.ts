@@ -41,7 +41,9 @@ function prepareImagesIn(node: Node) {
 const PRESSED = '[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], .is-active';
 
 function placeIndicator(control: HTMLElement) {
-  const pressed = control.querySelector<HTMLElement>(`:scope > ${PRESSED.split(', ').join(', :scope > ')}`);
+  const pressed = control.querySelector<HTMLElement>(
+    `:scope > ${PRESSED.split(', ').join(', :scope > ')}`,
+  );
   if (!pressed || pressed.offsetWidth === 0) {
     control.classList.remove('has-indicator');
     return;
@@ -129,8 +131,14 @@ export interface Presence<T> {
  * (class `is-leaving`) instead of vanishing. Order follows the current list, with leaving
  * items kept near where they were.
  */
-export function useLeaving<T>(items: readonly T[], key: (item: T) => string | number, ms = MOTION_FAST_MS): Presence<T>[] {
-  const [leaving, setLeaving] = useState<Map<string | number, { item: T; index: number }>>(() => new Map());
+export function useLeaving<T>(
+  items: readonly T[],
+  key: (item: T) => string | number,
+  ms = MOTION_FAST_MS,
+): Presence<T>[] {
+  const [leaving, setLeaving] = useState<Map<string | number, { item: T; index: number }>>(
+    () => new Map(),
+  );
   const previous = useRef<readonly T[]>(items);
   const timers = useRef<number[]>([]);
   useEffect(() => () => timers.current.forEach((t) => window.clearTimeout(t)), []);

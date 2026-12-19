@@ -8,16 +8,16 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { api, formatBytes, listTotal, pickDirectory } from '../../lib/tauri';
+import { formatBytes } from '../../lib/format';
+import { api, listTotal, pickDirectory } from '../../lib/tauri';
 import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { ExternalProfile, ExternalVerifyReport } from '../../types/api';
 import { Dropdown } from '../Dropdown';
+import { EjectIcon, FreshnessBadge } from '../syncUi';
 import {
   Badge,
-  EjectIcon,
   EmptyState,
-  FreshnessBadge,
   SectionTitle,
   ToggleRow,
   ViewHeader,

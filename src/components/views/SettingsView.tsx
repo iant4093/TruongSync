@@ -1,19 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
-import { Download, ExternalLink, FolderOpen, RefreshCw, Save } from 'lucide-react';
-import {
-  AUTO_UPDATE_LABEL,
-  autoUpdateDescription,
-  describeAutoUpdate,
-  useAutoUpdate,
-} from '../../lib/autoUpdate';
-import { api, formatBytes, isTauri, openExternalUrl, pickDirectory } from '../../lib/tauri';
+import { FolderOpen, Save } from 'lucide-react';
+import { api, isTauri, pickDirectory } from '../../lib/tauri';
 import { notifyError, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { AppSettings } from '../../types/api';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 import { ThemePicker } from '../../theme/ThemePicker';
 import { AboutCard } from '../AboutCard';
+import { UpdateSettingsCard } from '../UpdateSettingsCard';
 
 const RELEASES_URL = 'https://github.com/iant4093/TruongSync/releases';
 
@@ -63,14 +58,6 @@ export const SettingsView: React.FC = () => {
   const refreshSettings = useSyncStore((s) => s.refreshSettings);
   const refreshTools = useSyncStore((s) => s.refreshTools);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
-  const checkingUpdates = useSyncStore((s) => s.checkingUpdates);
-  const updateStatus = useSyncStore((s) => s.updateStatus);
-  const installingUpdate = useSyncStore((s) => s.installingUpdate);
-  const autoUpdate = useAutoUpdate(notifyError);
-  const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
-  const updateProgress = useSyncStore((s) => s.updateProgress);
-  const checkForUpdates = useSyncStore((s) => s.checkForUpdates);
-  const installUpdate = useSyncStore((s) => s.installUpdate);
 
   const [draft, setDraft] = useState<AppSettings | null>(settings);
   const [categoriesText, setCategoriesText] = useState('');
@@ -544,104 +531,18 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
-      {/* Updates & Releases */}
-      <SectionTitle>Updates</SectionTitle>
-      <div className="card">
-        <div className="card-body">
-          <div className="row-between" style={{ flexWrap: 'wrap', gap: 12 }}>
-            <div>
-              <div style={{ fontWeight: 500, fontSize: 13 }}>
-                TruongSync v{bootstrap?.version ?? '1.0.0'}
-              </div>
-            </div>
-            <div className="row" style={{ gap: 8 }}>
-              <button
-                type="button"
-                className="button"
-                onClick={() =>
-                  void openExternalUrl(RELEASES_URL).catch((err) =>
-                    notifyError(err, 'Could not open GitHub Releases'),
-                  )
-                }
-              >
-                <ExternalLink size={14} /> Releases
-              </button>
-              <button
-                type="button"
-                className="button button-primary"
-                disabled={checkingUpdates || installingUpdate}
-                onClick={() => void checkForUpdates()}
-              >
-                <RefreshCw size={14} /> {checkingUpdates ? 'Checking…' : 'Check for Updates'}
-              </button>
-            </div>
-          </div>
-
-          <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-            <ToggleRow
-              label={AUTO_UPDATE_LABEL}
-              description={autoUpdateDescription('TruongSync')}
-              checked={autoUpdate.status?.enabled ?? false}
-              disabled={!autoUpdate.status}
-              onChange={(next) => void autoUpdate.setEnabled(next)}
-            />
-            {autoUpdateLine && (
-              <div className="muted" style={{ fontSize: 12, marginTop: 4 }} role="status">
-                {autoUpdateLine}
-              </div>
-            )}
-          </div>
-
-          {updateStatus && (
-            <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-              {updateStatus.available && updateStatus.version ? (
-                <div className="stack" style={{ gap: 10 }}>
-                  <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-                    <div className="row" style={{ gap: 8 }}>
-                      <Badge>Update Available</Badge>
-                      <strong style={{ fontSize: 13 }}>v{updateStatus.version}</strong>
-                    </div>
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      disabled={installingUpdate}
-                      onClick={() => void installUpdate()}
-                    >
-                      <Download size={14} />{' '}
-                      {installingUpdate
-                        ? updateProgress?.finished
-                          ? 'Installing & Restarting…'
-                          : updateProgress?.total
-                            ? `Downloading ${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}%`
-                            : `Downloading (${formatBytes(updateProgress?.downloaded ?? 0)})…`
-                        : 'Install Update'}
-                    </button>
-                  </div>
-                  {updateStatus.notes && (
-                    <pre
-                      className="mono muted"
-                      style={{
-                        fontSize: 12,
-                        whiteSpace: 'pre-wrap',
-                        margin: 0,
-                        padding: 10,
-                        borderRadius: 8,
-                        background: 'var(--bg-subtle, rgba(255,255,255,0.03))',
-                      }}
-                    >
-                      {updateStatus.notes}
-                    </pre>
-                  )}
-                </div>
-              ) : (
-                <div className="muted" style={{ fontSize: 12 }}>
-                  {updateStatus.notes ?? 'Up to date'}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+      {isTauri() && (
+        <>
+          <SectionTitle>Updates</SectionTitle>
+          <UpdateSettingsCard
+            appName="TruongSync"
+            currentVersion={bootstrap?.version ?? '1.0.0'}
+            releasesUrl={RELEASES_URL}
+            onError={(err, title) => notifyError(err, title)}
+            autoUpdate
+          />
+        </>
+      )}
 
       <SectionTitle>About</SectionTitle>
       <AboutCard onError={(err, title) => notifyError(err, title)} />

@@ -1,6 +1,8 @@
+// Small building blocks every page uses, styled by styling/codex-dark/theme.css. Apps keep it
+// at src/components/ui.tsx and add their own pieces below the shared ones.
 import React from 'react';
-import { formatRelativeAge } from '../lib/tauri';
 
+/** A page's title row: title, an optional line under it, and the page's buttons on the right. */
 export const ViewHeader: React.FC<{
   title: string;
   subtitle?: string;
@@ -15,45 +17,23 @@ export const ViewHeader: React.FC<{
   </div>
 );
 
+/** A group heading inside a page or Settings ("Theme", "Updates", "About"). */
 export const SectionTitle: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <div className="section-title">{children}</div>
 );
 
 export type BadgeTone = 'muted' | 'warn' | 'ok' | 'danger' | 'info';
 
+/** A short state label. Only problems get a color; good and neutral states stay quiet. */
 export const Badge: React.FC<{ children: React.ReactNode; tone?: BadgeTone }> = ({
   children,
   tone = 'muted',
 }) => {
-  // Only problems get a color; good and neutral states stay quiet.
   const toneClass = tone === 'warn' ? 'badge-warn' : tone === 'danger' ? 'badge-danger' : '';
   return <span className={`badge ${toneClass}`.trim()}>{children}</span>;
 };
 
-export const FreshnessBadge: React.FC<{
-  lastSyncAt: string | null | undefined;
-  lastStatus: string;
-  staleAfterDays: number;
-}> = ({ lastSyncAt, lastStatus, staleAfterDays }) => {
-  const age = formatRelativeAge(lastSyncAt);
-  if (lastStatus === 'failed') {
-    return <Badge tone="danger">Failed · {age.label}</Badge>;
-  }
-  if (lastStatus === 'needs_review') {
-    return <Badge tone="warn">Review needed · {age.label}</Badge>;
-  }
-  if (age.days === null) {
-    return <Badge tone="warn">Never synced</Badge>;
-  }
-  if (age.days >= staleAfterDays) {
-    return <Badge tone="warn">Stale · {age.label}</Badge>;
-  }
-  if (lastStatus === 'behind') {
-    return <Badge>Changes pending · {age.label}</Badge>;
-  }
-  return <Badge>Up to date · {age.label}</Badge>;
-};
-
+/** A setting with an on/off switch, the whole row clickable. */
 export const ToggleRow: React.FC<{
   label: string;
   description?: string;
@@ -76,6 +56,7 @@ export const ToggleRow: React.FC<{
   </label>
 );
 
+/** Two to five choices side by side ("Off · Daily · Weekly"). */
 export function SegmentedControl<T extends string>({
   value,
   options,
@@ -105,23 +86,7 @@ export function SegmentedControl<T extends string>({
   );
 }
 
-export const EjectIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M5 14l7-8 7 8H5z" />
-    <line x1="5" y1="19" x2="19" y2="19" />
-  </svg>
-);
-
+/** What a page shows when it has nothing yet, with the action that fills it. */
 export const EmptyState: React.FC<{
   icon?: React.ReactNode;
   title: string;

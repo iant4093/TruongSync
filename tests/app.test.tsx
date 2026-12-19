@@ -1,7 +1,8 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { api, formatBytes, formatDurationMs, formatRelativeAge } from '../src/lib/tauri';
-import { FreshnessBadge } from '../src/components/ui';
+import { formatBytes, formatDuration } from '../src/lib/format';
+import { api, formatRelativeAge } from '../src/lib/tauri';
+import { FreshnessBadge } from '../src/components/syncUi';
 import { QuickSetupCard } from '../src/components/QuickSetupCard';
 import { CloudSyncView } from '../src/components/views/CloudSyncView';
 import { ImportView } from '../src/components/views/ImportView';
@@ -77,7 +78,7 @@ describe('TruongSync formatting & UI components', () => {
   it('formats bytes and durations cleanly', () => {
     expect(formatBytes(512)).toBe('512 B');
     expect(formatBytes(1024 * 1024 * 15)).toBe('15.0 MB');
-    expect(formatDurationMs(65000)).toBe('1m 5s');
+    expect(formatDuration(65000)).toBe('1m 05s');
     expect(formatRelativeAge(null).label).toBe('Never synced');
   });
 
@@ -334,7 +335,7 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.getByRole('menuitem', { name: 'Safely Eject "EOS_DIGITAL"' })).toBeTruthy();
 
     // Clicking outside closes the custom context menu
-    fireEvent.mouseDown(document.body);
+    fireEvent.pointerDown(document.body);
     expect(screen.queryByRole('menu', { name: 'Context menu' })).toBeNull();
   });
 
