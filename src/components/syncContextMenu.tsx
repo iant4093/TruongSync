@@ -52,7 +52,11 @@ export function syncMenuItems(target: EventTarget | null): ContextMenuItem[] {
   if (jobId) {
     const jobTitle = jobEl?.dataset.contextJobTitle;
     return [
-      { label: 'View Run Details', icon: <Eye size={14} />, run: () => store.setInspectorJobId(jobId) },
+      {
+        label: 'View Run Details',
+        icon: <Eye size={14} />,
+        run: () => store.setInspectorJobId(jobId),
+      },
       ...(jobTitle
         ? [{ label: 'Copy Run Title', icon: <Copy size={14} />, run: () => copy(jobTitle) }]
         : []),
@@ -63,7 +67,13 @@ export function syncMenuItems(target: EventTarget | null): ContextMenuItem[] {
   // Anywhere else: refresh what the page shows.
   switch (store.activeNav) {
     case 'activity':
-      return [{ label: 'Refresh Activity', icon: <RefreshCw size={14} />, run: () => store.refreshJobs() }];
+      return [
+        {
+          label: 'Refresh Activity',
+          icon: <RefreshCw size={14} />,
+          run: () => store.refreshJobs(),
+        },
+      ];
     case 'cloud':
       return [
         {
@@ -77,7 +87,13 @@ export function syncMenuItems(target: EventTarget | null): ContextMenuItem[] {
     case 'settings':
       return [];
     default:
-      return [{ label: 'Refresh Drives', icon: <RefreshCw size={14} />, run: () => store.refreshVolumes() }];
+      return [
+        {
+          label: 'Refresh Drives',
+          icon: <RefreshCw size={14} />,
+          run: () => store.refreshVolumes(),
+        },
+      ];
   }
 }
 

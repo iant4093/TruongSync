@@ -18,7 +18,10 @@ export const SyncSidebar: React.FC = () => {
   const sdCount = useSyncStore((s) => s.volumes.filter((v) => v.has_dcim).length);
   const staleCloud = useSyncStore((s) =>
     s.cloudProfiles.some(
-      (p) => p.last_status === 'failed' || p.last_status === 'behind' || p.last_status === 'needs_review',
+      (p) =>
+        p.last_status === 'failed' ||
+        p.last_status === 'behind' ||
+        p.last_status === 'needs_review',
     ),
   );
   const hasActiveJob = useSyncStore((s) => s.activeProgress !== null);

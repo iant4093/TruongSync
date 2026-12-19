@@ -15,13 +15,7 @@ import { useSyncStore } from '../../store/useSyncStore';
 import type { ExternalProfile, ExternalVerifyReport } from '../../types/api';
 import { Dropdown } from '../Dropdown';
 import { EjectIcon, FreshnessBadge } from '../syncUi';
-import {
-  Badge,
-  EmptyState,
-  SectionTitle,
-  ToggleRow,
-  ViewHeader,
-} from '../ui';
+import { Badge, EmptyState, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 
 const BLANK_EXTERNAL: ExternalProfile = {
   id: '',
@@ -195,11 +189,11 @@ export const DriveBackupView: React.FC = () => {
     try {
       const rep = await api.verifyExternal(profileId, deepMd5);
       await refreshProfiles();
-      const freshProfile = useSyncStore
-        .getState()
-        .externalProfiles.find((e) => e.id === profileId);
+      const freshProfile = useSyncStore.getState().externalProfiles.find((e) => e.id === profileId);
       const checkedMs = Date.parse(rep.checked_at);
-      const syncMs = freshProfile?.last_sync_at ? Date.parse(freshProfile.last_sync_at) : Number.NaN;
+      const syncMs = freshProfile?.last_sync_at
+        ? Date.parse(freshProfile.last_sync_at)
+        : Number.NaN;
       const verifyMs = freshProfile?.last_verify_at
         ? Date.parse(freshProfile.last_verify_at)
         : Number.NaN;
@@ -516,7 +510,11 @@ export const DriveBackupView: React.FC = () => {
               <button type="button" className="button" onClick={() => setEditing(null)}>
                 Cancel
               </button>
-              <button type="button" className="button button-primary" onClick={() => void handleSave()}>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => void handleSave()}
+              >
                 Save Backup Drive
               </button>
             </div>
@@ -567,7 +565,8 @@ export const DriveBackupView: React.FC = () => {
                       </Badge>
                     </div>
                     <div className="mono muted">
-                      {p.local_root} {p.direction === 'push_only' ? '→' : '↔'} [{p.volume_label}]/{p.relative_dest_path}
+                      {p.local_root} {p.direction === 'push_only' ? '→' : '↔'} [{p.volume_label}]/
+                      {p.relative_dest_path}
                     </div>
                     {(p.pending_push_count > 0 || p.pending_pull_count > 0) && (
                       <div className="row-wrap">
@@ -581,7 +580,9 @@ export const DriveBackupView: React.FC = () => {
                       </div>
                     )}
                     {p.last_error && (
-                      <div style={{ color: 'var(--danger-text)', fontSize: 12 }}>{p.last_error}</div>
+                      <div style={{ color: 'var(--danger-text)', fontSize: 12 }}>
+                        {p.last_error}
+                      </div>
                     )}
                   </div>
                   <div className="row-wrap">
@@ -591,7 +592,8 @@ export const DriveBackupView: React.FC = () => {
                       disabled={!vol || isBusy}
                       onClick={() => void handleVerify(p.id, false)}
                     >
-                      <ShieldCheck size={14} /> {busyKind === 'verify' ? 'Checking…' : 'Check Differences'}
+                      <ShieldCheck size={14} />{' '}
+                      {busyKind === 'verify' ? 'Checking…' : 'Check Differences'}
                     </button>
                     <button
                       type="button"
@@ -647,11 +649,15 @@ export const DriveBackupView: React.FC = () => {
                 </div>
 
                 {rep && vol && rep.volume_connected && (
-                  <div className="card-body" style={{ borderTop: '1px solid var(--border)', background: '#1e1e1e' }}>
+                  <div
+                    className="card-body"
+                    style={{ borderTop: '1px solid var(--border)', background: '#1e1e1e' }}
+                  >
                     <div className="row-between" style={{ marginBottom: 10 }}>
                       <div className="row-wrap">
                         <Badge tone="ok">
-                          <CheckCircle2 size={12} /> {rep.up_to_date_count.toLocaleString()} up to date
+                          <CheckCircle2 size={12} /> {rep.up_to_date_count.toLocaleString()} up to
+                          date
                         </Badge>
                         <Badge tone={listTotal(rep, 'to_push') > 0 ? 'info' : 'muted'}>
                           ↑ {listTotal(rep, 'to_push')} to drive
@@ -681,7 +687,9 @@ export const DriveBackupView: React.FC = () => {
                             onClick={() => void handleSync(p, false)}
                           >
                             <HardDrive size={13} />{' '}
-                            {p.direction === 'push_only' ? 'Back Up Differences' : 'Sync Differences'}
+                            {p.direction === 'push_only'
+                              ? 'Back Up Differences'
+                              : 'Sync Differences'}
                           </button>
                         )}
                         <button

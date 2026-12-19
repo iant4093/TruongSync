@@ -9,7 +9,11 @@ import { FeedbackHost } from './components/Feedback';
 import { UpdateNotice } from './components/UpdateNotice';
 import { SyncSidebar } from './components/SyncSidebar';
 import { Badge } from './components/ui';
-import { WindowsCaptionButtons, ensureWindowStateWatcher, isWindowsPlatform } from './components/WindowControls';
+import {
+  WindowsCaptionButtons,
+  ensureWindowStateWatcher,
+  isWindowsPlatform,
+} from './components/WindowControls';
 import { ActivityView, JobInspectorDrawer } from './components/views/ActivityView';
 import { CloudSyncView } from './components/views/CloudSyncView';
 import { DriveBackupView } from './components/views/DriveBackupView';

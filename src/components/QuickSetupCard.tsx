@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
-import { CheckCircle2, CloudUpload, FolderOpen, HardDrive, MapPin, Sparkles, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  CloudUpload,
+  FolderOpen,
+  HardDrive,
+  MapPin,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { api, pickDirectory } from '../lib/tauri';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { getSetting, setSetting } from '../lib/appSettings';
@@ -82,7 +90,10 @@ export const QuickSetupCard: React.FC<{
         </div>
 
         <div className="stack">
-          <div className="row-between" style={{ padding: '6px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+          <div
+            className="row-between"
+            style={{ padding: '6px 0', borderBottom: '1px solid var(--border-subtle)' }}
+          >
             <div className="row">
               {hasLibraryRoot ? (
                 <CheckCircle2 size={16} color="var(--text-secondary)" />
@@ -94,12 +105,19 @@ export const QuickSetupCard: React.FC<{
                 {hasLibraryRoot && <div className="muted">{settings.default_import_root}</div>}
               </div>
             </div>
-            <button type="button" className={`button ${hasLibraryRoot ? '' : 'button-primary'}`} onClick={() => void pickLibraryRoot()}>
+            <button
+              type="button"
+              className={`button ${hasLibraryRoot ? '' : 'button-primary'}`}
+              onClick={() => void pickLibraryRoot()}
+            >
               {hasLibraryRoot ? 'Change' : 'Choose Folder'}
             </button>
           </div>
 
-          <div className="row-between" style={{ padding: '6px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+          <div
+            className="row-between"
+            style={{ padding: '6px 0', borderBottom: '1px solid var(--border-subtle)' }}
+          >
             <div className="row">
               {hasCloud ? (
                 <CheckCircle2 size={16} color="var(--text-secondary)" />

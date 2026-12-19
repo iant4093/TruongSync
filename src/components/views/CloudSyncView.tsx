@@ -156,7 +156,9 @@ export const CloudSyncView: React.FC = () => {
   const handleProviderChange = (next: CloudProvider) => {
     const prevDefault = PROVIDER_META[oauthProvider].defaultRemote;
     setOauthProvider(next);
-    setOauthRemote((cur) => (!cur.trim() || cur === prevDefault ? PROVIDER_META[next].defaultRemote : cur));
+    setOauthRemote((cur) =>
+      !cur.trim() || cur === prevDefault ? PROVIDER_META[next].defaultRemote : cur,
+    );
   };
 
   const handleConnectOauth = async () => {
@@ -169,7 +171,9 @@ export const CloudSyncView: React.FC = () => {
         oauthClientSecret,
         oauthProvider,
       );
-      notifySuccess(`Connected ${providerLabel} account "${oauthRemote}" (${remotes.length} total).`);
+      notifySuccess(
+        `Connected ${providerLabel} account "${oauthRemote}" (${remotes.length} total).`,
+      );
       setOauthOpen(false);
       await refreshTools();
     } catch (err) {
@@ -232,7 +236,9 @@ export const CloudSyncView: React.FC = () => {
       await refreshProfiles();
       const freshProfile = useSyncStore.getState().cloudProfiles.find((c) => c.id === profileId);
       const checkedMs = Date.parse(rep.checked_at);
-      const syncMs = freshProfile?.last_sync_at ? Date.parse(freshProfile.last_sync_at) : Number.NaN;
+      const syncMs = freshProfile?.last_sync_at
+        ? Date.parse(freshProfile.last_sync_at)
+        : Number.NaN;
       const verifyMs = freshProfile?.last_verify_at
         ? Date.parse(freshProfile.last_verify_at)
         : Number.NaN;
@@ -247,7 +253,9 @@ export const CloudSyncView: React.FC = () => {
         const isPushOnly = freshProfile.direction === 'push_only';
         const dupCount = listTotal(rep, 'cross_path_duplicates');
         const dupSuffix =
-          dupCount > 0 ? `, ${dupCount} duplicate${dupCount === 1 ? '' : 's'} already on Drive (skipped)` : '';
+          dupCount > 0
+            ? `, ${dupCount} duplicate${dupCount === 1 ? '' : 's'} already on Drive (skipped)`
+            : '';
         notifySuccess(
           isPushOnly
             ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${listTotal(rep, 'missing_on_remote')} to upload${dupSuffix}.`
@@ -287,22 +295,26 @@ export const CloudSyncView: React.FC = () => {
       const summary =
         isPushOnly && !restoreMode
           ? `Uploaded "${profile.name}": ↑${res.uploaded_count} uploaded${
-              res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} files updated in place` : ''
+              res.backfill_replaced_count > 0
+                ? `, ${res.backfill_replaced_count} files updated in place`
+                : ''
             }`
           : `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.uploaded_count} uploaded, ↓${res.downloaded_count} downloaded${
-              res.backfill_replaced_count > 0 ? `, ${res.backfill_replaced_count} files updated in place` : ''
+              res.backfill_replaced_count > 0
+                ? `, ${res.backfill_replaced_count} files updated in place`
+                : ''
             }`;
       const dupSkipped = res.skipped_duplicates ?? 0;
       const dupNote =
-        dupSkipped > 0
-          ? `, ${dupSkipped} already on Drive at another path (skipped)`
-          : '';
+        dupSkipped > 0 ? `, ${dupSkipped} already on Drive at another path (skipped)` : '';
       if (res.failed_count > 0 || res.conflicts_count > 0) {
         notifyError(
           `${summary} (${res.failed_count} failed, ${res.conflicts_count} conflict(s) skipped safely${dupNote}).`,
         );
       } else if (dupSkipped > 0) {
-        notifyInfo(`${summary} (${dupSkipped} duplicate${dupSkipped === 1 ? '' : 's'} already on Drive at another path — skipped).`);
+        notifyInfo(
+          `${summary} (${dupSkipped} duplicate${dupSkipped === 1 ? '' : 's'} already on Drive at another path — skipped).`,
+        );
       } else {
         notifySuccess(`${summary}.`);
       }
@@ -376,7 +388,11 @@ export const CloudSyncView: React.FC = () => {
                 <Badge tone="warn">No cloud account connected</Badge>
               )}
             </div>
-            <button type="button" className="button button-quiet" onClick={() => void refreshTools()}>
+            <button
+              type="button"
+              className="button button-quiet"
+              onClick={() => void refreshTools()}
+            >
               <RefreshCw size={13} /> Recheck
             </button>
           </div>
@@ -450,10 +466,24 @@ export const CloudSyncView: React.FC = () => {
                         Quick guide for your own Google Drive key (free, no Google review needed):
                       </strong>
                       <ol style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-                        <li>Open Google Cloud Console → create a free project and enable the <strong>Google Drive API</strong>.</li>
-                        <li>Go to <strong>Google Auth Platform → Audience</strong>, choose <strong>External</strong>, and click <strong>Publish App</strong> (prevents 7-day token expiry; you don&apos;t need to submit for verification).</li>
-                        <li>Go to <strong>Clients → Create Client → Desktop App</strong> and copy the Client ID &amp; Secret here.</li>
-                        <li>Click <strong>Sign in with Google Drive</strong> below; on the one-time unverified notice click <strong>Advanced → Continue</strong>.</li>
+                        <li>
+                          Open Google Cloud Console → create a free project and enable the{' '}
+                          <strong>Google Drive API</strong>.
+                        </li>
+                        <li>
+                          Go to <strong>Google Auth Platform → Audience</strong>, choose{' '}
+                          <strong>External</strong>, and click <strong>Publish App</strong>{' '}
+                          (prevents 7-day token expiry; you don&apos;t need to submit for
+                          verification).
+                        </li>
+                        <li>
+                          Go to <strong>Clients → Create Client → Desktop App</strong> and copy the
+                          Client ID &amp; Secret here.
+                        </li>
+                        <li>
+                          Click <strong>Sign in with Google Drive</strong> below; on the one-time
+                          unverified notice click <strong>Advanced → Continue</strong>.
+                        </li>
                       </ol>
                     </div>
                   )}
@@ -483,7 +513,9 @@ export const CloudSyncView: React.FC = () => {
                   disabled={oauthBusy}
                   onClick={() => void handleConnectOauth()}
                 >
-                  {oauthBusy ? 'Waiting for browser…' : `Sign in with ${PROVIDER_META[oauthProvider].label}`}
+                  {oauthBusy
+                    ? 'Waiting for browser…'
+                    : `Sign in with ${PROVIDER_META[oauthProvider].label}`}
                 </button>
               </div>
             </div>
@@ -590,12 +622,7 @@ export const CloudSyncView: React.FC = () => {
                   label="Action"
                   value={editing.schedule_action}
                   options={[
-                    [
-                      'sync',
-                      editing.direction === 'push_only'
-                        ? 'Upload'
-                        : 'Sync',
-                    ],
+                    ['sync', editing.direction === 'push_only' ? 'Upload' : 'Sync'],
                     ['check', 'Check only'],
                   ]}
                   onChange={(v) => setEditing({ ...editing, schedule_action: v })}
@@ -636,7 +663,11 @@ export const CloudSyncView: React.FC = () => {
               <button type="button" className="button" onClick={() => setEditing(null)}>
                 Cancel
               </button>
-              <button type="button" className="button button-primary" onClick={() => void handleSaveProfile()}>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => void handleSaveProfile()}
+              >
                 Save
               </button>
             </div>
@@ -691,16 +722,18 @@ export const CloudSyncView: React.FC = () => {
                     </div>
                     {(p.pending_upload_count > 0 || p.pending_download_count > 0) && (
                       <div className="row-wrap">
-                        {p.pending_upload_count > 0 && (
-                          <Badge>↑ {p.pending_upload_count}</Badge>
-                        )}
+                        {p.pending_upload_count > 0 && <Badge>↑ {p.pending_upload_count}</Badge>}
                         {!isPushOnly && p.pending_download_count > 0 && (
                           <Badge>↓ {p.pending_download_count}</Badge>
                         )}
                         <Badge>{formatBytes(p.pending_bytes)}</Badge>
                       </div>
                     )}
-                    {p.last_error && <div style={{ color: 'var(--danger-text)', fontSize: 12 }}>{p.last_error}</div>}
+                    {p.last_error && (
+                      <div style={{ color: 'var(--danger-text)', fontSize: 12 }}>
+                        {p.last_error}
+                      </div>
+                    )}
                   </div>
                   <div className="row-wrap">
                     <button
@@ -755,14 +788,20 @@ export const CloudSyncView: React.FC = () => {
                 </div>
 
                 {report && (
-                  <div className="card-body" style={{ borderTop: '1px solid var(--border)', background: '#1e1e1e' }}>
+                  <div
+                    className="card-body"
+                    style={{ borderTop: '1px solid var(--border)', background: '#1e1e1e' }}
+                  >
                     <div className="row-between" style={{ marginBottom: 10 }}>
                       <div className="row-wrap">
                         <Badge>
-                          <CheckCircle2 size={12} /> {report.up_to_date_count.toLocaleString()} up to date
+                          <CheckCircle2 size={12} /> {report.up_to_date_count.toLocaleString()} up
+                          to date
                         </Badge>
                         <Badge>↑ {listTotal(report, 'missing_on_remote')} to upload</Badge>
-                        {!isPushOnly && <Badge>↓ {listTotal(report, 'missing_on_local')} new on Drive</Badge>}
+                        {!isPushOnly && (
+                          <Badge>↓ {listTotal(report, 'missing_on_local')} new on Drive</Badge>
+                        )}
                         {listTotal(report, 'backfill_updates') > 0 && (
                           <Badge>{listTotal(report, 'backfill_updates')} updates</Badge>
                         )}
@@ -779,7 +818,9 @@ export const CloudSyncView: React.FC = () => {
                           </Badge>
                         )}
                         {listTotal(report, 'duplicate_remote_paths') > 0 && (
-                          <Badge tone="warn">{listTotal(report, 'duplicate_remote_paths')} duplicate Drive paths</Badge>
+                          <Badge tone="warn">
+                            {listTotal(report, 'duplicate_remote_paths')} duplicate Drive paths
+                          </Badge>
                         )}
                       </div>
                       <div className="row">

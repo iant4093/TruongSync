@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
+import {
+  enable as enableAutostart,
+  disable as disableAutostart,
+  isEnabled as isAutostartEnabled,
+} from '@tauri-apps/plugin-autostart';
 import { FolderOpen, Save } from 'lucide-react';
 import { api, isTauri, pickDirectory } from '../../lib/tauri';
 import { notifyError, notifySuccess } from '../../store/feedback';
@@ -87,7 +91,9 @@ export const SettingsView: React.FC = () => {
       setDraft(settings);
       setCategoriesText(settings.default_categories.join(', '));
       setExcludesText((settings.backup_exclude_patterns ?? DEFAULT_EXCLUDES).join(', '));
-      setBandwidthText(settings.bandwidth_limit_mbps != null ? String(settings.bandwidth_limit_mbps) : '');
+      setBandwidthText(
+        settings.bandwidth_limit_mbps != null ? String(settings.bandwidth_limit_mbps) : '',
+      );
       setThreadsText(String(settings.import_threads));
       setStaleDaysText(String(settings.stale_warning_days));
       return;
@@ -98,7 +104,11 @@ export const SettingsView: React.FC = () => {
       if (!prev) return settings;
       const merged: AppSettings = { ...prev };
       let changed = false;
-      for (const k of ['default_import_root', 'watched_gpx_folder', 'os_native_auto_launch'] as const) {
+      for (const k of [
+        'default_import_root',
+        'watched_gpx_folder',
+        'os_native_auto_launch',
+      ] as const) {
         if (!dirtyFieldsRef.current.has(k) && prev[k] !== settings[k]) {
           (merged as unknown as Record<string, unknown>)[k] = settings[k];
           changed = true;
@@ -110,7 +120,9 @@ export const SettingsView: React.FC = () => {
 
   useEffect(() => {
     if (!isTauri()) return;
-    void isAutostartEnabled().then(setAutostart).catch(() => {});
+    void isAutostartEnabled()
+      .then(setAutostart)
+      .catch(() => {});
   }, []);
 
   if (!draft) {
@@ -126,7 +138,11 @@ export const SettingsView: React.FC = () => {
       notifyError('Date format cannot be empty.');
       return;
     }
-    if (!draft.raw_folder_name.trim() || !draft.jpeg_folder_name.trim() || !draft.video_folder_name.trim()) {
+    if (
+      !draft.raw_folder_name.trim() ||
+      !draft.jpeg_folder_name.trim() ||
+      !draft.video_folder_name.trim()
+    ) {
       notifyError('RAW, JPEG, and Video subfolder names cannot be empty.');
       return;
     }
@@ -198,7 +214,9 @@ export const SettingsView: React.FC = () => {
       if (next) await enableAutostart();
       else await disableAutostart();
       setAutostart(next);
-      notifySuccess(next ? 'TruongSync will start in the tray at login.' : 'Launch at login disabled.');
+      notifySuccess(
+        next ? 'TruongSync will start in the tray at login.' : 'Launch at login disabled.',
+      );
     } catch (err) {
       notifyError(err, 'Could not update launch at login');
     } finally {
@@ -226,7 +244,12 @@ export const SettingsView: React.FC = () => {
       <ViewHeader
         title="Settings"
         actions={
-          <button type="button" className="button button-primary" disabled={saving} onClick={() => void handleSave()}>
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={saving}
+            onClick={() => void handleSave()}
+          >
             <Save size={14} /> {saving ? 'Saving…' : 'Save'}
           </button>
         }
@@ -352,7 +375,8 @@ export const SettingsView: React.FC = () => {
                 onChange={(e) => updateDraft({ folder_template: e.target.value })}
               />
               <span className="muted" style={{ fontWeight: 400, fontSize: 11 }}>
-                Tokens: {'{Year}'}, {'{Month}'}, {'{MonthName}'}, {'{MonthShort}'}, {'{Day}'}, {'{Date}'}, {'{Category}'}, {'{ShootName}'}, {'{Type}'}, {'{Camera}'}
+                Tokens: {'{Year}'}, {'{Month}'}, {'{MonthName}'}, {'{MonthShort}'}, {'{Day}'},{' '}
+                {'{Date}'}, {'{Category}'}, {'{ShootName}'}, {'{Type}'}, {'{Camera}'}
               </span>
             </div>
             <div className="settings-field">
@@ -467,9 +491,7 @@ export const SettingsView: React.FC = () => {
                 className="text-input mono"
                 value={draft.watched_gpx_folder ?? ''}
                 placeholder="~/Documents/gpx"
-                onChange={(e) =>
-                  updateDraft({ watched_gpx_folder: e.target.value || null })
-                }
+                onChange={(e) => updateDraft({ watched_gpx_folder: e.target.value || null })}
               />
               <button
                 type="button"
@@ -500,9 +522,7 @@ export const SettingsView: React.FC = () => {
                 className="text-input mono"
                 placeholder={tools?.exiftool.path ?? 'Auto-detected'}
                 value={draft.exiftool_path_override ?? ''}
-                onChange={(e) =>
-                  updateDraft({ exiftool_path_override: e.target.value || null })
-                }
+                onChange={(e) => updateDraft({ exiftool_path_override: e.target.value || null })}
               />
             </div>
 
@@ -515,9 +535,7 @@ export const SettingsView: React.FC = () => {
                 className="text-input mono"
                 placeholder={tools?.rclone.path ?? 'Auto-detected'}
                 value={draft.rclone_path_override ?? ''}
-                onChange={(e) =>
-                  updateDraft({ rclone_path_override: e.target.value || null })
-                }
+                onChange={(e) => updateDraft({ rclone_path_override: e.target.value || null })}
               />
             </div>
           </div>

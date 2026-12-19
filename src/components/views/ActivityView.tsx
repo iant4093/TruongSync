@@ -143,10 +143,7 @@ export const ActivityView: React.FC = () => {
       </div>
 
       {filtered.length === 0 ? (
-        <EmptyState
-          icon={<Activity size={26} strokeWidth={1.4} />}
-          title="No activity yet"
-        />
+        <EmptyState icon={<Activity size={26} strokeWidth={1.4} />} title="No activity yet" />
       ) : (
         <div className="card">
           {filtered.map((j) => {

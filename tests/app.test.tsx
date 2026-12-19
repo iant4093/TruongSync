@@ -116,7 +116,12 @@ describe('TruongSync formatting & UI components', () => {
 
     const mixedTools: ToolsStatus = {
       ...bundledTools,
-      exiftool: { available: true, bundled: false, path: '/opt/homebrew/bin/exiftool', version: '13.64' },
+      exiftool: {
+        available: true,
+        bundled: false,
+        path: '/opt/homebrew/bin/exiftool',
+        version: '13.64',
+      },
     };
     act(() => {
       useSyncStore.setState({ tools: mixedTools });
@@ -326,7 +331,12 @@ describe('TruongSync formatting & UI components', () => {
 
     render(<App />);
     const card = screen.getByText('EOS_DIGITAL');
-    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 });
+    const ev = new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      clientX: 100,
+      clientY: 100,
+    });
     act(() => {
       card.dispatchEvent(ev);
     });
@@ -377,9 +387,9 @@ describe('TruongSync formatting & UI components', () => {
 
     render(<SettingsView />);
     fireEvent.click(screen.getByRole('button', { name: 'Year / Date - Shoot' }));
-    expect((screen.getByDisplayValue('{Year}/{Date} - {ShootName}') as HTMLInputElement).value).toBe(
-      '{Year}/{Date} - {ShootName}',
-    );
+    expect(
+      (screen.getByDisplayValue('{Year}/{Date} - {ShootName}') as HTMLInputElement).value,
+    ).toBe('{Year}/{Date} - {ShootName}');
     expect(screen.getByPlaceholderText('*.lrcat, *.lrdata, *.cosessiondb')).toBeTruthy();
   });
 

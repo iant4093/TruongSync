@@ -77,11 +77,7 @@ const targetPlatform = targetTriple
       : 'linux'
   : hostPlatform;
 
-const targetArch = targetTriple
-  ? targetTriple.startsWith('aarch64')
-    ? 'arm64'
-    : 'x64'
-  : hostArch;
+const targetArch = targetTriple ? (targetTriple.startsWith('aarch64') ? 'arm64' : 'x64') : hostArch;
 
 const hasRosetta =
   hostPlatform === 'darwin' &&
@@ -138,9 +134,7 @@ function downloadVerified(urls, dest, expectedSha256) {
       const actual = sha256File(dest);
       if (actual !== expectedSha256) {
         fs.rmSync(dest, { force: true });
-        throw new Error(
-          `SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${actual}`,
-        );
+        throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${actual}`);
       }
       return;
     } catch (err) {
@@ -255,7 +249,8 @@ function verifyExiftoolBinary(binPath) {
 function fetchRclone() {
   const binName = targetPlatform === 'win32' ? 'rclone.exe' : 'rclone';
   const rArch = targetArch === 'arm64' ? 'arm64' : 'amd64';
-  const osTag = targetPlatform === 'darwin' ? 'osx' : targetPlatform === 'win32' ? 'windows' : 'linux';
+  const osTag =
+    targetPlatform === 'darwin' ? 'osx' : targetPlatform === 'win32' ? 'windows' : 'linux';
   const key = `${osTag}-${rArch}`;
   const expectedSha = RCLONE_SHA256[key];
   if (!expectedSha) {
@@ -396,7 +391,9 @@ function fetchExiftool() {
     const stagedTarget = path.join(stageDir, binName);
     const outVer = verifyExiftoolBinary(stagedTarget);
     if (outVer !== EXIFTOOL_VERSION) {
-      throw new Error(`Staged ExifTool version mismatch: expected ${EXIFTOOL_VERSION}, got ${outVer}`);
+      throw new Error(
+        `Staged ExifTool version mismatch: expected ${EXIFTOOL_VERSION}, got ${outVer}`,
+      );
     }
     fs.writeFileSync(path.join(stageDir, '.sidecar-stamp'), `${expectedStamp}\n`);
     swapDirAtomic(stageDir, exiftoolDir);

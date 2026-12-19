@@ -48,7 +48,8 @@ if (cfgRaw) {
   }
 }
 const version = override.version ?? conf.version;
-const endpoint = override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.updater?.endpoints?.[0] ?? '';
+const endpoint =
+  override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.updater?.endpoints?.[0] ?? '';
 
 const targetTriple = extractFlag(args, '--target', '-t', false);
 
@@ -74,7 +75,9 @@ env.TS_BUILD_VERSION ??= version;
 if (!env.TAURI_SIGNING_PRIVATE_KEY && !env.TAURI_SIGNING_PRIVATE_KEY_PATH) {
   const keyFile = join(homedir(), '.tauri', 'truongsync.key');
   if (!existsSync(keyFile)) {
-    console.error('[release] No signing key. Run: npx tauri signer generate -w ~/.tauri/truongsync.key');
+    console.error(
+      '[release] No signing key. Run: npx tauri signer generate -w ~/.tauri/truongsync.key',
+    );
     process.exit(1);
   }
   env.TAURI_SIGNING_PRIVATE_KEY = readFileSync(keyFile, 'utf8');
@@ -84,7 +87,11 @@ env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= '';
 // Run the local Tauri CLI through Node: `npx` is `npx.cmd` on Windows, which spawnSync cannot
 // start without a shell.
 const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
-const build = spawnSync(process.execPath, [tauriCli, 'build', ...args], { cwd: root, env, stdio: 'inherit' });
+const build = spawnSync(process.execPath, [tauriCli, 'build', ...args], {
+  cwd: root,
+  env,
+  stdio: 'inherit',
+});
 if (build.status !== 0) process.exit(build.status ?? 1);
 
 // 2. latest.json — upload it plus the .tar.gz/.exe next to it to the GitHub release v<version>.
