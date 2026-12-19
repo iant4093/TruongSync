@@ -18,47 +18,52 @@
 
 use std::collections::BTreeSet;
 
+/// The source with `//` and `/* */` comments removed, so a comma, quote or bracket inside a
+/// comment never reads as part of a list.
+fn without_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("//") {
+            rest = after.find('\n').map_or("", |i| &after[i..]);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.find("*/").map_or("", |i| &after[i + 2..]);
+        } else {
+            let ch = rest.chars().next().unwrap_or_default();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
 /// Command names in `generate_handler![ ... ]` (the part after the last `::`).
 pub fn registered_commands(lib_rs: &str) -> BTreeSet<String> {
-    let start = lib_rs
+    let src = without_comments(lib_rs);
+    let start = src
         .find("generate_handler![")
         .expect("generate_handler! in lib.rs")
         + "generate_handler![".len();
-    let end = start + lib_rs[start..].find(']').expect("end of generate_handler!");
-    lib_rs[start..end]
+    let end = start + src[start..].find(']').expect("end of generate_handler!");
+    src[start..end]
         .split(',')
-        .flat_map(|chunk| chunk.lines())
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("//"))
-        .map(|l| {
-            l.trim_end_matches(',')
-                .rsplit("::")
-                .next()
-                .unwrap_or(l)
-                .trim()
-                .to_string()
-        })
-        .filter(|l| !l.is_empty())
+        .map(|item| item.rsplit("::").next().unwrap_or(item).trim().to_string())
+        .filter(|name| !name.is_empty())
         .collect()
 }
 
 /// Names in `const APP_COMMANDS: &[&str] = &[ ... ];` of `build.rs`.
 pub fn manifest_commands(build_rs: &str) -> BTreeSet<String> {
-    let start = build_rs
+    let src = without_comments(build_rs);
+    let start = src
         .find("APP_COMMANDS: &[&str] = &[")
         .expect("APP_COMMANDS in build.rs");
-    let end = start + build_rs[start..].find("];").expect("end of APP_COMMANDS");
-    build_rs[start..end]
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with("//"))
-        .flat_map(|l| {
-            l.split('"')
-                .skip(1)
-                .step_by(2)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
+    let end = start + src[start..].find("];").expect("end of APP_COMMANDS");
+    src[start..end]
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
         .collect()
 }
 
@@ -105,14 +110,14 @@ mod tests {
     const LIB: &str = r#"
         .invoke_handler(tauri::generate_handler![
             settings_file::get_theme,
-            // a comment
-            commands::list_apps,
+            // a comment, with a comma and a ] in it
+            commands::list_apps, /* another, one */
             quit::request_quit
         ])
     "#;
     const BUILD: &str = r#"
         const APP_COMMANDS: &[&str] = &[
-            "get_theme",
+            "get_theme", // the "theme", too
             "list_apps", "request_quit",
         ];
     "#;

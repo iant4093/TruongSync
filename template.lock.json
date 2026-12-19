@@ -1,6 +1,6 @@
 {
   "template": "iant4093/TruongTemplate",
-  "commit": "75437bd942046ea63fca5167291db180bed9020e",
+  "commit": "bae6dfe06dc715f313177ac36dd6f01bb549820d",
   "values": {
     "APP_NAME": "TruongSync",
     "PRODUCT_NAME": "TruongSync",
@@ -19,7 +19,7 @@
     },
     "src-tauri/src/command_check.rs": {
       "from": "desktop-shell/command_check.rs",
-      "sha256": "711b0074bc4067c45a4dc7000188843f6be5442163d7ffc0b3b591085d0fb160"
+      "sha256": "bcd8025eb1775a3d029183757014b329f13a92ee91377389b08015acebbf5148"
     },
     "src-tauri/src/data_home.rs": {
       "from": "desktop-shell/data_home.rs",
