@@ -15,8 +15,8 @@
  * same app follow a change made in any of them.
  *
  * The choice is saved twice: in localStorage, read at once for the first paint,
- * and through the app's `get_theme` / `set_theme` commands (desktop-shell/theme.rs)
- * in its config folder, which survives updates when the web view's storage may not.
+ * and through the app's `get_theme` / `set_theme` commands (desktop-shell/settings_file.rs)
+ * in its settings.json, which survives updates when the web view's storage may not.
  */
 
 import { invoke } from '@tauri-apps/api/core';

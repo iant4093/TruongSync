@@ -65,6 +65,11 @@
     "allow-about-info",
     "allow-open-data-folder",
     "allow-open-release-notes",
-    "allow-take-version-change"
+    "allow-take-version-change",
+    "allow-settings-all",
+    "allow-settings-set",
+    "allow-log-error",
+    "allow-recent-errors",
+    "allow-request-quit"
   ]
 }

@@ -70,9 +70,8 @@ pub fn normalize_import_volume_arg(raw: &str) -> String {
 }
 
 fn seen_mounts_file() -> PathBuf {
-    let paths = truongsync_db::models::StoragePaths::from_data_dir(
-        truongsync_db::models::StoragePaths::default_data_dir(),
-    );
+    let paths =
+        truongsync_db::models::StoragePaths::from_data_dir(crate::data_move::active_data_dir());
     let _ = paths.ensure_dirs();
     paths.data_dir.join("launch_agent_seen_mounts.json")
 }
@@ -294,9 +293,8 @@ fn set_windows_autoplay_registry(enabled: bool) -> Result<String> {
 /// Respects `settings.auto_open_on_sd_insert`, tracks `(mount_path, volume_uuid)` pairs, and
 /// returns `Some(mount_path)` if a brand-new camera card arrived.
 pub fn check_new_sd_card_for_launch_agent() -> Option<String> {
-    let paths = truongsync_db::models::StoragePaths::from_data_dir(
-        truongsync_db::models::StoragePaths::default_data_dir(),
-    );
+    let paths =
+        truongsync_db::models::StoragePaths::from_data_dir(crate::data_move::active_data_dir());
     let _ = paths.ensure_dirs();
     // Open SQLite strictly read-only so `--check-mounts` NEVER mutates or marks active GUI jobs interrupted!
     let auto_open_enabled = truongsync_db::DbHandle::open_readonly(&paths.db_path)
