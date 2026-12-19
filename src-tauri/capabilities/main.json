@@ -58,6 +58,8 @@
     "allow-install-native-update",
     "allow-get-auto-update",
     "allow-set-auto-update",
-    "allow-set-auto-update-busy"
+    "allow-set-auto-update-busy",
+    "allow-get-theme",
+    "allow-set-theme"
   ]
 }

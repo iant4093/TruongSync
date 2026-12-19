@@ -27,3 +27,23 @@ describe('color themes', () => {
     expect(document.documentElement.style.getPropertyValue('--accent')).toBe('');
   });
 });
+
+describe('theme saved in the app settings folder', () => {
+  it('brings the saved theme back when the web view storage lost it', async () => {
+    const { restoreSavedTheme, applyTheme: apply } = await import('../src/theme/themes');
+    localStorage.removeItem('truong.theme');
+    apply('default');
+    const calls: string[] = [];
+    (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string) => {
+        calls.push(cmd);
+        return cmd === 'get_theme' ? 'mocha' : null;
+      },
+    };
+    await restoreSavedTheme();
+    expect(calls).toContain('get_theme');
+    expect(localStorage.getItem('truong.theme')).toBe('mocha');
+    expect(document.documentElement.dataset.theme).toBe('mocha');
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+});

@@ -1,3 +1,4 @@
+mod theme;
 pub mod auto_launch;
 pub mod auto_update;
 pub mod commands;
@@ -180,6 +181,8 @@ pub fn run() {
         )
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
+            theme::get_theme,
+            theme::set_theme,
             commands::get_bootstrap_info,
             commands::check_tools,
             commands::get_settings,

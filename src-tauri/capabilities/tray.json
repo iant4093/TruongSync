@@ -15,6 +15,7 @@
     "allow-open-main-tab",
     "allow-sync-all-cloud-now",
     "allow-show-main-window-cmd",
-    "allow-quit-app-cmd"
+    "allow-quit-app-cmd",
+    "allow-get-theme"
   ]
 }
