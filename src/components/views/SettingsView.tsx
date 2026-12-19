@@ -550,7 +550,7 @@ export const SettingsView: React.FC = () => {
           <div className="row-between" style={{ flexWrap: 'wrap', gap: 12 }}>
             <div>
               <div style={{ fontWeight: 500, fontSize: 13 }}>
-                TruongSync v{bootstrap?.version ?? '0.1.0'}
+                TruongSync v{bootstrap?.version ?? '1.0.0'}
               </div>
             </div>
             <div className="row" style={{ gap: 8 }}>
