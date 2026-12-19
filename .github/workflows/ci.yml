@@ -3,7 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # README, docs and screenshot changes don't need a build.
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   workflow_dispatch:
     inputs:
       publish:
@@ -15,7 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Publishing has its own group so a later merge never cancels a waiting release.
+  group: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) && 'release-main' || format('ci-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -37,10 +41,37 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: Rust format
+        # Fails a formatting slip in a minute, before the Mac and Windows builds.
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal -c rustfmt
+          cargo +1.94.0 fmt --all -- --check
+
+  find-build:
+    name: Find main build to publish
+    # Publishing reuses the signed installers from the push build of this commit instead of rebuilding.
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 160
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/find-main-build.sh
 
   build:
     name: Build (${{ matrix.name }})
-    needs: checks
+    needs: [checks, find-build]
+    # Skipped when publishing found a finished main build to reuse.
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.find-build.outputs.run_id == '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -79,15 +110,14 @@ jobs:
       - run: npm ci
       - run: npm run build
 
-      - name: Rust format and lint
+      - name: Rust lint
         # Both OSes: platform-specific code behind cfg(windows) / cfg(target_os = "macos") is linted here.
         shell: bash
         working-directory: .
         # Pinned so a new stable release cannot add lints that fail unrelated changes.
         # Raise it on purpose after running clippy with the new version locally.
         run: |
-          rustup toolchain install 1.94.0 --profile minimal -c clippy,rustfmt
-          cargo +1.94.0 fmt --all -- --check
+          rustup toolchain install 1.94.0 --profile minimal -c clippy
           cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Rust tests
@@ -115,6 +145,8 @@ jobs:
 
       - name: Collect installers
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p release-assets
           if [ -d "target/release/bundle" ]; then
@@ -134,7 +166,14 @@ jobs:
             cp "$setup" release-assets/TruongSync-Windows-Setup.exe
             if [ -f "$setup.sig" ]; then cp "$setup.sig" release-assets/TruongSync-Windows-Setup.exe.sig; fi
           fi
+          echo "$VERSION" > release-assets/version.txt
+          echo "BUNDLE_DIR=$b" >> "$GITHUB_ENV"
           ls -la release-assets
+
+      - name: Launch check
+        # Installs (Windows) or opens (macOS) the built app, checks its bundled helpers and that it starts.
+        shell: bash
+        run: node .github/scripts/smoke-installer.mjs src-tauri/tauri.conf.json "$BUNDLE_DIR"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -145,25 +184,59 @@ jobs:
 
   release:
     name: Publish release
-    needs: build
+    needs: [find-build, build]
     # First builds are test installers. Publishing is an explicit action after live testing.
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+      && needs.find-build.result == 'success'
+      && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.find-build.outputs.run_id != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0 # full history + tags, for release notes since the previous release
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download installers from the main build
+        if: needs.find-build.outputs.run_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: release-assets
+          run-id: ${{ needs.find-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download installers built in this run
+        if: needs.find-build.outputs.run_id == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: installers-*
           merge-multiple: true
           path: release-assets
 
+      - name: Version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat release-assets/version.txt)
+          rm release-assets/version.txt
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
+          latest="${latest#v}"
+          # A docs-only commit can reuse a build that is already released; publish nothing then.
+          if [ -n "$latest" ]; then
+            newest=$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -n1)
+            if [ "$latest" = "$version" ] || [ "$newest" != "$version" ]; then
+              echo "Nothing new to publish: v$latest already includes this build (v$version)."
+              echo "SKIP=1" >> "$GITHUB_ENV"
+            fi
+          fi
+
       - name: Release notes from commit messages
+        if: env.SKIP != '1'
         shell: bash
         run: |
           prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
@@ -185,12 +258,10 @@ jobs:
           cat release-body.md
 
       - name: Compose updater manifest and checksums
+        if: env.SKIP != '1'
         shell: bash
         run: |
-          base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
-          version="${base}.${GITHUB_RUN_NUMBER}"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          VERSION="$version" node <<'NODE'
+          node <<'NODE'
             const fs = require("fs");
             const v = process.env.VERSION;
             const url = (f) => `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/v${v}/${f}`;
@@ -225,6 +296,7 @@ jobs:
           ls -la release-assets
 
       - name: Publish GitHub release
+        if: env.SKIP != '1'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
