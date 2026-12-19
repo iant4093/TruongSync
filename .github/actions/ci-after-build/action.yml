@@ -1,0 +1,10 @@
+name: "TruongSync: Data folder move check"
+description: "Data folder move check, run by the shared CI workflow (ci-after-build)."
+runs:
+  using: composite
+  steps:
+    - name: Data folder move check
+      # Puts state.db and rclone.conf back in the pre-1.0 place, starts the app, and checks the
+      # one-time move into data/ (old copies kept, nothing moved twice).
+      shell: bash
+      run: node .github/scripts/old-layout-check.mjs src-tauri/tauri.conf.json "$BUNDLE_DIR"
