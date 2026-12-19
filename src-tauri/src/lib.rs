@@ -1,9 +1,9 @@
-mod theme;
 pub mod auto_launch;
 pub mod auto_update;
 pub mod commands;
 pub mod post_update;
 pub mod power;
+mod theme;
 pub mod tray;
 mod tray_popover;
 pub mod watcher;
