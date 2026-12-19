@@ -236,44 +236,35 @@ export const SettingsView: React.FC = () => {
     <div className="settings-view">
       <ViewHeader
         title="Settings"
-        subtitle={`TruongSync v${bootstrap?.version ?? '0.1.0'} · ${bootstrap?.platform ?? 'desktop'} · Data stored in ${bootstrap?.data_dir ?? ''}`}
         actions={
           <button type="button" className="button button-primary" disabled={saving} onClick={() => void handleSave()}>
-            <Save size={14} /> {saving ? 'Saving…' : 'Save Changes'}
+            <Save size={14} /> {saving ? 'Saving…' : 'Save'}
           </button>
         }
       />
 
       {/* Desktop, Tray & Auto-Open */}
-      <SectionTitle>Startup &amp; Automatic Detection</SectionTitle>
+      <SectionTitle>Startup</SectionTitle>
       <div className="card">
         <div className="card-body">
           <ToggleRow
-            label="Start TruongSync in the menu bar / tray at login"
-            description="Keeps SD card detection and scheduled backups running quietly in the background."
+            label="Open at login"
             checked={autostart}
             disabled={autostartBusy}
             onChange={(v) => void handleAutostartToggle(v)}
           />
           <ToggleRow
-            label="Open Import automatically when a camera SD card is inserted"
-            description="Detects camera memory cards and ignores regular USB drives."
+            label="Show Import when an SD card is inserted"
             checked={draft.auto_open_on_sd_insert}
             onChange={(v) => updateDraft({ auto_open_on_sd_insert: v })}
           />
           <ToggleRow
-            label="Notify when a saved backup drive is plugged in"
-            description="Pops up a notification whenever one of your registered external SSDs or hard drives connects."
+            label="Notify when a backup drive is plugged in"
             checked={draft.prompt_on_backup_drive}
             onChange={(v) => updateDraft({ prompt_on_backup_drive: v })}
           />
           <ToggleRow
-            label="Open automatically on SD card insert (even when TruongSync is closed)"
-            description={
-              bootstrap?.platform === 'macos'
-                ? 'Uses macOS background monitoring to launch TruongSync automatically whenever you plug in a camera card.'
-                : 'Registers TruongSync with Windows AutoPlay for camera memory cards (no admin password needed).'
-            }
+            label="Open TruongSync when an SD card is inserted, even if closed"
             checked={draft.os_native_auto_launch}
             disabled={osAutoLaunchBusy}
             onChange={(v) => void handleOsNativeAutoLaunch(v)}
@@ -282,11 +273,11 @@ export const SettingsView: React.FC = () => {
       </div>
 
       {/* Bandwidth & Power */}
-      <SectionTitle>Speed, Sleep &amp; Battery</SectionTitle>
+      <SectionTitle>Speed &amp; Power</SectionTitle>
       <div className="card">
         <div className="card-body">
           <div className="settings-field">
-            <span>Cloud Upload Speed Limit (MB/s — leave blank for Unlimited)</span>
+            <span>Upload Limit (MB/s)</span>
             <input
               type="text"
               inputMode="decimal"
@@ -300,14 +291,12 @@ export const SettingsView: React.FC = () => {
             />
           </div>
           <ToggleRow
-            label="Keep computer awake during active transfers"
-            description="Prevents sleep while SD card imports, cloud uploads, or external backups are running."
+            label="Keep computer awake during transfers"
             checked={draft.prevent_sleep_during_transfers}
             onChange={(v) => updateDraft({ prevent_sleep_during_transfers: v })}
           />
           <ToggleRow
-            label="Allow automatic scheduled backups while on battery"
-            description="When off, automatic backups wait until you plug in power (manual sync always works)."
+            label="Run scheduled backups on battery"
             checked={draft.sync_on_battery}
             onChange={(v) => updateDraft({ sync_on_battery: v })}
           />
@@ -315,7 +304,7 @@ export const SettingsView: React.FC = () => {
       </div>
 
       {/* Import Defaults */}
-      <SectionTitle>Import &amp; Folder Naming Defaults</SectionTitle>
+      <SectionTitle>Import &amp; Folders</SectionTitle>
       <div className="card">
         <div className="card-body">
           <div className="settings-field">
@@ -340,7 +329,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <div className="settings-field">
-            <span>Quick Folder Layout Presets</span>
+            <span>Folder Layout</span>
             <div className="row-wrap">
               {FOLDER_TEMPLATE_PRESETS.map((preset) => {
                 const selected =
@@ -378,7 +367,7 @@ export const SettingsView: React.FC = () => {
               </span>
             </div>
             <div className="settings-field">
-              <span>Date Format (e.g., yyyy-MM-dd or M-dd)</span>
+              <span>Date Format</span>
               <input
                 className="text-input mono"
                 value={draft.date_format}
@@ -415,7 +404,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <div className="settings-field">
-            <span>Default Shoot Categories (comma-separated, used when pattern includes {'{Category}'})</span>
+            <span>Categories (comma-separated)</span>
             <input
               className="text-input"
               value={categoriesText}
@@ -427,7 +416,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <div className="settings-field">
-            <span>Backup Exclusions (comma-separated globs or folder names)</span>
+            <span>Skip in Backups</span>
             <input
               className="text-input mono"
               value={excludesText}
@@ -437,14 +426,11 @@ export const SettingsView: React.FC = () => {
                 setExcludesText(e.target.value);
               }}
             />
-            <span className="muted" style={{ fontWeight: 400, fontSize: 11 }}>
-              Automatically skipped during Cloud &amp; External Drive backups (protects mutable Lightroom &amp; Capture One catalogs).
-            </span>
           </div>
 
           <div className="grid-2">
             <div className="settings-field">
-              <span>Simultaneous File Transfers (1–16)</span>
+              <span>Parallel Transfers</span>
               <input
                 type="number"
                 className="text-input"
@@ -458,7 +444,7 @@ export const SettingsView: React.FC = () => {
               />
             </div>
             <div className="settings-field">
-              <span>Backup Reminder Threshold (Days)</span>
+              <span>Backup Reminder (Days)</span>
               <input
                 type="number"
                 className="text-input"
@@ -474,8 +460,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <ToggleRow
-            label="Byte-verify copies in Copy mode too"
-            description="Move mode always re-reads every copied file and checks every byte before clearing the SD card. Turn on to run the same check in Copy mode (slower)."
+            label="Verify every byte in Copy mode too"
             checked={draft.deep_verify_move}
             onChange={(v) => updateDraft({ deep_verify_move: v })}
           />
@@ -483,16 +468,16 @@ export const SettingsView: React.FC = () => {
       </div>
 
       {/* Geotagging & Tool Paths */}
-      <SectionTitle>GPS Tracks &amp; Advanced Tools</SectionTitle>
+      <SectionTitle>GPS &amp; Tools</SectionTitle>
       <div className="card">
         <div className="card-body">
           <div className="settings-field">
-            <span>Automatic GPS Tracks Folder (matches .gpx files when an SD card is inserted)</span>
+            <span>GPS Tracks Folder</span>
             <div className="row">
               <input
                 className="text-input mono"
                 value={draft.watched_gpx_folder ?? ''}
-                placeholder="e.g., ~/Documents/Photography/gpx"
+                placeholder="~/Documents/gpx"
                 onChange={(e) =>
                   updateDraft({ watched_gpx_folder: e.target.value || null })
                 }
@@ -511,8 +496,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <ToggleRow
-            label="Update file date when adding GPS tags"
-            description="Helps photo organizers and DAM apps automatically notice newly added GPS locations."
+            label="Update file date when adding GPS"
             checked={draft.bump_mtime_on_backfill}
             onChange={(v) => updateDraft({ bump_mtime_on_backfill: v })}
           />
@@ -520,14 +504,8 @@ export const SettingsView: React.FC = () => {
           <div className="grid-2" style={{ marginTop: 12 }}>
             <div className="settings-field" style={{ marginBottom: 0 }}>
               <span className="row-between">
-                <span>Custom ExifTool Path (Advanced)</span>
-                <Badge tone={!toolsReady ? 'muted' : tools?.exiftool.available ? 'ok' : 'danger'}>
-                  {!toolsReady
-                    ? 'Checking…'
-                    : tools?.exiftool.available
-                      ? `${tools.exiftool.bundled ? 'Built-in · ' : ''}v${tools.exiftool.version}`
-                      : 'Missing'}
-                </Badge>
+                <span>ExifTool Path</span>
+                {toolsReady && !tools?.exiftool.available && <Badge tone="danger">Missing</Badge>}
               </span>
               <input
                 className="text-input mono"
@@ -541,16 +519,8 @@ export const SettingsView: React.FC = () => {
 
             <div className="settings-field" style={{ marginBottom: 0 }}>
               <span className="row-between">
-                <span>Custom rclone Path (Advanced)</span>
-                <Badge tone={!toolsReady ? 'muted' : tools?.rclone.available ? 'ok' : 'danger'}>
-                  {!toolsReady
-                    ? 'Checking…'
-                    : tools?.rclone.available
-                      ? tools.rclone.bundled
-                        ? 'Built-in'
-                        : 'Found'
-                      : 'Missing'}
-                </Badge>
+                <span>rclone Path</span>
+                {toolsReady && !tools?.rclone.available && <Badge tone="danger">Missing</Badge>}
               </span>
               <input
                 className="text-input mono"
@@ -566,16 +536,13 @@ export const SettingsView: React.FC = () => {
       </div>
 
       {/* Updates & Releases */}
-      <SectionTitle>App Updates</SectionTitle>
+      <SectionTitle>Updates</SectionTitle>
       <div className="card">
         <div className="card-body">
           <div className="row-between" style={{ flexWrap: 'wrap', gap: 12 }}>
             <div>
               <div style={{ fontWeight: 500, fontSize: 13 }}>
                 TruongSync v{bootstrap?.version ?? '0.1.0'}
-              </div>
-              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                Checks signed releases from GitHub Releases and verifies signatures before installing.
               </div>
             </div>
             <div className="row" style={{ gap: 8 }}>
@@ -588,7 +555,7 @@ export const SettingsView: React.FC = () => {
                   )
                 }
               >
-                <ExternalLink size={14} /> GitHub Releases
+                <ExternalLink size={14} /> Releases
               </button>
               <button
                 type="button"
@@ -622,7 +589,7 @@ export const SettingsView: React.FC = () => {
                 <div className="stack" style={{ gap: 10 }}>
                   <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
                     <div className="row" style={{ gap: 8 }}>
-                      <Badge tone="ok">Update Available</Badge>
+                      <Badge>Update Available</Badge>
                       <strong style={{ fontSize: 13 }}>v{updateStatus.version}</strong>
                     </div>
                     <button
@@ -638,7 +605,7 @@ export const SettingsView: React.FC = () => {
                           : updateProgress?.total
                             ? `Downloading ${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}%`
                             : `Downloading (${formatBytes(updateProgress?.downloaded ?? 0)})…`
-                        : 'Download & Install Update'}
+                        : 'Install Update'}
                     </button>
                   </div>
                   {updateStatus.notes && (
@@ -659,7 +626,7 @@ export const SettingsView: React.FC = () => {
                 </div>
               ) : (
                 <div className="muted" style={{ fontSize: 12 }}>
-                  {updateStatus.notes ?? `You are running the latest version (v${bootstrap?.version ?? '0.1.0'}).`}
+                  {updateStatus.notes ?? 'Up to date'}
                 </div>
               )}
             </div>

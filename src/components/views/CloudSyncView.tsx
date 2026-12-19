@@ -344,7 +344,6 @@ export const CloudSyncView: React.FC = () => {
     <div className="view-content">
       <ViewHeader
         title="Cloud Backup"
-        subtitle="Safely backs up your shoots to Google Drive, OneDrive, Dropbox, or any rclone remote. Never deletes files and skips duplicates already saved in the cloud."
         actions={
           <>
             <button type="button" className="button" onClick={() => void handleImportConf()}>
@@ -355,41 +354,32 @@ export const CloudSyncView: React.FC = () => {
               className="button"
               onClick={() => setOauthOpen((v) => (oauthBusy ? true : !v))}
             >
-              <Link2 size={14} /> Connect Cloud Account
+              <Link2 size={14} /> Connect Account
             </button>
             <button type="button" className="button button-primary" onClick={openNewProfile}>
-              <Plus size={14} /> Add Backup Folder
+              <Plus size={14} /> Add Folder
             </button>
           </>
         }
       />
 
-      {/* Connection Status Card */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-body row-between">
-          <div className="row-wrap">
-            <Badge tone={!toolsReady ? 'muted' : tools?.rclone.available ? 'ok' : 'danger'}>
-              Sync Engine:{' '}
-              {!toolsReady
-                ? 'Checking…'
-                : tools?.rclone.available
-                  ? `Ready (${tools.rclone.bundled ? 'Built-in' : tools.rclone.version})`
-                  : 'Not installed'}
-            </Badge>
-            <Badge tone={!toolsReady ? 'muted' : tools?.rclone_config_exists ? 'ok' : 'warn'}>
-              {!toolsReady
-                ? 'Checking cloud accounts…'
-                : tools?.rclone_config_exists
-                  ? `Accounts: ${tools.rclone_remotes.join(', ') || 'Connected'}`
-                  : 'No cloud account connected yet'}
-            </Badge>
-            <Badge>Never Deletes · Duplicate Protection</Badge>
+      {/* Connection status: only shown when something needs attention */}
+      {toolsReady && (!tools?.rclone.available || !tools?.rclone_config_exists) && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="card-body row-between">
+            <div className="row-wrap">
+              {!tools?.rclone.available ? (
+                <Badge tone="danger">rclone is not installed</Badge>
+              ) : (
+                <Badge tone="warn">No cloud account connected</Badge>
+              )}
+            </div>
+            <button type="button" className="button button-quiet" onClick={() => void refreshTools()}>
+              <RefreshCw size={13} /> Recheck
+            </button>
           </div>
-          <button type="button" className="button button-quiet" onClick={() => void refreshTools()}>
-            <RefreshCw size={13} /> Recheck
-          </button>
         </div>
-      </div>
+      )}
 
       {/* Built-in OAuth Sign-in Card */}
       {oauthOpen && (
@@ -410,7 +400,7 @@ export const CloudSyncView: React.FC = () => {
             </div>
 
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Account Name (any short label, e.g. gdrive)</span>
+              <span>Account Name</span>
               <input
                 className="text-input mono"
                 value={oauthRemote}
@@ -427,31 +417,27 @@ export const CloudSyncView: React.FC = () => {
                 onClick={() => setShowAdvancedOauth((v) => !v)}
               >
                 {showAdvancedOauth ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                Advanced: Use your own OAuth Client ID (optional — faster for 100+ GB libraries)
+                Use your own OAuth client (optional)
               </button>
               {showAdvancedOauth && (
                 <div className="panel stack-md" style={{ marginTop: 8, padding: 12 }}>
-                  <div className="muted">
-                    Leave these blank to sign in normally using built-in OAuth (no setup required).
-                    Only add your own key if you upload massive libraries and want dedicated API rate limits.
-                  </div>
                   <div className="grid-2">
                     <div className="settings-field" style={{ marginBottom: 0 }}>
-                      <span>OAuth Client ID (optional)</span>
+                      <span>Client ID</span>
                       <input
                         className="text-input mono"
                         value={oauthClientId}
-                        placeholder="Leave blank for built-in sign-in"
+                        placeholder="Optional"
                         onChange={(e) => setOauthClientId(e.target.value)}
                       />
                     </div>
                     <div className="settings-field" style={{ marginBottom: 0 }}>
-                      <span>OAuth Client Secret (optional)</span>
+                      <span>Client Secret</span>
                       <input
                         type="password"
                         className="text-input mono"
                         value={oauthClientSecret}
-                        placeholder="Leave blank for built-in sign-in"
+                        placeholder="Optional"
                         onChange={(e) => setOauthClientSecret(e.target.value)}
                       />
                     </div>
@@ -474,9 +460,7 @@ export const CloudSyncView: React.FC = () => {
             </div>
 
             <div className="row-between">
-              <span className="muted">
-                No API key needed — opens your browser to sign in with {PROVIDER_META[oauthProvider].label} and stores access securely on this device. For Backblaze B2, S3, or NAS/SFTP, use Import rclone.conf.
-              </span>
+              <span className="muted">Other services: Import rclone.conf.</span>
               <div className="row">
                 {oauthBusy && (
                   <button
@@ -509,7 +493,7 @@ export const CloudSyncView: React.FC = () => {
       {editing && (
         <div className="card" style={{ marginBottom: 18 }}>
           <div className="card-body stack-md">
-            <strong>{editing.id ? 'Edit Backup Folder' : 'Add Google Drive Backup Folder'}</strong>
+            <strong>{editing.id ? 'Edit Folder' : 'Add Folder'}</strong>
             <div className="grid-2">
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span>Name</span>
@@ -525,7 +509,7 @@ export const CloudSyncView: React.FC = () => {
                   <input
                     className="text-input mono"
                     value={editing.local_root}
-                    placeholder="e.g., ~/Documents/Photography/Photo Dump"
+                    placeholder="~/Pictures/Photo Dump"
                     onChange={(e) => setEditing({ ...editing, local_root: e.target.value })}
                   />
                   <button
@@ -565,21 +549,16 @@ export const CloudSyncView: React.FC = () => {
                   label="Sync Mode"
                   value={editing.direction || 'two_way_additive'}
                   options={[
-                    ['two_way_additive', 'Two-Way Sync (Best for Main PC)'],
-                    ['push_only', 'Upload Only — Computer → Drive (Best for Laptop)'],
+                    ['two_way_additive', 'Two-Way Sync'],
+                    ['push_only', 'Upload Only'],
                   ]}
                   onChange={(v) => setEditing({ ...editing, direction: v })}
                 />
               </div>
             </div>
-            <div className="muted" style={{ fontSize: 12 }}>
-              {editing.direction === 'push_only'
-                ? 'Uploads new shoots from this computer to Google Drive without downloading your full library. Safe to remove local shoots once your main PC has synced them.'
-                : 'Uploads new local shoots and downloads shoots added from other devices. Existing files are never deleted on either side.'}
-            </div>
             <div className="grid-3">
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Automatic Schedule</span>
+                <span>Schedule</span>
                 <Dropdown
                   label="Schedule"
                   value={editing.schedule_mode}
@@ -612,16 +591,16 @@ export const CloudSyncView: React.FC = () => {
                     [
                       'sync',
                       editing.direction === 'push_only'
-                        ? 'Upload new files automatically'
-                        : 'Sync both ways automatically',
+                        ? 'Upload'
+                        : 'Sync',
                     ],
-                    ['check', 'Check status only (no transfers)'],
+                    ['check', 'Check only'],
                   ]}
                   onChange={(v) => setEditing({ ...editing, schedule_action: v })}
                 />
               </div>
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Warn If Not Synced For (Days)</span>
+                <span>Warn After (Days)</span>
                 <input
                   type="text"
                   inputMode="numeric"
@@ -635,7 +614,7 @@ export const CloudSyncView: React.FC = () => {
               <div className="grid-2">
                 <div className="settings-field" style={{ marginBottom: 0 }}>
                   <span>
-                    {editing.schedule_mode === 'daily' ? 'Daily Time (24-hour, e.g. 20:00)' : 'Check Every (Hours)'}
+                    {editing.schedule_mode === 'daily' ? 'Time (24-hour)' : 'Every (Hours)'}
                   </span>
                   <input
                     className="text-input mono"
@@ -647,8 +626,7 @@ export const CloudSyncView: React.FC = () => {
               </div>
             )}
             <ToggleRow
-              label="Run automatically on schedule"
-              description="Turn off to pause automatic runs — you can still check or sync manually anytime."
+              label="Run on schedule"
               checked={editing.enabled}
               onChange={(v) => setEditing({ ...editing, enabled: v })}
             />
@@ -657,7 +635,7 @@ export const CloudSyncView: React.FC = () => {
                 Cancel
               </button>
               <button type="button" className="button button-primary" onClick={() => void handleSaveProfile()}>
-                Save Backup Folder
+                Save
               </button>
             </div>
           </div>
@@ -665,15 +643,14 @@ export const CloudSyncView: React.FC = () => {
       )}
 
       {/* Profile List & Freshness */}
-      <SectionTitle>Google Drive Backup Folders</SectionTitle>
+      <SectionTitle>Folders</SectionTitle>
       {cloudProfiles.length === 0 ? (
         <EmptyState
           icon={<CloudUpload size={28} strokeWidth={1.4} />}
-          title="No Google Drive folders linked yet"
-          description="Pick a folder on your computer (like Photo Dump) and connect it to a folder in Google Drive. Your existing Drive folders work right away."
+          title="No folders yet"
           actions={
             <button type="button" className="button button-primary" onClick={openNewProfile}>
-              <Plus size={14} /> Add Backup Folder
+              <Plus size={14} /> Add Folder
             </button>
           }
         />
@@ -690,7 +667,7 @@ export const CloudSyncView: React.FC = () => {
                   <div className="stack" style={{ gap: 4 }}>
                     <div className="row-wrap">
                       <strong style={{ fontSize: 14 }}>{p.name}</strong>
-                      {isPushOnly && <Badge tone="info">Upload Only</Badge>}
+                      {isPushOnly && <Badge>Upload Only</Badge>}
                       {!p.enabled && <Badge tone="warn">Paused</Badge>}
                       <FreshnessBadge
                         lastSyncAt={p.last_sync_at}
@@ -713,10 +690,10 @@ export const CloudSyncView: React.FC = () => {
                     {(p.pending_upload_count > 0 || p.pending_download_count > 0) && (
                       <div className="row-wrap">
                         {p.pending_upload_count > 0 && (
-                          <Badge tone="info">↑ {p.pending_upload_count} to upload</Badge>
+                          <Badge>↑ {p.pending_upload_count}</Badge>
                         )}
                         {!isPushOnly && p.pending_download_count > 0 && (
-                          <Badge tone="info">↓ {p.pending_download_count} on Drive</Badge>
+                          <Badge>↓ {p.pending_download_count}</Badge>
                         )}
                         <Badge>{formatBytes(p.pending_bytes)}</Badge>
                       </div>
@@ -730,7 +707,7 @@ export const CloudSyncView: React.FC = () => {
                       disabled={isBusy}
                       onClick={() => void handleVerify(p.id, false)}
                     >
-                      <ShieldCheck size={14} /> {busyKind === 'verify' ? 'Checking…' : 'Check Differences'}
+                      <ShieldCheck size={14} /> {busyKind === 'verify' ? 'Checking…' : 'Check'}
                     </button>
                     <button
                       type="button"
@@ -738,7 +715,7 @@ export const CloudSyncView: React.FC = () => {
                       disabled={isBusy}
                       onClick={() => void handleSync(p, true)}
                     >
-                      <CloudDownload size={14} /> Restore Missing…
+                      <CloudDownload size={14} /> Restore…
                     </button>
                     <button
                       type="button"
@@ -779,24 +756,16 @@ export const CloudSyncView: React.FC = () => {
                   <div className="card-body" style={{ borderTop: '1px solid var(--border)', background: '#1e1e1e' }}>
                     <div className="row-between" style={{ marginBottom: 10 }}>
                       <div className="row-wrap">
-                        <Badge tone="ok">
+                        <Badge>
                           <CheckCircle2 size={12} /> {report.up_to_date_count.toLocaleString()} up to date
                         </Badge>
-                        <Badge tone={listTotal(report, 'missing_on_remote') > 0 ? 'info' : 'muted'}>
-                          ↑ {listTotal(report, 'missing_on_remote')} to upload
-                        </Badge>
-                        {isPushOnly ? (
-                          <Badge>Upload Only (Drive downloads off)</Badge>
-                        ) : (
-                          <Badge tone={listTotal(report, 'missing_on_local') > 0 ? 'info' : 'muted'}>
-                            ↓ {listTotal(report, 'missing_on_local')} new on Drive
-                          </Badge>
-                        )}
+                        <Badge>↑ {listTotal(report, 'missing_on_remote')} to upload</Badge>
+                        {!isPushOnly && <Badge>↓ {listTotal(report, 'missing_on_local')} new on Drive</Badge>}
                         {listTotal(report, 'backfill_updates') > 0 && (
-                          <Badge tone="ok">{listTotal(report, 'backfill_updates')} updates</Badge>
+                          <Badge>{listTotal(report, 'backfill_updates')} updates</Badge>
                         )}
                         {listTotal(report, 'tombstoned_local') > 0 && (
-                          <Badge>{listTotal(report, 'tombstoned_local')} removed locally (can Restore)</Badge>
+                          <Badge>{listTotal(report, 'tombstoned_local')} removed here</Badge>
                         )}
                         {listTotal(report, 'conflicts') > 0 && (
                           <Badge tone="danger">{listTotal(report, 'conflicts')} conflicts</Badge>
@@ -804,7 +773,7 @@ export const CloudSyncView: React.FC = () => {
                         {listTotal(report, 'cross_path_duplicates') > 0 && (
                           <Badge tone="warn">
                             {listTotal(report, 'cross_path_duplicates')} duplicate
-                            {listTotal(report, 'cross_path_duplicates') === 1 ? '' : 's'} already on Drive (skipped)
+                            {listTotal(report, 'cross_path_duplicates') === 1 ? '' : 's'} skipped
                           </Badge>
                         )}
                         {listTotal(report, 'duplicate_remote_paths') > 0 && (
@@ -821,7 +790,7 @@ export const CloudSyncView: React.FC = () => {
                             disabled={isBusy}
                             onClick={() => void handleSync(p, false)}
                           >
-                            <CloudUpload size={13} /> {isPushOnly ? 'Upload Now' : 'Sync Differences'}
+                            <CloudUpload size={13} /> {isPushOnly ? 'Upload' : 'Sync'}
                           </button>
                         )}
                         <button
@@ -830,7 +799,7 @@ export const CloudSyncView: React.FC = () => {
                           disabled={isBusy}
                           onClick={() => void handleVerify(p.id, true)}
                         >
-                          Deep Check (Full Scan)
+                          Full Check
                         </button>
                       </div>
                     </div>
@@ -867,9 +836,7 @@ export const CloudSyncView: React.FC = () => {
                                           ? 'danger'
                                           : d.direction === 'duplicate_elsewhere'
                                             ? 'warn'
-                                            : d.direction === 'backfill_replace'
-                                              ? 'ok'
-                                              : 'info'
+                                            : 'muted'
                                       }
                                     >
                                       {cloudActionLabel(d.direction)}
