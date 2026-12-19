@@ -43,9 +43,9 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let icon_bytes = include_bytes!("../icons/128x128.png");
     let icon = Image::from_bytes(icon_bytes)?;
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut builder = TrayIconBuilder::with_id("main-tray")
-        .icon(icon)
+    // A template image on macOS (drawn to match the menu bar), a plain icon elsewhere.
+    let builder = TrayIconBuilder::with_id("main-tray")
+        .icon_templated(icon)
         .tooltip("TruongSync")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -77,11 +77,6 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 crate::tray_popover::toggle_tray_popover(tray.app_handle(), rect);
             }
         });
-
-    #[cfg(target_os = "macos")]
-    {
-        builder = builder.icon_as_template(true);
-    }
 
     builder.build(app)?;
     Ok(())
