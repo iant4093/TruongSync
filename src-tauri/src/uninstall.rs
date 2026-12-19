@@ -247,13 +247,18 @@ pub fn run(cleanup: Cleanup) {
     // handler.
     let _ = truongsync_desktop_lib::auto_launch::set_os_native_auto_launch(false);
 
-    let data_dir = truongsync_db::models::StoragePaths::default_data_dir();
-    remove_dir_keeping(&data_dir.join("logs"), &[]);
+    let layout = truongsync_db::layout::Layout::standard();
+    let old_dir = truongsync_db::layout::old_dir();
+    remove_dir_keeping(&layout.logs_dir, &[]);
+    remove_dir_keeping(&layout.cache_dir, &[]);
+    remove_dir_keeping(&old_dir.join("logs"), &[]);
 
     if cleanup.delete_data {
-        // Settings, history and cloud sign-ins (rclone.conf). Imported photos live in the
-        // import folders the user picked, never here.
-        remove_dir_keeping(&data_dir, &[]);
+        // Settings, history and cloud sign-ins (rclone.conf), in the app's folder and in the
+        // folder older versions used. Imported photos live in the import folders the user
+        // picked, never here.
+        remove_dir_keeping(&layout.home, &[]);
+        remove_dir_keeping(&old_dir, &[]);
     }
 }
 

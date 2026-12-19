@@ -2,6 +2,7 @@ mod about;
 pub mod auto_launch;
 pub mod auto_update;
 pub mod commands;
+mod data_move;
 pub mod post_update;
 pub mod power;
 mod theme;
@@ -29,13 +30,15 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         )
         .try_init();
 
-    let paths = StoragePaths::from_data_dir(StoragePaths::default_data_dir());
+    // A version before the shared folder layout left its update marker in the old folder.
+    let old_relaunch = post_update::take(&truongsync_db::layout::old_dir());
+    let paths = StoragePaths::from_data_dir(data_move::prepare());
     paths.ensure_dirs()?;
     let db = DbHandle::open(&paths.db_path)?;
 
     // Consume one-shot post-update relaunch marker so stale `--autostart` / `--import-volume` CLI
     // args replayed by macOS `open -n` or Windows NSIS `/ARGS` do not hide the window or re-scan old drives.
-    let relaunch = post_update::take(&paths.data_dir);
+    let relaunch = post_update::take(&paths.data_dir).or(old_relaunch);
     let post_update_relaunch = relaunch.is_some();
 
     let initial_vol = if post_update_relaunch {

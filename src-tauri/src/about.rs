@@ -58,11 +58,7 @@ fn open_with_system(target: &str) -> Result<(), String> {
 /// Name, version, system and the app's data folder, for Settings › About and "Copy details".
 #[tauri::command]
 pub fn about_info(app: AppHandle) -> AboutInfo {
-    let data_folder = app
-        .path()
-        .app_data_dir()
-        .map(|dir| dir.display().to_string())
-        .unwrap_or_default();
+    let data_folder = truongsync_db::layout::home_dir().display().to_string();
     AboutInfo {
         name: product_name(&app),
         version: app.package_info().version.to_string(),
@@ -71,10 +67,11 @@ pub fn about_info(app: AppHandle) -> AboutInfo {
     }
 }
 
-/// Shows the app's data folder (settings, caches and any logs) in Finder or File Explorer.
+/// Shows the app's TruongSync folder (data, cache and logs) in Finder or File Explorer.
 #[tauri::command]
 pub fn open_data_folder(app: AppHandle) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let _ = &app;
+    let dir = truongsync_db::layout::home_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     open_with_system(&dir.display().to_string())
 }
