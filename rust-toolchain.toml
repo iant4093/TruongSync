@@ -1,0 +1,5 @@
+[toolchain]
+# The Rust version CI builds, tests and lints with. Raise it on purpose (fixing any new clippy
+# lints) together with the version in .github/workflows/ci.yml.
+channel = "1.94.0"
+components = ["clippy", "rustfmt"]

@@ -5174,7 +5174,7 @@ dependencies = [
 
 [[package]]
 name = "truongsync-db"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "truongsync-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5222,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "truongsync-geo"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5245,7 +5245,7 @@ dependencies = [
 
 [[package]]
 name = "truongsync-ingest"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5269,7 +5269,7 @@ dependencies = [
 
 [[package]]
 name = "truongsync-sync"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",

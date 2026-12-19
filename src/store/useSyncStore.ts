@@ -358,7 +358,7 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       } else if (status.notes) {
         notifyInfo(status.notes);
       } else {
-        notifyInfo(`TruongSync v${get().bootstrap?.version ?? '0.1.0'} is up to date.`);
+        notifyInfo(`TruongSync v${get().bootstrap?.version ?? '1.0.0'} is up to date.`);
       }
     } catch (err) {
       notifyError(err, 'Update check failed');
