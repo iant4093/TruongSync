@@ -12,6 +12,7 @@ import { notifyError, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { AppSettings } from '../../types/api';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
+import { ThemePicker } from '../../theme/ThemePicker';
 
 const RELEASES_URL = 'https://github.com/iant4093/TruongSync/releases';
 
@@ -532,6 +533,13 @@ export const SettingsView: React.FC = () => {
               />
             </div>
           </div>
+        </div>
+      </div>
+
+      <SectionTitle>Theme</SectionTitle>
+      <div className="card">
+        <div className="card-body">
+          <ThemePicker />
         </div>
       </div>
 
