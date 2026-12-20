@@ -10,6 +10,8 @@
 //   reload the window and lose what is on screen.
 // - Ctrl+Q quits on Windows, through `quit.rs` (asks first while something is running). On Mac,
 //   Cmd+Q is the app menu's Quit item, which `quit.rs` replaces.
+// - The web view's own right-click menu (Reload, Back, Print, Inspect) is off outside text
+//   fields. `ContextMenu.tsx` shows the app's own menu instead where it is mounted.
 // - Uncaught errors and failed promises go to the error log (`error_log.rs`), at most one copy
 //   of the same message every 10 seconds.
 // Main window only (`main: true`):
@@ -158,6 +160,12 @@ export function installAppShell({ appName, main = false }: { appName: string; ma
   // In a plain browser (TruongPhoto's web page) these keys stay the browser's own.
   if (inTauri()) {
     reportUncaughtErrors();
+    // On window, bubble phase: runs after a page's own menu (ContextMenu.tsx listens on
+    // document, a list's row menu on its element), which mark the event handled.
+    window.addEventListener('contextmenu', (event) => {
+      if (event.defaultPrevented || isTyping(event.target)) return;
+      event.preventDefault();
+    });
     window.addEventListener(
       'keydown',
       (event) => {

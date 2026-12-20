@@ -1,105 +1,107 @@
+// The left sidebar every desktop app shares: the app's name and icon (a window drag area), its
+// pages, the status banner, a small status card and Settings at the bottom. `appShell.ts` reads
+// `.sidebar-nav .nav-item` for Ctrl/Cmd+1–9 and the window title, so keep those class names.
+// Apps keep it at src/components/Sidebar.tsx and pass their pages and status rows:
+//
+//   <Sidebar appName="TruongSync" active={page} onSelect={setPage}
+//     pages={[{ key: 'import', label: 'Import', icon: HardDriveDownload }]}
+//     status={{ page: 'activity', rows: [{ label: 'Queue', value: 'Idle' }] }} />
 import React from 'react';
-import {
-  Activity,
-  CloudUpload,
-  HardDrive,
-  HardDriveDownload,
-  MapPin,
-  Settings as SettingsIcon,
-} from 'lucide-react';
-import { isTauri } from '../lib/tauri';
-import { useSyncStore } from '../store/useSyncStore';
-import type { NavTab } from '../types/api';
+import { Settings as SettingsIcon } from 'lucide-react';
 import { StatusBanner } from './Feedback';
 
-const NAV_ITEMS: ReadonlyArray<
-  readonly [NavTab, string, React.ComponentType<{ size?: number; strokeWidth?: number }>]
-> = [
-  ['import', 'Import', HardDriveDownload],
-  ['geotag', 'Geotag', MapPin],
-  ['cloud', 'Cloud Sync', CloudUpload],
-  ['backup', 'Drive Backup', HardDrive],
-  ['activity', 'Activity', Activity],
-];
+type Icon = React.ComponentType<{ size?: number; strokeWidth?: number }>;
 
+export interface SidebarPage<K extends string> {
+  key: K;
+  label: string;
+  icon: Icon;
+  /** A small number beside the label (updates waiting); hidden at 0. */
+  count?: number;
+}
+
+export interface StatusRow {
+  label: string;
+  value: React.ReactNode;
+  /** Adds a dot before the value: green when fine, amber when it needs a look. */
+  dot?: 'ok' | 'warn' | 'off';
+}
+
+const inTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 
-export const Sidebar: React.FC = () => {
-  const activeNav = useSyncStore((s) => s.activeNav);
-  const setActiveNav = useSyncStore((s) => s.setActiveNav);
-  const volumes = useSyncStore((s) => s.volumes);
-  const cloudProfiles = useSyncStore((s) => s.cloudProfiles);
-  const hasActiveJob = useSyncStore((s) => s.activeProgress !== null);
-  const tools = useSyncStore((s) => s.tools);
-  const toolsReady = useSyncStore((s) => s.toolsChecked || s.tools !== null);
-
-  const sdCount = volumes.filter((v) => v.has_dcim).length;
-  const driveConnected = Boolean(tools?.rclone.available && tools?.rclone_config_exists);
-  const staleCloud = cloudProfiles.some(
-    (p) => p.last_status === 'failed' || p.last_status === 'behind' || p.last_status === 'needs_review',
+export function Sidebar<K extends string>({
+  appName,
+  pages,
+  active,
+  onSelect,
+  status,
+  settingsKey = 'settings' as K,
+}: {
+  appName: string;
+  pages: ReadonlyArray<SidebarPage<K>>;
+  active: K;
+  onSelect: (page: K) => void;
+  /** The status card above Settings; a click opens `page`. */
+  status?: { page: K; rows: StatusRow[] };
+  settingsKey?: K;
+}) {
+  const item = (key: K, label: string, Icon: Icon, count?: number) => (
+    <button
+      key={key}
+      type="button"
+      aria-current={active === key ? 'page' : undefined}
+      className={`nav-item ${active === key ? 'is-active' : ''}`}
+      onClick={() => onSelect(key)}
+    >
+      <Icon size={16} strokeWidth={1.6} />
+      <span>{label}</span>
+      {count ? <span className="nav-count">{count}</span> : null}
+    </button>
   );
 
   return (
     <aside className="app-sidebar">
-      {isTauri() && nativeMacTitlebar && <div className="sidebar-titlebar" data-tauri-drag-region />}
+      {inTauri() && nativeMacTitlebar && (
+        <div className="sidebar-titlebar" data-tauri-drag-region />
+      )}
       <div className="app-brand" data-tauri-drag-region>
         <img src="/app-icon.png" width={23} height={23} alt="" />
-        <span>TruongSync</span>
+        <span>{appName}</span>
       </div>
       <nav aria-label="Primary navigation" className="sidebar-nav">
-        {NAV_ITEMS.map(([key, label, Icon]) => (
-          <button
-            key={key}
-            type="button"
-            aria-current={activeNav === key ? 'page' : undefined}
-            className={`nav-item ${activeNav === key ? 'is-active' : ''}`}
-            onClick={() => setActiveNav(key)}
-          >
-            <Icon size={16} strokeWidth={1.6} />
-            <span>{label}</span>
-          </button>
-        ))}
+        {pages.map((p) => item(p.key, p.label, p.icon, p.count))}
 
         <div className="sidebar-spacer" />
         <StatusBanner />
 
-        <button
-          type="button"
-          className={`sidebar-resources ${activeNav === 'activity' ? 'is-active' : ''}`}
-          onClick={() => setActiveNav('activity')}
-        >
-          <div className="resource-row">
-            <span>SD Cards</span>
-            <span>{sdCount > 0 ? `${sdCount} ready` : 'None'}</span>
-          </div>
-          <div className="resource-row">
-            <span>Drive</span>
-            <span className="row" style={{ gap: 5 }}>
-              <span
-                className={`ws-dot ${driveConnected ? (staleCloud ? 'is-warn' : 'is-connected') : ''}`}
-                aria-hidden="true"
-              />
-              <span>
-                {!toolsReady ? 'Checking…' : driveConnected ? (staleCloud ? 'Pending' : 'Ready') : 'Not linked'}
-              </span>
-            </span>
-          </div>
-          <div className="resource-row">
-            <span>Queue</span>
-            <span>{hasActiveJob ? 'Running…' : 'Idle'}</span>
-          </div>
-        </button>
+        {status && (
+          <button
+            type="button"
+            className={`sidebar-resources ${active === status.page ? 'is-active' : ''}`}
+            onClick={() => onSelect(status.page)}
+          >
+            {status.rows.map((row) => (
+              <div key={row.label} className="resource-row">
+                <span>{row.label}</span>
+                {row.dot ? (
+                  <span className="row" style={{ gap: 5 }}>
+                    <span
+                      className={`ws-dot ${row.dot === 'ok' ? 'is-connected' : row.dot === 'warn' ? 'is-warn' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{row.value}</span>
+                  </span>
+                ) : (
+                  <span>{row.value}</span>
+                )}
+              </div>
+            ))}
+          </button>
+        )}
 
-        <button
-          type="button"
-          aria-current={activeNav === 'settings' ? 'page' : undefined}
-          className={`nav-item ${activeNav === 'settings' ? 'is-active' : ''}`}
-          onClick={() => setActiveNav('settings')}
-        >
-          <SettingsIcon size={16} strokeWidth={1.6} />
-          <span>Settings</span>
-        </button>
+        {item(settingsKey, 'Settings', SettingsIcon)}
       </nav>
     </aside>
   );
-};
+}

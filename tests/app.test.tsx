@@ -1,7 +1,8 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { api, formatBytes, formatDurationMs, formatRelativeAge } from '../src/lib/tauri';
-import { FreshnessBadge } from '../src/components/ui';
+import { formatBytes, formatDuration } from '../src/lib/format';
+import { api, formatRelativeAge } from '../src/lib/tauri';
+import { FreshnessBadge } from '../src/components/syncUi';
 import { QuickSetupCard } from '../src/components/QuickSetupCard';
 import { CloudSyncView } from '../src/components/views/CloudSyncView';
 import { ImportView } from '../src/components/views/ImportView';
@@ -77,7 +78,7 @@ describe('TruongSync formatting & UI components', () => {
   it('formats bytes and durations cleanly', () => {
     expect(formatBytes(512)).toBe('512 B');
     expect(formatBytes(1024 * 1024 * 15)).toBe('15.0 MB');
-    expect(formatDurationMs(65000)).toBe('1m 5s');
+    expect(formatDuration(65000)).toBe('1m 05s');
     expect(formatRelativeAge(null).label).toBe('Never synced');
   });
 
@@ -115,7 +116,12 @@ describe('TruongSync formatting & UI components', () => {
 
     const mixedTools: ToolsStatus = {
       ...bundledTools,
-      exiftool: { available: true, bundled: false, path: '/opt/homebrew/bin/exiftool', version: '13.64' },
+      exiftool: {
+        available: true,
+        bundled: false,
+        path: '/opt/homebrew/bin/exiftool',
+        version: '13.64',
+      },
     };
     act(() => {
       useSyncStore.setState({ tools: mixedTools });
@@ -325,7 +331,12 @@ describe('TruongSync formatting & UI components', () => {
 
     render(<App />);
     const card = screen.getByText('EOS_DIGITAL');
-    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 });
+    const ev = new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      clientX: 100,
+      clientY: 100,
+    });
     act(() => {
       card.dispatchEvent(ev);
     });
@@ -334,7 +345,7 @@ describe('TruongSync formatting & UI components', () => {
     expect(screen.getByRole('menuitem', { name: 'Safely Eject "EOS_DIGITAL"' })).toBeTruthy();
 
     // Clicking outside closes the custom context menu
-    fireEvent.mouseDown(document.body);
+    fireEvent.pointerDown(document.body);
     expect(screen.queryByRole('menu', { name: 'Context menu' })).toBeNull();
   });
 
@@ -376,9 +387,9 @@ describe('TruongSync formatting & UI components', () => {
 
     render(<SettingsView />);
     fireEvent.click(screen.getByRole('button', { name: 'Year / Date - Shoot' }));
-    expect((screen.getByDisplayValue('{Year}/{Date} - {ShootName}') as HTMLInputElement).value).toBe(
-      '{Year}/{Date} - {ShootName}',
-    );
+    expect(
+      (screen.getByDisplayValue('{Year}/{Date} - {ShootName}') as HTMLInputElement).value,
+    ).toBe('{Year}/{Date} - {ShootName}');
     expect(screen.getByPlaceholderText('*.lrcat, *.lrdata, *.cosessiondb')).toBeTruthy();
   });
 

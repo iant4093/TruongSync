@@ -5,15 +5,16 @@ import { useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 
-const isTauri = (): boolean =>
-  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 export type MiniTone = 'ok' | 'warn' | 'danger' | 'info' | 'muted';
 
 /** Hides the mini view (Escape, or after a button opened the main window). */
 export function hideMiniView(): void {
   if (!isTauri()) return;
-  void getCurrentWebviewWindow().hide().catch(() => {});
+  void getCurrentWebviewWindow()
+    .hide()
+    .catch(() => {});
 }
 
 /**
@@ -72,7 +73,16 @@ interface MiniViewProps {
   error?: string | null;
 }
 
-export function MiniView({ name, icon, status, children, actions, onOpen, onQuit, error }: MiniViewProps) {
+export function MiniView({
+  name,
+  icon,
+  status,
+  children,
+  actions,
+  onOpen,
+  onQuit,
+  error,
+}: MiniViewProps) {
   return (
     <div className="app-window-frame mini-view">
       <div className="mini-view-header">
@@ -101,10 +111,10 @@ export function MiniView({ name, icon, status, children, actions, onOpen, onQuit
                 void Promise.resolve(onOpen()).then(hideMiniView, () => {});
               }}
             >
-              Open {name}
+              <span>Open {name}</span>
             </button>
             <button type="button" className="button" onClick={() => void onQuit()}>
-              Quit
+              <span>Quit</span>
             </button>
           </div>
         </div>
@@ -123,7 +133,7 @@ export function MiniRow({ label, children }: { label: string; children: ReactNod
   );
 }
 
-/** A row of equal-width buttons inside `actions`. */
+/** A row of fixed-size buttons inside `actions`. Put each label in a `<span>` so a long one is cut short. */
 export function MiniActions({ children }: { children: ReactNode }) {
   return <div className="mini-view-actions-row">{children}</div>;
 }

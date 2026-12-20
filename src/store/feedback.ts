@@ -1,5 +1,5 @@
 // One place for "something happened" feedback: toasts / sidebar status banner (optional Undo)
-// and a promise-based confirm dialog. Shared with the other desktop apps (TruongTemplate).
+// and a promise-based confirm dialog. Apps keep this at src/store/feedback.ts.
 import { create } from 'zustand';
 
 export type ToastTone = 'info' | 'success' | 'error';

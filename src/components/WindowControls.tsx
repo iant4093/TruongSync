@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { isTauri } from '../lib/tauri';
+
+const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 export const isWindowsPlatform = (): boolean =>
   typeof navigator !== 'undefined' && /Win/.test(navigator.platform);
@@ -72,7 +73,9 @@ export function ensureWindowStateWatcher(): void {
   initialized = true;
   syncWindowState();
   try {
-    void getCurrentWindow().onResized(syncWindowState).catch(() => {});
+    void getCurrentWindow()
+      .onResized(syncWindowState)
+      .catch(() => {});
   } catch {
     // ignore
   }
@@ -80,7 +83,7 @@ export function ensureWindowStateWatcher(): void {
 
 /**
  * Custom Windows 11 caption buttons for frameless Tauri windows.
- * Close hides to the system tray by default (change `w.hide()` to `w.close()` if trayless).
+ * Close asks the window to close; `main_window.rs` catches that, saves the size and position, and hides to the tray.
  */
 export const WindowsCaptionButtons: React.FC = () => {
   const [maximized, setMaximized] = useState(sharedMaximized);
@@ -121,7 +124,7 @@ export const WindowsCaptionButtons: React.FC = () => {
         className="caption-button caption-close"
         aria-label="Close window"
         title="Close"
-        onClick={run((w) => w.hide())}
+        onClick={run((w) => w.close())}
       >
         <Glyph kind="close" />
       </button>

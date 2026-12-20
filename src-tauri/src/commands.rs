@@ -36,8 +36,8 @@ use truongsync_sync::external::{
     ExternalVerifyReport,
 };
 
+use crate::main_window::show as show_main_window;
 use crate::power::{is_on_battery, SleepGuard};
-use crate::tray::show_main_window;
 
 static CANCEL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -198,6 +198,8 @@ impl Drop for CancelRegistration {
 pub struct AppState {
     pub db: DbHandle,
     pub paths: StoragePaths,
+    /// The TruongSync folder (`data_home.rs`), where the update relaunch marker goes.
+    home_root: PathBuf,
     pub initial_import_volume: Mutex<Option<String>>,
     bootstrapped: AtomicBool,
     shutting_down: AtomicBool,
@@ -213,10 +215,16 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: DbHandle, paths: StoragePaths, initial_import_volume: Option<String>) -> Self {
+    pub fn new(
+        db: DbHandle,
+        paths: StoragePaths,
+        home_root: PathBuf,
+        initial_import_volume: Option<String>,
+    ) -> Self {
         Self {
             db,
             paths,
+            home_root,
             initial_import_volume: Mutex::new(initial_import_volume),
             bootstrapped: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -323,20 +331,6 @@ impl AppState {
 
     pub fn is_updating(&self) -> bool {
         self.update_running.load(Ordering::SeqCst)
-    }
-
-    pub fn try_lock_update(&self) -> Option<FlagLockGuard> {
-        if self
-            .update_running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            Some(FlagLockGuard {
-                flag: Arc::clone(&self.update_running),
-            })
-        } else {
-            None
-        }
     }
 
     /// What an automatic update must not cut short, in plain words, or `None` when idle.
@@ -2751,239 +2745,42 @@ pub fn quit_now(app: &AppHandle) {
     });
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct UpdateFeedStatus {
-    pub available: bool,
-    pub version: Option<String>,
-    pub notes: Option<String>,
-}
-
-/// Checks the configured GitHub Releases Tauri updater feed and returns update availability metadata.
-#[tauri::command]
-pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, String> {
-    use tauri_plugin_updater::UpdaterExt;
-
-    let updater = match app.updater() {
-        Ok(updater) => updater,
-        Err(err) => {
-            tracing::debug!("updater unavailable: {err}");
-            return Ok(UpdateFeedStatus {
-                available: false,
-                version: None,
-                notes: Some(format!("Updater unavailable: {err}")),
-            });
-        }
-    };
-
-    match updater.check().await {
-        Ok(Some(update)) => Ok(UpdateFeedStatus {
-            available: true,
-            version: Some(update.version),
-            notes: update.body,
-        }),
-        Ok(None) => Ok(UpdateFeedStatus {
-            available: false,
-            version: None,
-            notes: None,
-        }),
-        Err(err) => {
-            tracing::debug!("update feed check failed: {err}");
-            Ok(UpdateFeedStatus {
-                available: false,
-                version: None,
-                notes: Some(format!("Update feed unavailable: {err}")),
-            })
-        }
-    }
-}
-
-/// Downloads and installs a signed desktop update while guarding against concurrent installs,
-/// cancelling active background jobs cleanly, and marking a clean post-update relaunch.
+/// Settings' Install button. The automatic updater calls `install_update` with `auto` true.
 #[tauri::command]
 pub async fn install_native_update(app: AppHandle) -> Result<(), String> {
     install_update(app, false).await
 }
 
-/// The install behind the Settings button (`auto` false) and automatic updates (`auto` true).
-/// An automatic update checks that it can finish on its own before downloading, checks again
-/// that no job started meanwhile before stopping anything, and reopens the app as it was.
+/// Installs through the template's `updater.rs`, after checking that no import, sync or backup
+/// would be cut short.
 pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), String> {
-    use tauri_plugin_updater::UpdaterExt;
-
-    let state = app.state::<AppState>();
-    let Some(_update_guard) = state.try_lock_update() else {
-        return Err("An update installation is already in progress.".into());
-    };
-    if auto {
-        crate::auto_update::can_install_unattended(&app)?;
+    let busy = app
+        .try_state::<AppState>()
+        .and_then(|state| state.busy_reason());
+    if let Some(reason) = busy {
+        return Err(if auto {
+            format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX)
+        } else {
+            format!("{reason}. Try again when it's done.")
+        });
     }
-
-    let exit_handle = app.clone();
-    let updater = app
-        .updater_builder()
-        .on_before_exit(move || {
-            if let Some(st) = exit_handle.try_state::<AppState>() {
-                st.begin_shutdown();
-                st.cancel_all_and_wait(std::time::Duration::from_secs(3));
-            }
-            exit_handle.cleanup_before_exit();
-        })
-        .build()
-        .map_err(|e| format!("Updater unavailable: {e}"))?;
-
-    let Some(update) = updater
-        .check()
-        .await
-        .map_err(|e| format!("Failed to check for updates: {e}"))?
-    else {
-        return Err("No update available.".to_string());
-    };
-
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let last_emitted = Arc::new(AtomicU64::new(0));
-    let progress_app = app.clone();
-    let finish_app = app.clone();
-    let dl_counter = Arc::clone(&downloaded);
-    let emit_counter = Arc::clone(&last_emitted);
-
-    let bytes = match update
-        .download(
-            move |chunk_len, content_length| {
-                let total_dl =
-                    dl_counter.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
-                let prev = emit_counter.load(Ordering::Relaxed);
-                let should_emit = total_dl.saturating_sub(prev) >= 256 * 1024
-                    || content_length.is_some_and(|total| total_dl >= total);
-                if should_emit {
-                    emit_counter.store(total_dl, Ordering::Relaxed);
-                    let _ = progress_app.emit(
-                        "desktop-update-progress",
-                        serde_json::json!({
-                            "downloaded": total_dl,
-                            "total": content_length,
-                            "finished": false,
-                        }),
-                    );
-                }
-            },
-            move || {
-                let _ = finish_app.emit(
-                    "desktop-update-progress",
-                    serde_json::json!({
-                        "downloaded": downloaded.load(Ordering::Relaxed),
-                        "total": serde_json::Value::Null,
-                        "finished": true,
-                    }),
-                );
-            },
-        )
-        .await
-    {
-        Ok(b) => b,
-        Err(e) => return Err(format!("Failed to download update: {e}")),
-    };
-
-    let hidden = if auto {
-        // A job may have started during the download.
-        let blocker = match app.try_state::<std::sync::Arc<crate::auto_update::AutoUpdater>>() {
-            Some(au) => au.blocker(&app).await,
-            None => None,
-        };
-        if let Some(reason) = blocker {
-            return Err(format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX));
-        }
-        Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
-    } else {
-        None
-    };
-    // Written only once the download is done, so quitting mid-download leaves no marker. The
-    // copy that starts after the install opens the way this update asks.
-    crate::post_update::mark(&state.paths.data_dir, hidden);
-
-    // Quiesce new background launches & stop active sidecar jobs (rclone / exiftool) BEFORE
-    // replacing the app bundle on disk so macOS bundle swaps never race running sidecars.
-    // The RAII guard automatically clears quiescing if `update.install(bytes)` returns `Err`.
-    let _quiesce_guard = state.enter_quiesce_guard();
-    let cancel_app = app.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Some(st) = cancel_app.try_state::<AppState>() {
-            st.cancel_all_and_wait(std::time::Duration::from_secs(3));
-        }
-    })
-    .await;
-
-    if let Err(e) = update.install(bytes) {
-        crate::post_update::clear(&state.paths.data_dir);
-        return Err(format!("Failed to install update: {e}"));
-    }
-
-    state.begin_shutdown();
-    relaunch_after_update(&app, auto);
+    crate::updater::install_update::<AppState>(app, auto).await
 }
 
-/// Restarts the app after installing an update without spawning a duplicate macOS Dock icon.
-///
-/// Tauri's built-in `app.restart()` runs `/usr/bin/open -n <bundle>` *before* the old process
-/// exits, causing macOS Dock to create a second tile while the pinned tile is still held by the
-/// exiting PID. On macOS we wait for this PID to exit first, refresh LaunchServices, and open
-/// the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
-/// `background` keeps the new copy from coming to the front (an automatic update).
-fn relaunch_after_update(app: &AppHandle, background: bool) -> ! {
-    #[cfg(not(target_os = "macos"))]
-    let _ = background;
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(exe) = tauri::process::current_binary(&app.env()) {
-            if let Some(bundle_root) = macos_app_bundle_root(&exe) {
-                use std::os::unix::process::CommandExt;
-                use std::process::{Command, Stdio};
-
-                let pid = std::process::id().to_string();
-                let script = "pid=\"$1\"; app=\"$2\"; i=0; \
-                              while [ \"$i\" -lt 200 ] && kill -0 \"$pid\" 2>/dev/null; do \
-                                sleep 0.05; i=$((i + 1)); \
-                              done; \
-                              /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              if [ \"$3\" = 1 ]; then /usr/bin/open -g \"$app\"; else /usr/bin/open \"$app\"; fi";
-                let spawned = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(script)
-                    .arg("--")
-                    .arg(&pid)
-                    .arg(&bundle_root)
-                    .arg(if background { "1" } else { "0" })
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .process_group(0)
-                    .spawn();
-                if spawned.is_ok() {
-                    app.cleanup_before_exit();
-                    std::process::exit(0);
-                }
-            }
-        }
+impl crate::updater::UpdaterAppState for AppState {
+    fn try_lock_update(&self) -> Option<crate::updater::UpdateLockGuard> {
+        crate::updater::UpdateLockGuard::try_acquire(&self.update_running)
     }
-
-    app.restart();
-}
-
-#[cfg(target_os = "macos")]
-fn macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
-    use std::ffi::OsStr;
-    use std::path::Component;
-
-    let macos_dir = exe.parent()?;
-    if macos_dir.components().next_back() != Some(Component::Normal(OsStr::new("MacOS"))) {
-        return None;
+    fn enter_update_quiesce(&self) -> crate::updater::UpdateLockGuard {
+        crate::updater::UpdateLockGuard::set_scoped(&self.update_quiescing)
     }
-    let contents_dir = macos_dir.parent()?;
-    if contents_dir.components().next_back() != Some(Component::Normal(OsStr::new("Contents"))) {
-        return None;
+    fn begin_shutdown(&self) {
+        AppState::begin_shutdown(self);
     }
-    let bundle_root = contents_dir.parent()?;
-    if bundle_root.extension() != Some(OsStr::new("app")) {
-        return None;
+    fn cancel_all_and_wait(&self, timeout: std::time::Duration) {
+        AppState::cancel_all_and_wait(self, timeout);
     }
-    Some(bundle_root.to_path_buf())
+    fn data_dir(&self) -> &Path {
+        &self.home_root
+    }
 }

@@ -19,16 +19,23 @@ export const AboutCard: React.FC<{
   onError?: (err: unknown, title: string) => void;
 }> = ({ onError }) => {
   const [info, setInfo] = useState<AboutInfo | null>(null);
+  const [errors, setErrors] = useState<string[]>([]);
   const [copied, flashCopied] = useDoneFlash();
+  const loadErrors = () =>
+    void invoke<string[]>('recent_errors', { limit: 20 })
+      .then(setErrors)
+      .catch(() => {});
   useEffect(() => {
     if (!('__TAURI_INTERNALS__' in window)) return;
     void invoke<AboutInfo>('about_info')
       .then(setInfo)
       .catch(() => {});
+    loadErrors();
   }, []);
   if (!info) return null;
+  // The errors are read before the click: the Mac web view refuses a copy that waits on anything
+  // after the click, so the button reads them again when the pointer or focus reaches it.
   const copyDetails = async () => {
-    const errors = await invoke<string[]>('recent_errors', { limit: 20 }).catch(() => []);
     const details = [
       `${info.name} v${info.version}`,
       info.system,
@@ -74,7 +81,13 @@ export const AboutCard: React.FC<{
             >
               <FolderOpen size={14} /> Open data folder
             </button>
-            <button type="button" className="button" onClick={() => void copyDetails()}>
+            <button
+              type="button"
+              className="button"
+              onPointerEnter={loadErrors}
+              onFocus={loadErrors}
+              onClick={() => void copyDetails()}
+            >
               {copied ? <Check size={14} className="is-done" /> : <Copy size={14} />}{' '}
               {copied ? 'Copied' : 'Copy details'}
             </button>

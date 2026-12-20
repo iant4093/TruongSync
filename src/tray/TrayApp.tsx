@@ -62,27 +62,24 @@ export const TrayApp: React.FC = () => {
   }, []);
 
   // Live updates only while the mini view is on screen.
-  useMiniViewVisibility(
-    () => {
-      void refresh();
-      if (!isTauri() || visible.current) return;
-      visible.current = true;
-      const pending = [
-        listen('jobs-updated', () => void refresh()),
-        listen('profiles-updated', () => void refresh()),
-        listen<DetectedVolume[]>('volumes-changed', (ev) =>
-          setCards(ev.payload.filter((v) => v.is_removable && v.has_dcim)),
-        ),
-        listen<JobProgressEvent>('job-progress', (ev) => setProgress(ev.payload)),
-      ];
-      void Promise.all(pending).then((fns) => {
-        // Hidden again before the listeners were ready: drop them.
-        if (visible.current) unlistens.current.push(...fns);
-        else for (const fn of fns) fn();
-      });
-    },
-    stopListening,
-  );
+  useMiniViewVisibility(() => {
+    void refresh();
+    if (!isTauri() || visible.current) return;
+    visible.current = true;
+    const pending = [
+      listen('jobs-updated', () => void refresh()),
+      listen('profiles-updated', () => void refresh()),
+      listen<DetectedVolume[]>('volumes-changed', (ev) =>
+        setCards(ev.payload.filter((v) => v.is_removable && v.has_dcim)),
+      ),
+      listen<JobProgressEvent>('job-progress', (ev) => setProgress(ev.payload)),
+    ];
+    void Promise.all(pending).then((fns) => {
+      // Hidden again before the listeners were ready: drop them.
+      if (visible.current) unlistens.current.push(...fns);
+      else for (const fn of fns) fn();
+    });
+  }, stopListening);
 
   const running = jobs.find((j) => j.status === 'running') ?? null;
   const lastFinished = jobs.find((j) => j.status !== 'running') ?? null;

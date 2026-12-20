@@ -31,7 +31,8 @@ class MapErrorBoundary extends React.Component<
       return (
         <div className="card">
           <div className="card-body muted">
-            Map preview could not be loaded — matched photo coordinates are listed below and ready to write.
+            Map preview could not be loaded — matched photo coordinates are listed below and ready
+            to write.
           </div>
         </div>
       );
@@ -85,8 +86,7 @@ export const GeotagView: React.FC = () => {
     clockParsed <= 86400;
   const clockOffsetSecs = clockOffsetValid ? clockParsed : 0;
   const maxGapParsed = Number(maxGapText.trim());
-  const maxGapValid =
-    Number.isInteger(maxGapParsed) && maxGapParsed >= 1 && maxGapParsed <= 1440;
+  const maxGapValid = Number.isInteger(maxGapParsed) && maxGapParsed >= 1 && maxGapParsed <= 1440;
   const maxGapMins = maxGapValid ? maxGapParsed : 15;
 
   const [plan, setPlan] = useState<GeotagPlan | null>(null);
@@ -177,7 +177,9 @@ export const GeotagView: React.FC = () => {
   const handleWrite = async () => {
     if (loading || writing || !plan || plan.matched_count === 0) return;
     if (isPlanStale) {
-      notifyError('Geotag settings changed since the last preview. Run Match & Preview again before writing.');
+      notifyError(
+        'Geotag settings changed since the last preview. Run Match & Preview again before writing.',
+      );
       return;
     }
     const ok = await confirmAction(
@@ -200,9 +202,7 @@ export const GeotagView: React.FC = () => {
         setPreviewSignature(null);
       }
       if (res.cancelled) {
-        notifyInfo(
-          `Geotagging cancelled after tagging ${res.tagged_count} photo(s).`,
-        );
+        notifyInfo(`Geotagging cancelled after tagging ${res.tagged_count} photo(s).`);
       } else if (res.failed_count > 0) {
         notifyError(
           `Geotagging finished with ${res.failed_count} failure(s) (${res.tagged_count} photo(s) tagged).`,
@@ -229,9 +229,7 @@ export const GeotagView: React.FC = () => {
 
   return (
     <div className="view-content">
-      <ViewHeader
-        title="GPS Tagging"
-      />
+      <ViewHeader title="GPS Tagging" />
 
       {toolsReady && !tools?.exiftool.available && (
         <div className="error-banner">
@@ -283,7 +281,10 @@ export const GeotagView: React.FC = () => {
                     }
                   }}
                 >
-                  <MapPin size={14} /> {gpxFiles.length > 0 ? `${gpxFiles.length} track${gpxFiles.length === 1 ? '' : 's'}` : 'Choose…'}
+                  <MapPin size={14} />{' '}
+                  {gpxFiles.length > 0
+                    ? `${gpxFiles.length} track${gpxFiles.length === 1 ? '' : 's'}`
+                    : 'Choose…'}
                 </button>
                 {gpxFiles.length > 0 && (
                   <button
@@ -332,7 +333,13 @@ export const GeotagView: React.FC = () => {
                   <button
                     type="button"
                     aria-label={`Remove ${f.split(/[\\/]/).pop()}`}
-                    style={{ background: 'none', border: 0, color: 'inherit', padding: 0, marginLeft: 4 }}
+                    style={{
+                      background: 'none',
+                      border: 0,
+                      color: 'inherit',
+                      padding: 0,
+                      marginLeft: 4,
+                    }}
                     onClick={() => setGpxFiles((prev) => prev.filter((x) => x !== f))}
                   >
                     ×

@@ -12,8 +12,6 @@ import type {
   JobRecord,
   NavTab,
   ToolsStatus,
-  UpdateDownloadProgress,
-  UpdateFeedStatus,
 } from '../types/api';
 import { notifyError, notifyInfo, notifySuccess } from './feedback';
 
@@ -33,10 +31,6 @@ interface SyncStore {
   activeProgress: JobProgressEvent | null;
   pendingAutoImportPath: string | null;
   inspectorJobId: string | null;
-  checkingUpdates: boolean;
-  updateStatus: UpdateFeedStatus | null;
-  installingUpdate: boolean;
-  updateProgress: UpdateDownloadProgress | null;
 
   setActiveNav: (tab: NavTab) => void;
   setActiveProgress: (p: JobProgressEvent | null) => void;
@@ -49,8 +43,6 @@ interface SyncStore {
   refreshJobs: () => Promise<void>;
   refreshTools: () => Promise<void>;
   refreshSettings: () => Promise<void>;
-  checkForUpdates: () => Promise<void>;
-  installUpdate: () => Promise<void>;
 }
 
 let listenersAttached = false;
@@ -82,10 +74,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
   activeProgress: null,
   pendingAutoImportPath: null,
   inspectorJobId: null,
-  checkingUpdates: false,
-  updateStatus: null,
-  installingUpdate: false,
-  updateProgress: null,
 
   setActiveNav: (tab) =>
     set((state) => ({
@@ -139,7 +127,9 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
             set({ pendingAutoImportPath: ev.payload });
           }),
           listen<{ profile_name: string; volume_label: string }>('backup-drive-connected', (ev) => {
-            notifyInfo(`Backup drive connected: ${ev.payload.volume_label} (${ev.payload.profile_name})`);
+            notifyInfo(
+              `Backup drive connected: ${ev.payload.volume_label} (${ev.payload.profile_name})`,
+            );
           }),
           listen<{
             files_transferred: number;
@@ -177,9 +167,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
                 ? { bootstrap: { ...state.bootstrap, on_battery: ev.payload } }
                 : state,
             );
-          }),
-          listen<UpdateDownloadProgress>('desktop-update-progress', (ev) => {
-            set({ updateProgress: ev.payload });
           }),
         ]).catch(() => {});
       }
@@ -293,9 +280,7 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       const jobs = await api.listJobs(100);
       if (seq === jobsSeq) {
         set((state) => {
-          const finishedIds = new Set(
-            jobs.filter((j) => j.status !== 'running').map((j) => j.id),
-          );
+          const finishedIds = new Set(jobs.filter((j) => j.status !== 'running').map((j) => j.id));
           let pruned = false;
           const nextActive = { ...state.activeJobs };
           for (const id of Object.keys(nextActive)) {
@@ -340,45 +325,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
       }
     } catch {
       // ignore
-    }
-  },
-
-  checkForUpdates: async () => {
-    if (!isTauri()) {
-      notifyInfo('Updates are checked inside the TruongSync desktop app.');
-      return;
-    }
-    if (get().checkingUpdates || get().installingUpdate) return;
-    set({ checkingUpdates: true });
-    try {
-      const status = await api.checkUpdateFeed();
-      set({ updateStatus: status });
-      if (status.available && status.version) {
-        notifySuccess(`Signed update v${status.version} is ready to install.`);
-      } else if (status.notes) {
-        notifyInfo(status.notes);
-      } else {
-        notifyInfo(`TruongSync v${get().bootstrap?.version ?? '1.0.0'} is up to date.`);
-      }
-    } catch (err) {
-      notifyError(err, 'Update check failed');
-    } finally {
-      set({ checkingUpdates: false });
-    }
-  },
-
-  installUpdate: async () => {
-    const st = get();
-    if (!st.updateStatus?.available || st.installingUpdate) return;
-    set({
-      installingUpdate: true,
-      updateProgress: { downloaded: 0, total: null, finished: false },
-    });
-    try {
-      await api.installNativeUpdate();
-    } catch (err) {
-      notifyError(err, 'Could not install update');
-      set({ installingUpdate: false, updateProgress: null });
     }
   },
 }));

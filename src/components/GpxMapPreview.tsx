@@ -219,7 +219,9 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
         {plan.out_of_range_count > 0 && (
           <>
             <span>·</span>
-            <span style={{ color: 'var(--warn-text)' }}>{plan.out_of_range_count} out of range</span>
+            <span style={{ color: 'var(--warn-text)' }}>
+              {plan.out_of_range_count} out of range
+            </span>
           </>
         )}
         {plan.skipped_video_count > 0 && (
@@ -240,7 +242,8 @@ export const GpxMapPreview: React.FC<{ plan: GeotagPlan }> = ({ plan }) => {
           className="map-canvas muted"
           style={{ display: 'grid', placeItems: 'center', fontSize: 12, padding: 16 }}
         >
-          Map preview unavailable (WebGL disabled on this device) — matched coordinates are listed below.
+          Map preview unavailable (WebGL disabled on this device) — matched coordinates are listed
+          below.
         </div>
       ) : (
         <div ref={containerRef} className="map-canvas" />

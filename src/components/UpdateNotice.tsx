@@ -9,7 +9,10 @@ export const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
  * once one is found (checking then stops). `check` resolves to that version or null. Failures stay
  * quiet: the Settings check is where errors are shown. Installing stays the user's choice.
  */
-export function useAutoUpdateCheck(check: () => Promise<string | null>, enabled = true): string | null {
+export function useAutoUpdateCheck(
+  check: () => Promise<string | null>,
+  enabled = true,
+): string | null {
   const [version, setVersion] = useState<string | null>(null);
   useEffect(() => {
     if (!enabled) return;

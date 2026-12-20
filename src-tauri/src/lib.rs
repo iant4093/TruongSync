@@ -1,33 +1,41 @@
+// Shared from TruongTemplate (desktop-shell/, updater/tauri/). Each app uses only some of
+// their helpers, so unused ones are allowed.
+#[allow(dead_code)]
 mod about;
-pub mod auto_launch;
+#[allow(dead_code)]
 pub mod auto_update;
-pub mod commands;
+#[cfg(test)]
+mod command_check;
+#[allow(dead_code)]
 pub mod data_home;
-pub mod data_move;
+#[allow(dead_code)]
 mod error_log;
-pub mod post_update;
-pub mod power;
+#[allow(dead_code)]
+mod main_window;
+#[allow(dead_code)]
 mod quit;
+#[allow(dead_code)]
 mod settings_file;
-pub mod tray;
+#[allow(dead_code)]
+mod tray;
+#[allow(dead_code)]
 mod tray_popover;
+#[allow(dead_code)]
+mod updater;
+
+pub mod auto_launch;
+pub mod commands;
+pub mod data_move;
+pub mod power;
 pub mod watcher;
 
 use tauri::{Emitter, Manager};
 use truongsync_db::models::StoragePaths;
 use truongsync_db::DbHandle;
 
-const AUTOSTART_ARG: &str = "--autostart";
-
-/// What the main window keeps between launches: size, position and maximized.
-pub(crate) const WINDOW_STATE: tauri_plugin_window_state::StateFlags =
-    tauri_plugin_window_state::StateFlags::SIZE
-        .union(tauri_plugin_window_state::StateFlags::POSITION)
-        .union(tauri_plugin_window_state::StateFlags::MAXIMIZED);
-
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    // A version before the shared folder layout left its update marker in the old folder.
-    let old_relaunch = post_update::take(&data_move::old_dir());
+    // Versions before 1.0.148 left the update relaunch marker in the old folder.
+    let old_relaunch = updater::take_post_update_marker(&data_move::old_dir());
     // Before the database opens and before any rclone starts.
     let placement = data_move::prepare();
     let home = placement.home.clone();
@@ -63,7 +71,10 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // Consume one-shot post-update relaunch marker so stale `--autostart` / `--import-volume` CLI
     // args replayed by macOS `open -n` or Windows NSIS `/ARGS` do not hide the window or re-scan old drives.
-    let relaunch = post_update::take(&paths.data_dir).or(old_relaunch);
+    // Now in the TruongSync folder; 1.0.148 wrote it in data/.
+    let relaunch = updater::take_post_update_marker(&home.root)
+        .or_else(|| updater::take_post_update_marker(&paths.data_dir))
+        .or(old_relaunch);
     let post_update_relaunch = relaunch.is_some();
 
     let initial_vol = if post_update_relaunch {
@@ -76,7 +87,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .filter(|v| !v.is_empty())
     };
 
-    let state = commands::AppState::new(db, paths, initial_vol);
+    let state = commands::AppState::new(db, paths, home.root.clone(), initial_vol);
     app.manage(state);
 
     app.manage(std::sync::Arc::new(
@@ -104,69 +115,38 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         auto_update::installer(|app| commands::install_update(app, true)),
     );
 
-    // After an update the user started, the window opens even if the old copy was started at
-    // login; after an automatic one it comes back as it was.
-    let autostart_launch = match relaunch {
-        Some(post_update::Relaunch::Hidden) => true,
-        Some(_) => false,
-        None => std::env::args().any(|arg| arg == AUTOSTART_ARG),
-    };
-    let main_url = tauri::WebviewUrl::App("index.html".into());
+    let window = main_window::build(
+        app.handle(),
+        &main_window::Spec {
+            title: "TruongSync",
+            size: (1220.0, 800.0),
+            min_size: (940.0, 620.0),
+        },
+    )?;
+    main_window::open_on_start(&window, relaunch);
 
-    let builder = tauri::WebviewWindowBuilder::new(app, "main", main_url)
-        .title("TruongSync")
-        .visible(false)
-        .inner_size(1220.0, 800.0)
-        .min_inner_size(940.0, 620.0)
-        .decorations(!cfg!(target_os = "windows"))
-        .transparent(cfg!(target_os = "windows"))
-        .shadow(true)
-        .center()
-        .theme(Some(tauri::Theme::Dark));
-
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .background_color(tauri::window::Color(0x20, 0x20, 0x20, 0xFF))
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(20.0, 22.0));
-
-    let window = builder.build()?;
-    let main_win = window.clone();
-    window.on_window_event(move |event| {
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            // Save now as well: an update or a shutdown can end the app without an exit event.
-            if !main_win.is_fullscreen().unwrap_or(false) {
-                let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
-                    main_win.app_handle(),
-                    WINDOW_STATE,
-                );
+    tray::setup(
+        app.handle(),
+        &[
+            tray::Item::new("import", "Import SD Card…"),
+            tray::Item::new("sync_cloud", "Sync Google Drive Now"),
+        ],
+        |app, id| match id {
+            "import" => {
+                main_window::show(app);
+                let _ = app.emit("navigate-tab", "import");
             }
-            #[cfg(target_os = "macos")]
-            if main_win.is_fullscreen().unwrap_or(false) {
-                let _ = main_win.set_fullscreen(false);
-                // Wait briefly for macOS fullscreen Space exit transition before hiding window
-                let win_later = main_win.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(650));
-                    let _ = win_later.hide();
+            "sync_cloud" => {
+                main_window::show(app);
+                let _ = app.emit("navigate-tab", "cloud");
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    watcher::trigger_all_enabled_cloud_syncs(app).await;
                 });
-                return;
             }
-            let _ = main_win.hide();
-        }
-    });
-
-    if autostart_launch {
-        let _ = window.hide();
-    } else if relaunch == Some(post_update::Relaunch::Background) {
-        let _ = window.show();
-    } else {
-        tray::show_main_window(app.handle());
-    }
-
-    tray::setup_system_tray(app.handle())?;
+            _ => {}
+        },
+    )?;
     watcher::start_volume_watcher(app.handle().clone());
     watcher::start_background_scheduler(app.handle().clone());
 
@@ -185,41 +165,27 @@ pub fn run() {
         return;
     }
 
-    let context = tauri::generate_context!();
-
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if let Some(pos) = args.iter().position(|a| a == "--import-volume") {
-                if let Some(vol_raw) = args.get(pos + 1) {
-                    let vol = auto_launch::normalize_import_volume_arg(vol_raw);
-                    if !vol.is_empty() {
-                        if let Some(st) = app.try_state::<commands::AppState>() {
-                            st.set_initial_import_volume_if_unbootstrapped(vol.clone());
-                        }
-                        tray::show_main_window(app);
-                        let _ = app.emit("navigate-tab", "import");
-                        let _ = app.emit("auto-import-volume-path", vol);
-                        return;
+    // A second launch: a card handed over by the Mac LaunchAgent or Windows AutoPlay opens
+    // Import on it; anything else just shows the window.
+    let builder = main_window::with_standard_plugins(tauri::Builder::default(), |app, args| {
+        if let Some(pos) = args.iter().position(|a| a == "--import-volume") {
+            if let Some(vol_raw) = args.get(pos + 1) {
+                let vol = auto_launch::normalize_import_volume_arg(vol_raw);
+                if !vol.is_empty() {
+                    if let Some(st) = app.try_state::<commands::AppState>() {
+                        st.set_initial_import_volume_if_unbootstrapped(vol.clone());
                     }
+                    main_window::show(app);
+                    let _ = app.emit("navigate-tab", "import");
+                    let _ = app.emit("auto-import-volume-path", vol);
+                    return;
                 }
             }
-            if !args.iter().any(|a| a == AUTOSTART_ARG) {
-                tray::show_main_window(app);
-            }
-        }))
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![AUTOSTART_ARG]),
-        ))
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(WINDOW_STATE)
-                .with_filter(|label| label == "main")
-                .build(),
-        )
+        }
+        main_window::show(app);
+    });
+
+    let app = builder
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
             settings_file::settings_all,
@@ -273,26 +239,17 @@ pub fn run() {
             commands::quit_app_cmd,
             commands::open_main_tab,
             commands::sync_all_cloud_now,
-            commands::check_update_feed,
+            updater::check_update_feed,
             commands::install_native_update,
             auto_update::get_auto_update,
             auto_update::set_auto_update,
             auto_update::set_auto_update_busy,
         ])
-        .build(context)
+        .build(tauri::generate_context!())
         .expect("error while building TruongSync");
 
     app.run(|app_handle, event| {
-        #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen {
-            has_visible_windows,
-            ..
-        } = &event
-        {
-            if !has_visible_windows {
-                tray::show_main_window(app_handle);
-            }
-        }
+        main_window::on_run_event(app_handle, &event);
         if let tauri::RunEvent::Exit = &event {
             if let Some(state) = app_handle.try_state::<commands::AppState>() {
                 state.begin_shutdown();
@@ -300,4 +257,19 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_command_is_registered_listed_and_allowed() {
+        crate::command_check::check(
+            include_str!("lib.rs"),
+            include_str!("../build.rs"),
+            &[
+                include_str!("../capabilities/main.json"),
+                include_str!("../capabilities/tray.json"),
+            ],
+        );
+    }
 }

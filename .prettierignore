@@ -1,0 +1,11 @@
+dist
+.github
+src-tauri
+target
+crates
+node_modules
+package-lock.json
+*.md
+# The shared styles keep one rule per line on purpose.
+*.css
+*.html

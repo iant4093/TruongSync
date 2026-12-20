@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Activity, RefreshCw, X } from 'lucide-react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
-import { api, formatBytes, formatRelativeAge } from '../../lib/tauri';
+import { formatBytes, formatDateTime } from '../../lib/format';
+import { api, formatRelativeAge } from '../../lib/tauri';
 import { useLeaving } from '../../lib/motion';
 import { useSyncStore } from '../../store/useSyncStore';
 import type { JobItemRecord } from '../../types/api';
@@ -142,10 +143,7 @@ export const ActivityView: React.FC = () => {
       </div>
 
       {filtered.length === 0 ? (
-        <EmptyState
-          icon={<Activity size={26} strokeWidth={1.4} />}
-          title="No activity yet"
-        />
+        <EmptyState icon={<Activity size={26} strokeWidth={1.4} />} title="No activity yet" />
       ) : (
         <div className="card">
           {filtered.map((j) => {
@@ -203,7 +201,7 @@ export const ActivityView: React.FC = () => {
 function formatTimestamp(iso: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return iso;
-  return new Date(ms).toLocaleString();
+  return formatDateTime(ms);
 }
 
 export const JobInspectorDrawer: React.FC = () => {

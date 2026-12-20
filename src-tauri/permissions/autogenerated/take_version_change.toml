@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-take-version-change"
+description = "Enables the take_version_change command without any pre-configured scope."
+commands.allow = ["take_version_change"]
+
+[[permission]]
+identifier = "deny-take-version-change"
+description = "Denies the take_version_change command without any pre-configured scope."
+commands.deny = ["take_version_change"]

@@ -3,12 +3,17 @@ import { BatteryCharging } from 'lucide-react';
 import { api, isTauri } from './lib/tauri';
 import { useSyncStore } from './store/useSyncStore';
 import type { NavTab } from './types/api';
-import { ContextMenuHost } from './components/ContextMenuHost';
+import { ContextMenuHost } from './components/ContextMenu';
+import { syncMenuError, syncMenuItems } from './components/syncContextMenu';
 import { FeedbackHost } from './components/Feedback';
 import { UpdateNotice } from './components/UpdateNotice';
-import { Sidebar } from './components/Sidebar';
+import { SyncSidebar } from './components/SyncSidebar';
 import { Badge } from './components/ui';
-import { WindowsCaptionButtons, ensureWindowStateWatcher, isWindowsPlatform } from './components/WindowControls';
+import {
+  WindowsCaptionButtons,
+  ensureWindowStateWatcher,
+  isWindowsPlatform,
+} from './components/WindowControls';
 import { ActivityView, JobInspectorDrawer } from './components/views/ActivityView';
 import { CloudSyncView } from './components/views/CloudSyncView';
 import { DriveBackupView } from './components/views/DriveBackupView';
@@ -87,7 +92,7 @@ export const App: React.FC = () => {
 
   return (
     <div className={frameClass}>
-      <Sidebar />
+      <SyncSidebar />
       <main className="workspace">
         <header className="workspace-header" data-tauri-drag-region>
           <span className="workspace-title" data-tauri-drag-region>
@@ -134,7 +139,7 @@ export const App: React.FC = () => {
         </div>
       </main>
       <JobInspectorDrawer />
-      <ContextMenuHost />
+      <ContextMenuHost appItems={syncMenuItems} onError={syncMenuError} />
       <FeedbackHost floatingToasts={false} />
       <WhatsNewNotice appName="TruongSync" />
       <UpdateNotice
@@ -148,12 +153,8 @@ export const App: React.FC = () => {
   );
 };
 
-/** Background check: a found update also shows its Install button in Settings. */
+/** Background check: the notice sends the user to Settings › Updates to install. */
 async function checkUpdateInBackground(): Promise<string | null> {
-  const store = useSyncStore.getState();
-  if (store.checkingUpdates || store.installingUpdate) return null;
   const status = await api.checkUpdateFeed();
-  if (!status.available || !status.version) return null;
-  useSyncStore.setState({ updateStatus: status });
-  return status.version;
+  return status.available && status.version ? status.version : null;
 }

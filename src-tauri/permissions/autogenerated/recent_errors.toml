@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-recent-errors"
+description = "Enables the recent_errors command without any pre-configured scope."
+commands.allow = ["recent_errors"]
+
+[[permission]]
+identifier = "deny-recent-errors"
+description = "Denies the recent_errors command without any pre-configured scope."
+commands.deny = ["recent_errors"]

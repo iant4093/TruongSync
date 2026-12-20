@@ -91,7 +91,7 @@ export function importLocalStorage(map: Record<string, string>): void {
   if (!inTauri()) return;
   for (const [oldKey, key] of Object.entries(map)) {
     if (key in values) continue;
-    let raw: string | null = null;
+    let raw: string | null;
     try {
       raw = localStorage.getItem(oldKey);
     } catch {

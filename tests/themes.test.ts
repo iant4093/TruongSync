@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { THEMES, applyTheme, contrast, setTheme, themeVariables, tintedGray } from '../src/theme/themes';
+import {
+  THEMES,
+  applyTheme,
+  contrast,
+  setTheme,
+  themeVariables,
+  tintedGray,
+} from '../src/theme/themes';
 
 describe('color themes', () => {
   it('offers 10 themes and keeps the default look unchanged', () => {
@@ -13,7 +20,8 @@ describe('color themes', () => {
       expect(contrast(tintedGray(theme, 0xed), tintedGray(theme, 0x20))).toBeGreaterThan(12);
       expect(contrast(tintedGray(theme, 0x9a), tintedGray(theme, 0x24))).toBeGreaterThan(4.5);
       const vars = themeVariables(theme);
-      if (vars['--accent-text']) expect(contrast(theme.accent, vars['--accent-text'])).toBeGreaterThan(4.5);
+      if (vars['--accent-text'])
+        expect(contrast(theme.accent, vars['--accent-text'])).toBeGreaterThan(4.5);
     }
   });
 

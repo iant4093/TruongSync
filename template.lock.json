@@ -1,0 +1,193 @@
+{
+  "template": "iant4093/TruongTemplate",
+  "commit": "bae6dfe06dc715f313177ac36dd6f01bb549820d",
+  "values": {
+    "APP_NAME": "TruongSync",
+    "PRODUCT_NAME": "TruongSync",
+    "APP_SLUG": "truongsync",
+    "IDENTIFIER": "com.iantruong.truongsync",
+    "DESCRIPTION": "Fast SD card ingest, GPX geotagging, and 2-way additive photo backup",
+    "DEV_PORT": "1422",
+    "POPOVER_URL": "tray.html",
+    "GITHUB_OWNER": "iant4093",
+    "REPO_NAME": "TruongSync"
+  },
+  "files": {
+    "src-tauri/src/about.rs": {
+      "from": "desktop-shell/about.rs",
+      "sha256": "f0488c40aeaea9b12011568cc496a4749adae80e903b225e7d4578eef96c5573"
+    },
+    "src-tauri/src/command_check.rs": {
+      "from": "desktop-shell/command_check.rs",
+      "sha256": "bcd8025eb1775a3d029183757014b329f13a92ee91377389b08015acebbf5148"
+    },
+    "src-tauri/src/data_home.rs": {
+      "from": "desktop-shell/data_home.rs",
+      "sha256": "e3ded2322aed6004243f3e4feb004e79590bd7f03403ad78149739cc98809ab4"
+    },
+    "src-tauri/src/error_log.rs": {
+      "from": "desktop-shell/error_log.rs",
+      "sha256": "459ff2e96e90315bfa14c971be5c4624484f28aaac955de512794e0530bfad04"
+    },
+    "src-tauri/src/main_window.rs": {
+      "from": "desktop-shell/main_window.rs",
+      "sha256": "1efce0356e9051a3b9c0090ddbc58be33866d4596facb90824c18058b9fd6497"
+    },
+    "src-tauri/src/quit.rs": {
+      "from": "desktop-shell/quit.rs",
+      "sha256": "e3c1f71540d5de5b2cd97b7ce79716b49f3e5c062e536d32edc4aa103a04d30e"
+    },
+    "src-tauri/src/settings_file.rs": {
+      "from": "desktop-shell/settings_file.rs",
+      "sha256": "b60c874bb4adf04700769f9a03733a0ae51e6da1b7accd3803d7e60968c984ef"
+    },
+    "src-tauri/src/tray.rs": {
+      "from": "desktop-shell/tray.rs",
+      "sha256": "95e9ed1bacb79f0468eed648f8b80dd9b3dc94712003998b4ca0e0d5b089d319"
+    },
+    "src-tauri/src/tray_popover.rs": {
+      "from": "desktop-shell/tray_popover.rs",
+      "sha256": "c5acc0eb989db8707199599d6aa9e6ed6ebb674edf3b3ce667ce10e8c5ed4608"
+    },
+    "src-tauri/src/auto_update.rs": {
+      "from": "updater/tauri/auto_update.rs",
+      "sha256": "7d3699ec080fe45e9684c390bd382d3d66f89fa250407920e683cd78c5ee452c"
+    },
+    "src-tauri/src/updater.rs": {
+      "from": "updater/tauri/updater.rs",
+      "sha256": "31f0b79306f1fe5d401e71811c2f92f84b5fa55d57d5eb46265c0f4a65c1ce86"
+    },
+    "src-tauri/installer/installer.nsh": {
+      "from": "desktop-shell/installer/installer.nsh",
+      "sha256": "d5460e843b792f52fb994220c9ec1d8ce8d200bf1acba34a9c272795efcd037d"
+    },
+    "src/components/AboutCard.tsx": {
+      "from": "desktop-shell/AboutCard.tsx",
+      "sha256": "39b336e8f7709d7c3e424a6723600700068d33393cb18f63caa1e6f2fa3c9e7c"
+    },
+    "src/components/ContextMenu.tsx": {
+      "from": "desktop-shell/ContextMenu.tsx",
+      "sha256": "5aae45856b1a41d0e38a800286a4ecc7dfbc1490a3435d0d4d99aa505ddc8808"
+    },
+    "src/components/Dropdown.tsx": {
+      "from": "desktop-shell/Dropdown.tsx",
+      "sha256": "836f192cc872e0e6654922d4f06df149542a426b682e044f81668f0307c95e16"
+    },
+    "src/components/ErrorBoundary.tsx": {
+      "from": "desktop-shell/ErrorBoundary.tsx",
+      "sha256": "8a760914a3f60f9072fdf98a3346d3fc3dd0b872d710f8b0ea438d449554d1b5"
+    },
+    "src/components/Feedback.tsx": {
+      "from": "desktop-shell/Feedback.tsx",
+      "sha256": "3b321ba7e5efae26ac5d95c3a4187a62425c66e9e980c7e445ef34ba9550baab"
+    },
+    "src/components/Sidebar.tsx": {
+      "from": "desktop-shell/Sidebar.tsx",
+      "sha256": "186e8cd807d32b126de0e0a631fa56ab956335cd180f68b86b2bf584dabbe220"
+    },
+    "src/components/Skeleton.tsx": {
+      "from": "desktop-shell/Skeleton.tsx",
+      "sha256": "abcdf173603f0701bc5dd4cc14d5416c8b5e99c2a8fdb3700ff326520b01989a"
+    },
+    "src/components/WindowControls.tsx": {
+      "from": "desktop-shell/WindowControls.tsx",
+      "sha256": "3890bfdfbfa0b76006a0eb039073483d1dd6040218d333562d065ac356879f78"
+    },
+    "src/components/ui.tsx": {
+      "from": "desktop-shell/ui.tsx",
+      "sha256": "a3a0eef7097b9f9efdbb1fbb20066c429b0f4dbb9efee9758b52b818be76b5ee"
+    },
+    "src/components/UpdateNotice.tsx": {
+      "from": "updater/tauri/UpdateNotice.tsx",
+      "sha256": "b017b100c5610677ecf7be2a2719953aedce22e2edf3efd21315e11467e8d85c"
+    },
+    "src/components/UpdateSettingsCard.tsx": {
+      "from": "updater/tauri/UpdateSettingsCard.tsx",
+      "sha256": "b3d9c3a746215cb079e0d63d5825c6f86d022d2905fad5a662eb8a05a073f54b"
+    },
+    "src/components/WhatsNewNotice.tsx": {
+      "from": "updater/tauri/WhatsNewNotice.tsx",
+      "sha256": "2da55e2899f6fc75ec385afe2b860f697d4c22c9645ee71c52afb347e541dd51"
+    },
+    "src/lib/appSettings.ts": {
+      "from": "desktop-shell/appSettings.ts",
+      "sha256": "a661ba636a398257eb66dc107d2dcf78e71adc8f1edf99d1d5085206d1dd1a13"
+    },
+    "src/lib/appShell.ts": {
+      "from": "desktop-shell/appShell.ts",
+      "sha256": "8a850a382be229239baeaeb981b5b5be09cddb5b38fa1ac34115b75b0802a486"
+    },
+    "src/lib/clipboard.ts": {
+      "from": "desktop-shell/clipboard.ts",
+      "sha256": "b3924e3b1559a7afa7bd21d9376285d352023da7c00f1e825f85bd2642090751"
+    },
+    "src/lib/escapeStack.ts": {
+      "from": "desktop-shell/escapeStack.ts",
+      "sha256": "6ab33517f00c0b8d26108677e54c2088a5e0b9ac1b67e336f335522cc706bd65"
+    },
+    "src/lib/format.ts": {
+      "from": "desktop-shell/format.ts",
+      "sha256": "230562e5ab7fb3ea3846c2e3bb2f2545e68453a17f12f073588e6892fd6cdf88"
+    },
+    "src/lib/lastPage.ts": {
+      "from": "desktop-shell/lastPage.ts",
+      "sha256": "25e5e831edbe0fa57856387737fd269a608bc314ace7c43c820299e18c5080da"
+    },
+    "src/lib/motion.ts": {
+      "from": "desktop-shell/motion.ts",
+      "sha256": "39d3c862f05e4f00063eb31e3bf8ac0ae6304da6f510974cf0d3e0376a7fd8e9"
+    },
+    "src/lib/autoUpdate.ts": {
+      "from": "updater/tauri/autoUpdate.ts",
+      "sha256": "010c1ce6eb123e99e0dca6cf8e460d0721fb47832fe90279ed3862b6a1d47a35"
+    },
+    "src/store/feedback.ts": {
+      "from": "desktop-shell/feedback.ts",
+      "sha256": "baa2f2607cfdafa310136870c9404a4444b57bc6be77cfd86f4a4e43e891ba12"
+    },
+    "src/blockPrint.ts": {
+      "from": "desktop-shell/blockPrint.ts",
+      "sha256": "b6748955f89aad5d00fe9d635f2a6e272931635c7be3c88aa0810e63ddf8585a"
+    },
+    "src/tray/MiniView.tsx": {
+      "from": "desktop-shell/mini-view/MiniView.tsx",
+      "sha256": "69f6f9749645d151ea5b975c9e4b2d20aca14bc0a017740a5212764cdd30c40c"
+    },
+    "src/styles/theme.css": {
+      "from": "styling/codex-dark/theme.css",
+      "sha256": "03953698cb3921f255d37999497c8ac7134f972ed407d3a810aa99dc4f348b66"
+    },
+    "src/styles/motion.css": {
+      "from": "styling/codex-dark/motion.css",
+      "sha256": "07b2b9f1d221973c3cc32f23fe308c103f8195227578ab9851dfa189f9a49ebf"
+    },
+    "src/theme/themes.ts": {
+      "from": "styling/themes/themes.ts",
+      "sha256": "7382df65a70bfd9f8c9ed926ca20f99f27401ef742ca01271e04ad652fbc8943"
+    },
+    "src/theme/ThemePicker.tsx": {
+      "from": "styling/themes/ThemePicker.tsx",
+      "sha256": "f90c280bf4733d2b8e5b60dbd5f58a9a374805beb51082476865da4ecfa9c6c8"
+    },
+    "tests/tauriMock.ts": {
+      "from": "desktop-shell/testing/tauriMock.ts",
+      "sha256": "59d3249990d8154df311d48cb832b639e9d03384f747ac4681abbc7c0e7c6176"
+    },
+    "tests/format.test.ts": {
+      "from": "desktop-shell/testing/format.test.ts",
+      "sha256": "f0000432a8e2264785528b0d23218a4e54bbce36b5c47c473d94cf3a4955027d"
+    },
+    "scripts/make-icons.mjs": {
+      "from": "branding/make-icons.mjs",
+      "sha256": "634f895cf90da52890446723a988d36f5de559aa15be7accdcb6a1bb3fb583b9"
+    },
+    "scripts/make-installer-art.py": {
+      "from": "desktop-shell/installer/make-installer-art.py",
+      "sha256": "429c2b03a3a410657d9cbf20421471b033b7848ce911f488927edcab85c4d107"
+    },
+    "scripts/template-sync.mjs": {
+      "from": "scripts/template-sync.mjs",
+      "sha256": "6542a0e6b881038ee1c319f6a1fd20808b51dbb9e381101348152bedf025b50e"
+    }
+  }
+}
