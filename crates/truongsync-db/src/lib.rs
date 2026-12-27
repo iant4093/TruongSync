@@ -14,6 +14,7 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_backfill_targets.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_cloud_direction.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_gps_copies.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_restored_sidecars.sql");
 
 /// Runs kept in the Activity history; older ones are dropped when the app starts.
 const KEPT_JOB_HISTORY: i64 = 500;
@@ -21,6 +22,36 @@ const KEPT_JOB_HISTORY: i64 = 500;
 #[derive(Clone)]
 pub struct DbHandle {
     conn: Arc<Mutex<Connection>>,
+}
+
+fn backup_folder(path: &str) -> String {
+    path.trim().replace('\\', "/").trim_matches('/').to_owned()
+}
+
+// Restore checks belong to the backup. A new local folder invalidates the
+// local timestamp shortcut, but keeps the verified sizes, hashes and deletions.
+fn reset_profile_history(
+    tx: &Connection,
+    kind: &str,
+    id: &str,
+    backup_changed: bool,
+) -> Result<()> {
+    if backup_changed {
+        tx.execute(
+            "DELETE FROM sync_manifest WHERE profile_kind = ?1 AND profile_id = ?2",
+            params![kind, id],
+        )?;
+        tx.execute(
+            "DELETE FROM intentional_update_applied WHERE profile_kind = ?1 AND profile_id = ?2",
+            params![kind, id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE sync_manifest SET mtime_unix = 0 WHERE profile_kind = ?1 AND profile_id = ?2",
+            params![kind, id],
+        )?;
+    }
+    Ok(())
 }
 
 impl DbHandle {
@@ -106,6 +137,7 @@ impl DbHandle {
             (2, MIGRATION_0002),
             (3, MIGRATION_0003),
             (4, MIGRATION_0004),
+            (5, MIGRATION_0005),
         ];
         for (ver, sql) in migrations {
             let applied: Option<i64> = tx
@@ -429,8 +461,11 @@ impl DbHandle {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let target_changed = existing_target.as_ref().is_some_and(|(lr, rn, rp, _)| {
-            *lr != p.local_root || *rn != p.remote_name || *rp != p.remote_path
+        let local_changed = existing_target
+            .as_ref()
+            .is_some_and(|(lr, ..)| Path::new(lr) != Path::new(&p.local_root));
+        let target_changed = existing_target.as_ref().is_some_and(|(_, rn, rp, _)| {
+            *rn != p.remote_name || backup_folder(rp) != backup_folder(&p.remote_path)
         });
         let direction_changed = existing_target
             .as_ref()
@@ -470,15 +505,8 @@ impl DbHandle {
                 now,
             ],
         )?;
-        if target_changed {
-            tx.execute(
-                "DELETE FROM sync_manifest WHERE profile_kind = 'cloud' AND profile_id = ?1",
-                params![&id],
-            )?;
-            tx.execute(
-                "DELETE FROM intentional_update_applied WHERE profile_kind = 'cloud' AND profile_id = ?1",
-                params![&id],
-            )?;
+        if target_changed || local_changed {
+            reset_profile_history(&tx, "cloud", &id, target_changed)?;
             tx.execute(
                 "UPDATE cloud_profiles SET
                     last_sync_at = NULL, last_verify_at = NULL, last_status = 'never',
@@ -646,11 +674,13 @@ impl DbHandle {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let target_changed = existing_target.is_some_and(|(lr, vu, vl, rd)| {
-            lr != p.local_root
-                || vu != p.volume_uuid
-                || vl != p.volume_label
-                || rd != p.relative_dest_path
+        let local_changed = existing_target
+            .as_ref()
+            .is_some_and(|(lr, ..)| Path::new(lr) != Path::new(&p.local_root));
+        let target_changed = existing_target.is_some_and(|(_, vu, vl, rd)| {
+            !vu.eq_ignore_ascii_case(&p.volume_uuid)
+                || (vu.is_empty() && !vl.eq_ignore_ascii_case(&p.volume_label))
+                || backup_folder(&rd) != backup_folder(&p.relative_dest_path)
         });
         let now = Utc::now().to_rfc3339();
         tx.execute(
@@ -691,15 +721,8 @@ impl DbHandle {
                 now,
             ],
         )?;
-        if target_changed {
-            tx.execute(
-                "DELETE FROM sync_manifest WHERE profile_kind = 'external' AND profile_id = ?1",
-                params![&id],
-            )?;
-            tx.execute(
-                "DELETE FROM intentional_update_applied WHERE profile_kind = 'external' AND profile_id = ?1",
-                params![&id],
-            )?;
+        if target_changed || local_changed {
+            reset_profile_history(&tx, "external", &id, target_changed)?;
             tx.execute(
                 "UPDATE external_profiles SET
                     last_sync_at = NULL, last_verify_at = NULL, last_status = 'never',
@@ -844,26 +867,37 @@ impl DbHandle {
         Ok(())
     }
 
-    pub fn prune_manifest_entries(
-        &self,
-        profile_kind: &str,
-        profile_id: &str,
-        rel_paths: &[String],
-    ) -> Result<()> {
-        if rel_paths.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut stmt = tx.prepare(
-                "DELETE FROM sync_manifest WHERE profile_kind = ?1 AND profile_id = ?2 AND rel_path = ?3",
-            )?;
-            for rel in rel_paths {
-                stmt.execute(params![profile_kind, profile_id, normalize_rel_path(rel)])?;
-            }
-        }
-        tx.commit()?;
+    pub fn rename_manifest_path(&self, old: &ManifestEntry, new_path: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "UPDATE sync_manifest SET rel_path = ?4
+             WHERE profile_kind = ?1 AND profile_id = ?2 AND rel_path = ?3",
+            params![old.profile_kind, old.profile_id, old.rel_path, new_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn remember_restored_sidecar(&self, path: &str, hash: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO restored_sidecars(path, md5_hash) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET md5_hash = excluded.md5_hash",
+            params![path, hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_restored_sidecar(&self, path: &str, hash: &str) -> Result<bool> {
+        Ok(self.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM restored_sidecars WHERE path = ?1 AND md5_hash = ?2)",
+            params![path, hash],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn clear_previous_restore(&self, path: &str, synced_hash: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "DELETE FROM restored_sidecars WHERE path = ?1 AND md5_hash <> ?2",
+            params![path, synced_hash],
+        )?;
         Ok(())
     }
 
