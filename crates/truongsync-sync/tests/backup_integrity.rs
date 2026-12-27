@@ -333,6 +333,266 @@ fn restored_xmp_cannot_roll_back_another_targets_edit() {
 }
 
 #[test]
+fn failed_checks_replace_stale_success_without_advancing_verification() {
+    let lib = Library::new();
+    let drive = |token: &CancellationToken| {
+        verify_external_roots(
+            &lib.drive,
+            &lib.local,
+            &lib.backup,
+            &lib.db,
+            false,
+            false,
+            token,
+        )
+    };
+    let cloud = |token: &CancellationToken| {
+        verify_cloud_profile_cancellable(&lib.cloud, &lib.db, None, &lib.conf, false, token)
+    };
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let token = CancellationToken::new();
+    drive(&token).unwrap();
+    let drive_state = || lib.db.get_external_profile(&lib.drive.id).unwrap().unwrap();
+    let before = drive_state();
+    assert_eq!(before.last_status, "up_to_date");
+    assert!(drive(&cancelled).is_err());
+    assert_eq!(drive_state().last_status, "up_to_date");
+    assert!(lib.db.list_jobs(10).unwrap().is_empty());
+    let aside = lib.dir.path().join("offline");
+    fs::rename(&lib.local, &aside).unwrap();
+    let message = drive(&token).unwrap_err().to_string();
+    let failed = drive_state();
+    assert_eq!(failed.last_status, "failed");
+    assert_eq!(failed.last_error.as_deref(), Some(message.as_str()));
+    assert_eq!(failed.last_verify_at, before.last_verify_at);
+    assert_eq!(
+        lib.db.list_jobs(10).unwrap()[0].error_message,
+        failed.last_error
+    );
+    fs::rename(aside, &lib.local).unwrap();
+    drive(&token).unwrap();
+    assert!(drive_state().last_error.is_none());
+
+    if resolve_rclone_binary(None).is_none() {
+        return;
+    }
+    lib.write("new.jpg", "image", 1_700_000_000);
+    cloud(&token).unwrap();
+    let cloud_state = || lib.db.get_cloud_profile(&lib.cloud.id).unwrap().unwrap();
+    let before = cloud_state();
+    assert_eq!(before.pending_upload_count, 1);
+    assert!(cloud(&cancelled).is_err());
+    assert_eq!(cloud_state().last_status, before.last_status);
+    let offline = lib.conf.with_extension("offline");
+    fs::rename(&lib.conf, &offline).unwrap();
+    let message = cloud(&token).unwrap_err().to_string();
+    let failed = cloud_state();
+    assert_eq!(failed.last_status, "failed");
+    assert_eq!(failed.last_error.as_deref(), Some(message.as_str()));
+    assert_eq!(failed.last_verify_at, before.last_verify_at);
+    assert_eq!(failed.pending_upload_count, 1);
+    assert_eq!(lib.db.list_jobs(10).unwrap().len(), 2);
+    fs::rename(offline, &lib.conf).unwrap();
+    cloud(&token).unwrap();
+    assert!(cloud_state().last_error.is_none());
+}
+
+#[test]
+fn manual_xmp_recovery_stays_a_conflict_until_an_actual_edit() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let mut lib = Library::new();
+        let names = ["DSCN0020.xmp", "missing.xmp", "changed.xmp"];
+        let five = XMP.replace("Rating=\"1\"", "Rating=\"5\"");
+        for name in names {
+            lib.write(name, &five, 1_700_000_000);
+        }
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        for name in names {
+            fs::remove_file(lib.local.join(name)).unwrap();
+        }
+        // A concurrent backup problem must not hide the local deletion.
+        fs::remove_file(lib.backup.join("missing.xmp")).unwrap();
+        fs::write(lib.backup.join("changed.xmp"), "other").unwrap();
+        assert_eq!(lib.full_conflicts(cloud), 2);
+        for name in names {
+            fs::write(lib.backup.join(name), &five).unwrap();
+            lib.write(name, XMP, 1_600_000_000);
+        }
+        assert_eq!(lib.full_conflicts(cloud), 3);
+        lib.db = DbHandle::open(&lib.dir.path().join("state.db")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(lib.sync(cloud, false), (0, 3));
+            for name in names {
+                lib.assert_backup(name, &five);
+            }
+        }
+        let edited = XMP.replace("Rating=\"1\"", "Rating=\"3\"");
+        for name in names {
+            lib.write(name, &edited, 1_700_000_001);
+        }
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        for name in names {
+            lib.assert_backup(name, &edited);
+        }
+    }
+}
+
+#[test]
+fn equivalent_backup_folders_keep_deletion_history() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let mut lib = Library::new();
+        lib.backup = lib.dir.path().join("remote/Photos/Trip");
+        fs::create_dir_all(&lib.backup).unwrap();
+        let save = |lib: &mut Library, path: &str| {
+            if cloud {
+                lib.cloud.remote_path = path.into();
+                lib.db.upsert_cloud_profile(&lib.cloud).unwrap();
+            } else {
+                lib.drive.relative_dest_path = path.into();
+                lib.db.upsert_external_profile(&lib.drive).unwrap();
+            }
+        };
+        save(&mut lib, "Photos/Trip");
+        let name = "DSCN0020.JPG";
+        lib.write(name, "intact", 1_700_000_000);
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        fs::remove_file(lib.local.join(name)).unwrap();
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        fs::write(lib.backup.join(name), "cut").unwrap();
+        assert_eq!(lib.sync(cloud, true), (0, 1));
+        save(&mut lib, "Photos//Trip");
+        if cfg!(windows) && !cloud {
+            save(&mut lib, "photos\\trip");
+        }
+        assert_eq!(lib.sync(cloud, false), (0, 1));
+        assert!(!lib.local.join(name).exists());
+        assert_eq!(lib.sync(cloud, true), (0, 1));
+        if cloud {
+            save(&mut lib, "photos/trip");
+            assert!(lib
+                .db
+                .load_manifest_map("cloud", &lib.cloud.id)
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
+#[test]
+fn missing_backup_cannot_bless_a_damaged_local_original() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let lib = Library::new();
+        let names = [
+            "empty.jpg",
+            "short.dng",
+            "same.raw",
+            "intact.jpg",
+            "gps.jpg",
+        ];
+        for name in names {
+            lib.write(name, name, 1_700_000_000);
+        }
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        lib.write("empty.jpg", "", 1_700_000_000);
+        lib.write("short.dng", "cut", 1_700_000_000);
+        lib.write("same.raw", "SAME.RAW", 1_700_000_000);
+        assert_eq!(lib.full_conflicts(cloud), 3);
+        for name in names {
+            fs::rename(lib.backup.join(name), lib.dir.path().join(name)).unwrap();
+        }
+        let gps = lib.local.join("gps.jpg");
+        let before = compute_file_md5(&gps).unwrap();
+        lib.write("gps.jpg", "tagged photo", 1_700_000_000);
+        lib.db
+            .record_intentional_update(
+                gps.to_str().unwrap(),
+                &before,
+                &compute_file_md5(&gps).unwrap(),
+                "gps",
+            )
+            .unwrap();
+        assert_eq!(lib.full_conflicts(cloud), 3);
+        assert_eq!(lib.sync(cloud, false), (0, 3));
+        lib.assert_backup("intact.jpg", "intact.jpg");
+        lib.assert_backup("gps.jpg", "tagged photo");
+        for name in &names[..3] {
+            assert!(!lib.backup.join(name).exists());
+            fs::remove_file(lib.local.join(name)).unwrap();
+            fs::rename(lib.dir.path().join(name), lib.backup.join(name)).unwrap();
+        }
+        assert_eq!(lib.sync(cloud, true), (3, 0));
+        assert_eq!(lib.full_conflicts(cloud), 0);
+    }
+}
+
+#[test]
+fn initial_conflict_allows_restore_of_the_observed_nonempty_backup_only() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let lib = Library::new();
+        let names = ["good.jpg", "empty.jpg", "changed.jpg", "already-empty.jpg"];
+        for name in names {
+            lib.write(name, "partial", 1_700_000_000);
+            fs::write(lib.backup.join(name), "intact").unwrap();
+        }
+        fs::write(lib.backup.join("already-empty.jpg"), "").unwrap();
+        assert_eq!(lib.full_conflicts(cloud), 4);
+        for name in names {
+            fs::rename(lib.local.join(name), lib.dir.path().join(name)).unwrap();
+        }
+        fs::write(lib.backup.join("empty.jpg"), "").unwrap();
+        fs::write(lib.backup.join("changed.jpg"), "broken").unwrap();
+        assert_eq!(lib.sync(cloud, false).0, 0);
+        assert_eq!(lib.sync(cloud, true), (1, 3));
+        assert_eq!(
+            fs::read_to_string(lib.local.join("good.jpg")).unwrap(),
+            "intact"
+        );
+        assert!(!lib.local.join("empty.jpg").exists());
+        assert!(!lib.local.join("changed.jpg").exists());
+        assert!(!lib.local.join("already-empty.jpg").exists());
+    }
+}
+
+#[test]
+fn older_unknown_conflicts_do_not_count_as_verified_empty_backups() {
+    let lib = Library::new();
+    for (name, contents) in [("good.jpg", "intact"), ("bad.jpg", "")] {
+        lib.db
+            .upsert_manifest_entries(&[ManifestEntry {
+                profile_kind: "external".into(),
+                profile_id: lib.drive.id.clone(),
+                rel_path: name.into(),
+                size_bytes: 0,
+                md5_hash: None,
+                mtime_unix: 0,
+                state: "conflict".into(),
+            }])
+            .unwrap();
+        fs::write(lib.backup.join(name), contents).unwrap();
+    }
+    assert_eq!(lib.sync(false, false), (0, 1));
+    assert_eq!(lib.sync(false, true), (1, 1));
+    assert_eq!(
+        fs::read_to_string(lib.local.join("good.jpg")).unwrap(),
+        "intact"
+    );
+    assert!(!lib.local.join("bad.jpg").exists());
+}
+
+#[test]
 fn changing_backup_case_twice_keeps_the_latest_verified_edit() {
     for cloud in [false, true] {
         if cloud && resolve_rclone_binary(None).is_none() {
@@ -786,6 +1046,40 @@ fn missing_upload_never_counts_as_backed_up() {
 }
 
 #[test]
+fn normal_cloud_pull_never_counts_a_competing_local_file_as_downloaded() {
+    if resolve_rclone_binary(None).is_none() {
+        return;
+    }
+    let lib = Library::new();
+    for name in ["valid.jpg", "race.jpg"] {
+        fs::write(lib.backup.join(name), name).unwrap();
+        stamp(&lib.backup.join(name), 1_700_000_000);
+    }
+    let res = sync_cloud_profile_with_progress(
+        &lib.cloud,
+        &lib.db,
+        &AppSettings::default(),
+        &lib.conf,
+        false,
+        &CancellationToken::new(),
+        |u| {
+            if u.message.starts_with("Downloading") && !lib.local.join("race.jpg").exists() {
+                lib.write("race.jpg", "RACE.JPG", 1_700_000_000);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!((res.downloaded_count, res.failed_count), (1, 1));
+    assert_eq!(
+        fs::read_to_string(lib.local.join("race.jpg")).unwrap(),
+        "RACE.JPG"
+    );
+    let history = lib.db.load_manifest_map("cloud", &lib.cloud.id).unwrap();
+    assert!(!history.contains_key("race.jpg"));
+    assert_eq!(lib.check(false).conflicts.len(), 1);
+}
+
+#[test]
 fn restore_rechecks_downloaded_bytes_and_never_overwrites_a_new_local_file() {
     if resolve_rclone_binary(None).is_none() {
         return;
@@ -854,14 +1148,9 @@ fn two_way_duplicates_stay_skipped_but_real_moves_are_backed_up() {
     lib.assert_backup("moved.jpg", "move");
 }
 
-#[test]
-fn no_native_md5_full_check_compares_bytes_and_verifies_same_size_gps_updates() {
-    let Some(bin) = resolve_rclone_binary(None) else {
-        return;
-    };
-    let lib = Library::new();
+fn use_no_hash_backend(lib: &Library, bin: &Path) {
     // rclone's local crypt wrapper is a writable backend without native MD5.
-    let fixture = std::process::Command::new(&bin)
+    let fixture = std::process::Command::new(bin)
         .arg("--config")
         .arg(&lib.conf)
         .args(["obscure", "test-fixture"])
@@ -877,6 +1166,51 @@ fn no_native_md5_full_check_compares_bytes_and_verifies_same_size_gps_updates() 
         ),
     )
     .unwrap();
+}
+
+#[test]
+fn normal_cloud_pull_without_native_md5_keeps_the_download_hash() {
+    let Some(bin) = resolve_rclone_binary(None) else {
+        return;
+    };
+    let lib = Library::new();
+    use_no_hash_backend(&lib, &bin);
+    let local = lib.local.join("photo.jpg");
+    let replace_remote = |bytes: &str| {
+        let file = lib.dir.path().join("source.jpg");
+        fs::write(&file, bytes).unwrap();
+        let out = std::process::Command::new(&bin)
+            .arg("--config")
+            .arg(&lib.conf)
+            .args(["copyto", "--ignore-times"])
+            .arg(file)
+            .arg("testbackup:files/photo.jpg")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    replace_remote("intact");
+    assert_eq!(lib.sync(true, false), (1, 0));
+    assert_eq!(fs::read_to_string(&local).unwrap(), "intact");
+    fs::remove_file(&local).unwrap();
+    assert_eq!(lib.sync(true, false), (0, 0));
+    replace_remote("broken");
+    assert_eq!(lib.full_conflicts(true), 1);
+    assert_eq!(lib.sync(true, true), (0, 1));
+    assert!(!local.exists());
+}
+
+#[test]
+fn no_native_md5_full_check_compares_bytes_and_verifies_same_size_gps_updates() {
+    let Some(bin) = resolve_rclone_binary(None) else {
+        return;
+    };
+    let lib = Library::new();
+    use_no_hash_backend(&lib, &bin);
     for name in ["same.jpg", "different.jpg", "gps.jpg"] {
         lib.write(name, name, 1_700_000_000);
     }

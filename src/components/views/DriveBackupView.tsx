@@ -44,6 +44,7 @@ function externalVerifyStamp(p: ExternalProfile): string {
   return JSON.stringify([
     p.last_sync_at,
     p.last_verify_at,
+    p.last_status,
     p.pending_push_count,
     p.pending_pull_count,
     p.pending_bytes,

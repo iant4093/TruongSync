@@ -55,6 +55,7 @@ function cloudVerifyStamp(p: CloudProfile): string {
     p.direction,
     p.last_sync_at,
     p.last_verify_at,
+    p.last_status,
     p.pending_upload_count,
     p.pending_download_count,
     p.pending_bytes,

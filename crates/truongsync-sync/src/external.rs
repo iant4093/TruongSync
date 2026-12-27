@@ -190,7 +190,7 @@ struct ExternalVerifyContext {
     report: ExternalVerifyReport,
     local_map: HashMap<String, FileEntry>,
     ext_map: HashMap<String, FileEntry>,
-    restore_hashes: HashMap<String, String>,
+    transfer_hashes: HashMap<String, String>,
     intentional_by_rel: HashMap<String, (Vec<String>, HashSet<String>, String)>,
 }
 
@@ -206,6 +206,20 @@ pub fn verify_external_profile(
 }
 
 pub fn verify_external_profile_cancellable(
+    profile: &ExternalProfile,
+    db: &DbHandle,
+    deep_md5: bool,
+    cancel: &CancellationToken,
+) -> Result<ExternalVerifyReport> {
+    verify_mounted_profile(profile, db, deep_md5, cancel).inspect_err(|err| {
+        if !cancel.is_cancelled() {
+            let _ =
+                db.record_check_failure("external", &profile.id, &profile.name, &err.to_string());
+        }
+    })
+}
+
+fn verify_mounted_profile(
     profile: &ExternalProfile,
     db: &DbHandle,
     deep_md5: bool,
@@ -275,7 +289,7 @@ pub fn verify_external_roots(
     restore_mode: bool,
     cancel: &CancellationToken,
 ) -> Result<ExternalVerifyReport> {
-    Ok(verify_external_roots_inner(
+    verify_external_roots_inner(
         profile,
         local_root,
         ext_root,
@@ -285,8 +299,14 @@ pub fn verify_external_roots(
         deep_md5,
         restore_mode,
         cancel,
-    )?
-    .report)
+    )
+    .map(|ctx| ctx.report)
+    .inspect_err(|err| {
+        if !restore_mode && !cancel.is_cancelled() {
+            let _ =
+                db.record_check_failure("external", &profile.id, &profile.name, &err.to_string());
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,7 +386,7 @@ fn verify_external_roots_inner(
             .push(k.clone());
     }
 
-    crate::match_backup_case(db, &mut manifest, &ext_lower_groups)?;
+    crate::match_backup_case(db, &mut manifest, &ext_lower_groups, &local_lower_groups)?;
 
     let mut keys: Vec<&String> = local_map
         .keys()
@@ -475,7 +495,7 @@ fn verify_external_roots_inner(
     let mut up_to_date_count = 0usize;
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
-    let mut restore_hashes = HashMap::new();
+    let mut transfer_hashes = HashMap::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
     let record_match =
         |rel: &str, l: &FileEntry, hash: String, changes: &mut Vec<ManifestEntry>| {
@@ -531,12 +551,33 @@ fn verify_external_roots_inner(
             continue;
         }
 
+        if let Some(l) = loc {
+            crate::protect_recovered_sidecar(db, manifest.get(rel), &l.abs_path)?;
+        }
         match (loc, ext) {
             (Some(l), None) => {
                 // Compare a case-only difference once, under the backup name.
                 // This keeps the deletion history even if the local file goes away.
                 if ext_lower_groups.contains_key(&lower) {
                     continue;
+                }
+                if let Some(old) = manifest.get(rel) {
+                    match crate::verified_reupload(
+                        db,
+                        old,
+                        &l.abs_path,
+                        l.size,
+                        intentional_by_rel.get(rel),
+                        &mut manifest_changes,
+                    ) {
+                        Ok(hash) => {
+                            transfer_hashes.insert(rel.clone(), hash);
+                        }
+                        Err(conflict) => {
+                            conflicts.push(conflict);
+                            continue;
+                        }
+                    }
                 }
                 pending_bytes = pending_bytes.saturating_add(l.size);
                 to_push.push(SyncDiffItem {
@@ -578,6 +619,7 @@ fn verify_external_roots_inner(
                         && (deep_md5
                             || restore_mode
                             || old.state == "conflict"
+                            || crate::is_sidecar(rel)
                             || old.rel_path != *rel)
                     {
                         Some(
@@ -598,7 +640,7 @@ fn verify_external_roots_inner(
                         continue;
                     }
                     if let Some(hash) = hash.filter(|_| restore_mode) {
-                        restore_hashes.insert(rel.clone(), hash);
+                        transfer_hashes.insert(rel.clone(), hash);
                     }
                 }
                 if previous.is_some() && !restore_mode {
@@ -720,12 +762,20 @@ fn verify_external_roots_inner(
                         _ => {}
                     }
                 }
+                let previous = manifest.get(rel);
+                let observed = if previous.is_none() {
+                    lookup_md5(&e.abs_path).ok()
+                } else {
+                    None
+                };
                 crate::remember_conflict(
                     &mut manifest_changes,
-                    manifest.get(rel),
+                    previous,
                     "external",
                     &profile.id,
                     rel,
+                    e.size,
+                    observed.as_deref(),
                 );
                 conflicts.push(SyncDiffItem {
                     rel_path: rel.clone(),
@@ -796,7 +846,7 @@ fn verify_external_roots_inner(
         report,
         local_map,
         ext_map,
-        restore_hashes,
+        transfer_hashes,
         intentional_by_rel,
     })
 }
@@ -1524,7 +1574,7 @@ where
                     &ext_map[rel],
                     &dst,
                     Some(db),
-                    ctx.restore_hashes.get(rel).map(String::as_str),
+                    ctx.transfer_hashes.get(rel).map(String::as_str),
                     None,
                     skip_parent,
                     io_buf,
@@ -1584,7 +1634,7 @@ where
                     &local_map[rel],
                     &dst,
                     None,
-                    None,
+                    ctx.transfer_hashes.get(rel).map(String::as_str),
                     None,
                     skip_parent,
                     io_buf,

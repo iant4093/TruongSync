@@ -662,6 +662,9 @@ async fn run_locked_cloud_sync_background_inner(
                 &cancel,
             )
             .is_ok();
+            if !ok && !cancel.is_cancelled() {
+                let _ = app_clone.emit("jobs-updated", format!("bg-cloud:{pid}"));
+            }
             let _ = app_clone.emit("profiles-updated", ());
             ok
         }
@@ -828,11 +831,12 @@ async fn run_locked_external_sync_background_inner(
             let _ = app_clone.emit("jobs-updated", job_id);
             succeeded
         } else {
-            let ok = verify_external_profile_cancellable(&profile, &db, false, &cancel)
-                .map(|r| r.volume_connected)
-                .unwrap_or(false);
+            let result = verify_external_profile_cancellable(&profile, &db, false, &cancel);
+            if result.is_err() && !cancel.is_cancelled() {
+                let _ = app_clone.emit("jobs-updated", format!("bg-ext:{pid}"));
+            }
             let _ = app_clone.emit("profiles-updated", ());
-            ok
+            result.is_ok_and(|r| r.volume_connected)
         }
     })
     .await
@@ -2308,9 +2312,11 @@ pub async fn verify_cloud_cmd(
     if cancel_reg.token.is_cancelled() {
         lock_guard.suppress_followup_on_cancel();
     }
-    let report = res.map_err(map_err)?;
     let _ = app.emit("profiles-updated", ());
-    Ok(report.for_window())
+    if res.is_err() && !cancel_reg.token.is_cancelled() {
+        let _ = app.emit("jobs-updated", format!("verify-cloud:{profile_id}"));
+    }
+    Ok(res.map_err(map_err)?.for_window())
 }
 
 #[tauri::command]
@@ -2544,9 +2550,11 @@ pub async fn verify_external_cmd(
     if cancel_reg.token.is_cancelled() {
         lock_guard.suppress_followup_on_cancel();
     }
-    let report = res.map_err(map_err)?;
     let _ = app.emit("profiles-updated", ());
-    Ok(report.for_window())
+    if res.is_err() && !cancel_reg.token.is_cancelled() {
+        let _ = app.emit("jobs-updated", format!("verify-ext:{profile_id}"));
+    }
+    Ok(res.map_err(map_err)?.for_window())
 }
 
 #[tauri::command]
