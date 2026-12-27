@@ -387,6 +387,9 @@ fn verify_external_roots_inner(
     }
 
     crate::match_backup_case(db, &mut manifest, &ext_lower_groups, &local_lower_groups)?;
+    crate::protect_recovered_sidecars(db, local_root, &local_lower_groups, |key| {
+        &local_map[key].abs_path
+    })?;
 
     let mut keys: Vec<&String> = local_map
         .keys()
@@ -551,9 +554,6 @@ fn verify_external_roots_inner(
             continue;
         }
 
-        if let Some(l) = loc {
-            crate::protect_recovered_sidecar(db, manifest.get(rel), &l.abs_path)?;
-        }
         match (loc, ext) {
             (Some(l), None) => {
                 // Compare a case-only difference once, under the backup name.
@@ -793,10 +793,10 @@ fn verify_external_roots_inner(
 
     db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
-        let _ = db.upsert_manifest_entries(&first_sync_tombstones);
+        db.upsert_manifest_entries(&first_sync_tombstones)?;
     }
     if !new_tombstones.is_empty() {
-        let _ = db.mark_local_tombstones("external", &profile.id, &new_tombstones);
+        db.mark_local_tombstones("external", &profile.id, &new_tombstones)?;
     }
     if !auto_applied_update_ids.is_empty() {
         let _ =

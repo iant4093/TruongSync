@@ -1299,6 +1299,9 @@ fn verify_cloud_inner(
     }
 
     crate::match_backup_case(db, &mut manifest, &remote_lower_groups, &local_lower_groups)?;
+    crate::protect_recovered_sidecars(db, local_root, &local_lower_groups, |key| {
+        &local_map[key].abs_path
+    })?;
     let mut needed = Vec::new();
     for (rel, r) in &remote_map {
         if r.md5.is_some() || dup_remote_set.contains(rel) {
@@ -1588,9 +1591,6 @@ fn verify_cloud_inner(
             continue;
         }
 
-        if let Some(l) = loc {
-            crate::protect_recovered_sidecar(db, manifest.get(rel), &l.abs_path)?;
-        }
         match (loc, rem) {
             (Some(l), None) => {
                 // Compare a case-only difference once, under the backup name.
@@ -1871,10 +1871,10 @@ fn verify_cloud_inner(
 
     db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
-        let _ = db.upsert_manifest_entries(&first_sync_tombstones);
+        db.upsert_manifest_entries(&first_sync_tombstones)?;
     }
     if !new_tombstones.is_empty() {
-        let _ = db.mark_local_tombstones("cloud", &profile.id, &new_tombstones);
+        db.mark_local_tombstones("cloud", &profile.id, &new_tombstones)?;
     }
     if !auto_applied_update_ids.is_empty() {
         let _ = db.mark_intentional_updates_applied(&auto_applied_update_ids, "cloud", &profile.id);

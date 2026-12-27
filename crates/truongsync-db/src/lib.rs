@@ -890,6 +890,31 @@ impl DbHandle {
         Ok(())
     }
 
+    // A different backup of the same library may be the only one that saw a deletion.
+    pub fn deleted_sidecars(&self) -> Result<Vec<(String, String, String, String)>> {
+        let conn = self.conn.lock();
+        // Start with the small profile lists so SQLite uses the full manifest index.
+        let mut stmt = conn.prepare(
+            "SELECT p.kind, p.id, p.local_root, m.rel_path
+             FROM (SELECT 'cloud' AS kind, id, local_root FROM cloud_profiles
+                   UNION ALL SELECT 'external', id, local_root FROM external_profiles) p
+             CROSS JOIN sync_manifest m
+             WHERE m.profile_kind = p.kind AND m.profile_id = p.id
+               AND m.state = 'local_tombstone' AND m.rel_path LIKE '%.xmp'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_sidecar_returned(&self, kind: &str, id: &str, rel: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "UPDATE sync_manifest SET state = 'conflict'
+             WHERE profile_kind = ?1 AND profile_id = ?2 AND rel_path = ?3 AND state = 'local_tombstone'",
+            params![kind, id, rel],
+        )?;
+        Ok(())
+    }
+
     pub fn remember_restored_sidecar(&self, path: &str, hash: &str) -> Result<()> {
         self.conn.lock().execute(
             "INSERT INTO restored_sidecars(path, md5_hash) VALUES (?1, ?2)

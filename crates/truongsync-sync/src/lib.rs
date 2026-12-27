@@ -268,16 +268,27 @@ fn sidecar_key(path: &Path) -> String {
     normalize_rel_path(&canonical_or_norm(path).to_string_lossy()).to_lowercase()
 }
 
-// A manual recovery after a known deletion has the same risk as Restore.
-// Remember these bytes before the deletion entry becomes a conflict.
-fn protect_recovered_sidecar(
+// A manual recovery has the same risk as Restore, even when only another
+// backup saw the deletion. Remember the returning bytes once so subsequent
+// edits are still eligible to sync to both targets.
+fn protect_recovered_sidecars<'a>(
     db: &DbHandle,
-    previous: Option<&ManifestEntry>,
-    path: &Path,
+    root: &Path,
+    local: &HashMap<String, Vec<String>>,
+    path_for: impl Fn(&str) -> &'a Path,
 ) -> anyhow::Result<()> {
-    if is_sidecar(path) && previous.is_some_and(|m| m.state == "local_tombstone") {
+    for (kind, id, base, rel) in db.deleted_sidecars()? {
+        let original = cloud::join_rel_path(Path::new(base.trim()), &rel);
+        let Some(name) = truongsync_db::models::relative_normalized(root, &original) else {
+            continue;
+        };
+        let Some([key]) = local.get(&name.to_lowercase()).map(Vec::as_slice) else {
+            continue;
+        };
+        let path = path_for(key);
         let hash = truongsync_geo::exiftool::compute_file_md5(path)?;
         db.remember_restored_sidecar(&sidecar_key(path), &hash)?;
+        db.mark_sidecar_returned(&kind, &id, &rel)?;
     }
     Ok(())
 }

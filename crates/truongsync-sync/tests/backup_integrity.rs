@@ -285,14 +285,14 @@ fn restored_xmp_cannot_roll_back_another_targets_edit() {
     if resolve_rclone_binary(None).is_none() {
         return;
     }
-    for newer_cloud in [false, true] {
+    for (newer_cloud, manual) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut lib = Library::new();
         let remote = lib.backup.clone();
         lib.backup = lib.dir.path().join("drive");
-        let newer = if newer_cloud {
-            remote
+        let (newer, older) = if newer_cloud {
+            (remote, lib.backup.clone())
         } else {
-            lib.backup.clone()
+            (lib.backup.clone(), remote)
         };
         let name = "DSCN0020.xmp";
         let five = XMP.replace("Rating=\"1\"", "Rating=\"5\"");
@@ -303,11 +303,16 @@ fn restored_xmp_cannot_roll_back_another_targets_edit() {
         assert_eq!(lib.sync(newer_cloud, false), (0, 0));
         assert_eq!(fs::read_to_string(newer.join(name)).unwrap(), five);
         fs::remove_file(lib.local.join(name)).unwrap();
-        // Exercise both cases, with and without an intervening deletion check.
-        if newer_cloud {
-            assert_eq!(lib.sync(newer_cloud, false), (0, 0));
+        if manual {
+            // Only the older target observed the deletion before a manual recovery.
+            assert_eq!(lib.sync(!newer_cloud, false), (0, 0));
+            fs::copy(older.join(name), lib.local.join(name)).unwrap();
+        } else {
+            if newer_cloud {
+                assert_eq!(lib.sync(newer_cloud, false), (0, 0));
+            }
+            assert_eq!(lib.sync(!newer_cloud, true), (1, 0));
         }
-        assert_eq!(lib.sync(!newer_cloud, true), (1, 0));
         lib.db = DbHandle::open(&lib.dir.path().join("state.db")).unwrap();
         for _ in 0..2 {
             assert_eq!(lib.sync(newer_cloud, false), (0, 1));
@@ -1444,4 +1449,24 @@ fn importing_an_account_preserves_existing_remotes_and_rejects_ambiguous_names()
     .unwrap();
     assert!(import_rclone_config(&new, &lib.conf).is_err());
     assert_eq!(fs::read(&lib.conf).unwrap(), original);
+}
+
+#[test]
+fn a_deleted_xmp_cannot_block_edits_in_another_library() {
+    let first = Library::new();
+    let mut other = Library::new();
+    other.db = first.db.clone();
+    other.drive = drive_profile(&other.db, &other.local);
+    let name = "DSCN0020.XMP";
+    for lib in [&first, &other] {
+        lib.write(name, XMP, 1_700_000_000);
+        assert_eq!(lib.drive_sync().pushed_count, 1);
+    }
+    fs::remove_file(first.local.join(name)).unwrap();
+    assert_eq!(first.full_conflicts(false), 0);
+    let five = XMP.replace("Rating=\"1\"", "Rating=\"5\"");
+    other.write(name, &five, 1_700_000_001);
+    assert_eq!(other.sync(false, false), (0, 0));
+    other.assert_backup(name, &five);
+    assert_eq!(first.db.deleted_sidecars().unwrap().len(), 1);
 }
