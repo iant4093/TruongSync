@@ -211,6 +211,8 @@ pub struct ImportPlanItem {
     #[serde(skip)]
     library_root: PathBuf,
     #[serde(skip)]
+    source_root: PathBuf,
+    #[serde(skip)]
     source_stamp: Option<FileStamp>,
     pub source_path: String,
     pub dest_path: String,
@@ -776,13 +778,15 @@ pub fn run_preflight_checks(
     run_selected_preflight(scan, dest_root, is_move, None, true)
 }
 
-fn move_stays_on_source(scan: &CardScanResult, dest: &Path) -> bool {
-    let source = Path::new(&scan.source_root);
-    if dest
-        .ancestors()
+fn inside_source(source: &Path, dest: &Path) -> bool {
+    dest.ancestors()
         .find(|p| p.exists())
         .is_some_and(|p| relative_normalized(source, p).is_some())
-    {
+}
+
+fn move_stays_on_source(scan: &CardScanResult, dest: &Path) -> bool {
+    let source = Path::new(&scan.source_root);
+    if inside_source(source, dest) {
         return true;
     }
     // Browsing into DCIM instead of selecting a detected card skips the volume ID.
@@ -1064,6 +1068,7 @@ pub fn build_import_plan_with_options(
         items.push(ImportPlanItem {
             source_stamp: f.stamp,
             library_root: dest_root.to_path_buf(),
+            source_root: PathBuf::from(&scan.source_root),
             source_path: f.path.clone(),
             dest_path: dest_dir.join(&final_filename).to_string_lossy().to_string(),
             shoot_root: shoot_root.to_string_lossy().to_string(),
@@ -1188,13 +1193,29 @@ where
     let bytes_total: u64 = plan.iter().map(|p| p.size_bytes).sum();
     let unique_dirs: HashSet<_> = plan
         .iter()
-        .filter_map(|p| Some((&p.library_root, Path::new(&p.dest_path).parent()?)))
+        .filter_map(|p| {
+            Some((
+                &p.source_root,
+                &p.library_root,
+                Path::new(&p.dest_path).parent()?,
+            ))
+        })
         .collect();
-    let mut numbered = HashMap::new();
-    for (root, d) in unique_dirs {
-        if is_move {
+    if is_move {
+        // The library itself may be outside the source while a template like
+        // {Year}/{ShootName} points back into it. Check every folder before writing.
+        for &(source, root, d) in &unique_dirs {
             ensure_no_symlink_ancestors(root, d)?;
+            if inside_source(source, d) {
+                return Err(anyhow!(
+                    "Move destination is inside the source folder: {}",
+                    d.display()
+                ));
+            }
         }
+    }
+    let mut numbered = HashMap::new();
+    for (_, _, d) in unique_dirs {
         std::fs::create_dir_all(d)
             .with_context(|| format!("failed to create destination folder {}", d.display()))?;
         index_numbered_files(d, &mut numbered)?;
@@ -2108,6 +2129,26 @@ mod tests {
         assert_eq!(scan.unreadable_files.len(), 1);
         assert!(scan.unreadable_files[0].contains("DSCN0020.RAW"));
         assert_eq!(scan.files.len(), 1);
+    }
+
+    #[test]
+    fn move_rejects_a_template_leading_back_into_the_source() {
+        let library = tempdir().unwrap();
+        let source = library.path().join("Trip");
+        std::fs::create_dir(&source).unwrap();
+        let photo = source.join("DSCN0020.JPG");
+        std::fs::write(&photo, COMPANION).unwrap();
+        let plan = test_plan(&source, library.path());
+        assert_eq!(plan.len(), 1);
+        let result = execute_import_plan(&plan, true, 2, true, &CancellationToken::new(), |_| {});
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&photo).unwrap(), COMPANION);
+        assert!(!source.join("JPEG").exists());
+
+        let safe = test_plan(&source, &library.path().join("Other"));
+        execute_import_plan(&safe, true, 2, true, &CancellationToken::new(), |_| {}).unwrap();
+        assert_eq!(std::fs::read(&safe[0].dest_path).unwrap(), COMPANION);
+        assert!(!photo.exists());
     }
 
     #[test]

@@ -7,8 +7,8 @@
 //! Security & lifecycle guarantees:
 //! - Frontend never gets raw `updater` or `process` plugin permissions.
 //! - Concurrent installs are blocked via an atomic lock guard.
-//! - Active background jobs/sidecars are quiesced and cancelled BEFORE `update.install(bytes)`
-//!   swaps the macOS `.app` bundle or launches the Windows NSIS installer.
+//! - Jobs can continue during download. Installation waits for the app to be idle
+//!   and prevents new jobs from starting while the app is being replaced.
 //! - Download progress is throttled (~256 KiB chunks) to avoid flooding the WebView IPC bridge.
 
 use serde::Serialize;
@@ -27,7 +27,7 @@ pub struct UpdateFeedStatus {
 /// Minimal state contract expected from your app's `AppState`.
 pub trait UpdaterAppState: Send + Sync + 'static {
     fn try_lock_update(&self) -> Option<UpdateLockGuard>;
-    fn enter_update_quiesce(&self) -> UpdateLockGuard;
+    fn try_enter_update_quiesce(&self, auto: bool) -> Result<UpdateLockGuard, String>;
     fn begin_shutdown(&self);
     fn cancel_all_and_wait(&self, timeout: std::time::Duration);
     fn data_dir(&self) -> &std::path::Path;
@@ -183,6 +183,7 @@ pub async fn install_update<S: UpdaterAppState>(app: AppHandle, auto: bool) -> R
     } else {
         None
     };
+    let _quiesce_guard = state.try_enter_update_quiesce(auto)?;
     // Tells the next launch how to open (see `take_post_update_marker`).
     let marker: &[u8] = match hidden {
         None => b"1",
@@ -191,8 +192,6 @@ pub async fn install_update<S: UpdaterAppState>(app: AppHandle, auto: bool) -> R
     };
     let _ = std::fs::write(&marker_path, marker);
 
-    // Quiesce new background jobs and stop active workers before replacing the app bundle.
-    let _quiesce_guard = state.enter_update_quiesce();
     let cancel_app = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Some(st) = cancel_app.try_state::<S>() {

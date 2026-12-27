@@ -17,6 +17,7 @@ quick-xml.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 truongsync-db.workspace = true
@@ -25,6 +26,3 @@ walkdir.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

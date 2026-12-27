@@ -338,6 +338,36 @@ fn restored_xmp_cannot_roll_back_another_targets_edit() {
 }
 
 #[test]
+fn first_edit_after_restore_can_sync_to_both_backups() {
+    if resolve_rclone_binary(None).is_none() {
+        return;
+    }
+    for cloud in [false, true] {
+        let mut lib = Library::new();
+        let remote = lib.backup.clone();
+        lib.backup = lib.dir.path().join("drive");
+        let name = "DSCN0020.xmp";
+        lib.write(name, XMP, 1_700_000_000);
+        assert_eq!(lib.drive_sync().pushed_count, 1);
+        assert_eq!(lib.cloud_sync().uploaded_count, 1);
+        fs::remove_file(lib.local.join(name)).unwrap();
+        for target in [false, true] {
+            assert_eq!(lib.sync(target, false), (0, 0));
+        }
+        assert_eq!(lib.sync(cloud, true), (1, 0));
+        // No intervening sync or check before opening the editor.
+        let edited = XMP.replace("Rating=\"1\"", "Rating=\"3\"");
+        lib.write(name, &edited, 1_700_000_001);
+        for target in [cloud, !cloud] {
+            assert_eq!(lib.sync(target, false), (0, 0));
+            assert_eq!(lib.full_conflicts(target), 0);
+        }
+        lib.assert_backup(name, &edited);
+        assert_eq!(fs::read_to_string(remote.join(name)).unwrap(), edited);
+    }
+}
+
+#[test]
 fn failed_checks_replace_stale_success_without_advancing_verification() {
     let lib = Library::new();
     let drive = |token: &CancellationToken| {
@@ -458,7 +488,7 @@ fn equivalent_backup_folders_keep_deletion_history() {
         let save = |lib: &mut Library, path: &str| {
             if cloud {
                 lib.cloud.remote_path = path.into();
-                lib.db.upsert_cloud_profile(&lib.cloud).unwrap();
+                save_cloud_profile(&lib.db, &mut lib.cloud, &lib.conf).unwrap();
             } else {
                 lib.drive.relative_dest_path = path.into();
                 lib.db.upsert_external_profile(&lib.drive).unwrap();
@@ -473,14 +503,30 @@ fn equivalent_backup_folders_keep_deletion_history() {
         fs::write(lib.backup.join(name), "cut").unwrap();
         assert_eq!(lib.sync(cloud, true), (0, 1));
         save(&mut lib, "Photos//Trip");
-        if cfg!(windows) && !cloud {
-            save(&mut lib, "photos\\trip");
+        if cfg!(windows) {
+            if cloud {
+                save(&mut lib, "photos/trip");
+            } else {
+                save(&mut lib, "E:\\Photos\\Trip");
+                save(&mut lib, "photos\\trip.");
+            }
         }
         assert_eq!(lib.sync(cloud, false), (0, 1));
         assert!(!lib.local.join(name).exists());
         assert_eq!(lib.sync(cloud, true), (0, 1));
         if cloud {
-            save(&mut lib, "photos/trip");
+            // Profiles can be saved offline. Only their folder comparison needs the provider.
+            for provider in ["onedrive", "dropbox", "drive"] {
+                fs::write(&lib.conf, format!("[testbackup]\ntype = {provider}\n")).unwrap();
+                save(&mut lib, "photos/trip");
+                if provider != "drive" {
+                    assert!(lib
+                        .db
+                        .load_manifest_map("cloud", &lib.cloud.id)
+                        .unwrap()
+                        .contains_key(name));
+                }
+            }
             assert!(lib
                 .db
                 .load_manifest_map("cloud", &lib.cloud.id)
@@ -537,6 +583,34 @@ fn missing_backup_cannot_bless_a_damaged_local_original() {
         }
         assert_eq!(lib.sync(cloud, true), (3, 0));
         assert_eq!(lib.full_conflicts(cloud), 0);
+    }
+}
+
+#[test]
+fn case_only_conflict_cannot_become_an_automatic_download() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let lib = Library::new();
+        lib.write("other.jpg", "same", 1_700_000_000);
+        for name in ["good", "changed", "short"] {
+            lib.write(&format!("{name}.jpg"), "local!", 1_700_000_000);
+            fs::write(lib.backup.join(format!("{name}.JPG")), "intact").unwrap();
+        }
+        assert_eq!(lib.sync(cloud, false), (0, 3));
+        for name in ["good", "changed", "short"] {
+            fs::remove_file(lib.local.join(format!("{name}.jpg"))).unwrap();
+        }
+        fs::write(lib.backup.join("changed.JPG"), "broken").unwrap();
+        fs::write(lib.backup.join("short.JPG"), "cut").unwrap();
+        assert_eq!(lib.full_conflicts(cloud), 2);
+        assert_eq!(lib.sync(cloud, false).0, 0);
+        assert_eq!(lib.sync(cloud, true), (1, 2));
+        assert_eq!(fs::read(lib.local.join("good.JPG")).unwrap(), b"intact");
+        for name in ["changed.JPG", "short.JPG"] {
+            assert!(!lib.local.join(name).exists());
+        }
     }
 }
 
@@ -1173,6 +1247,79 @@ fn use_no_hash_backend(lib: &Library, bin: &Path) {
     .unwrap();
 }
 
+fn replace_remote_photo(lib: &Library, bin: &Path, bytes: &str) {
+    let file = lib.dir.path().join("source.jpg");
+    fs::write(&file, bytes).unwrap();
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg(&lib.conf)
+        .args(["copyto", "--ignore-times"])
+        .arg(file)
+        .arg("testbackup:files/photo.jpg")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn full_check_after_size_only_check_pins_first_conflicting_backup() {
+    let Some(bin) = resolve_rclone_binary(None) else {
+        return;
+    };
+    let lib = Library::new();
+    use_no_hash_backend(&lib, &bin);
+    lib.write("photo.jpg", "local!", 1_700_000_000);
+    replace_remote_photo(&lib, &bin, "intact");
+    assert_eq!(lib.check(false).size_only_count, 1);
+    assert_eq!(lib.full_conflicts(true), 1);
+    fs::remove_file(lib.local.join("photo.jpg")).unwrap();
+    replace_remote_photo(&lib, &bin, "broken");
+    assert_eq!(lib.full_conflicts(true), 1);
+    assert_eq!(lib.sync(true, true), (0, 1));
+    assert!(!lib.local.join("photo.jpg").exists());
+    replace_remote_photo(&lib, &bin, "intact");
+    assert_eq!(lib.sync(true, true), (1, 0));
+}
+
+#[test]
+fn upload_without_native_md5_must_confirm_the_actual_bytes() {
+    let Some(bin) = resolve_rclone_binary(None) else {
+        return;
+    };
+    let lib = Library::new();
+    use_no_hash_backend(&lib, &bin);
+    lib.write("photo.jpg", "camera", 1_700_000_000);
+    let replaced = std::sync::atomic::AtomicBool::new(false);
+    let result = sync_cloud_profile_with_progress(
+        &lib.cloud,
+        &lib.db,
+        &AppSettings::default(),
+        &lib.conf,
+        false,
+        &CancellationToken::new(),
+        |u| {
+            // A concurrent writer wins after the scan, before rclone copies.
+            if u.message.starts_with("Uploading")
+                && !replaced.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                replace_remote_photo(&lib, &bin, "edited");
+            }
+        },
+    )
+    .unwrap();
+    assert!(replaced.into_inner());
+    assert_eq!(result.uploaded_count, 0);
+    assert_eq!((result.conflicts_count, result.failed_count), (1, 0));
+    assert_eq!(lib.sync(true, false), (0, 1));
+    fs::remove_file(lib.local.join("photo.jpg")).unwrap();
+    assert_eq!(lib.sync(true, true), (0, 1));
+    assert!(!lib.local.join("photo.jpg").exists());
+}
+
 #[test]
 fn normal_cloud_pull_without_native_md5_keeps_the_download_hash() {
     let Some(bin) = resolve_rclone_binary(None) else {
@@ -1181,29 +1328,12 @@ fn normal_cloud_pull_without_native_md5_keeps_the_download_hash() {
     let lib = Library::new();
     use_no_hash_backend(&lib, &bin);
     let local = lib.local.join("photo.jpg");
-    let replace_remote = |bytes: &str| {
-        let file = lib.dir.path().join("source.jpg");
-        fs::write(&file, bytes).unwrap();
-        let out = std::process::Command::new(&bin)
-            .arg("--config")
-            .arg(&lib.conf)
-            .args(["copyto", "--ignore-times"])
-            .arg(file)
-            .arg("testbackup:files/photo.jpg")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    replace_remote("intact");
+    replace_remote_photo(&lib, &bin, "intact");
     assert_eq!(lib.sync(true, false), (1, 0));
     assert_eq!(fs::read_to_string(&local).unwrap(), "intact");
     fs::remove_file(&local).unwrap();
     assert_eq!(lib.sync(true, false), (0, 0));
-    replace_remote("broken");
+    replace_remote_photo(&lib, &bin, "broken");
     assert_eq!(lib.full_conflicts(true), 1);
     assert_eq!(lib.sync(true, true), (0, 1));
     assert!(!local.exists());
@@ -1319,6 +1449,19 @@ fn coolpix_copy_geotag_repeat_and_move() {
             fs::copy(samples.join(&name), card.join(&name)).unwrap();
         }
     }
+    // A camera-clock correction on the companion applies to the whole pair.
+    let exiftool = truongsync_geo::exiftool::resolve_exiftool_binary(None).unwrap();
+    let corrected = std::process::Command::new(exiftool)
+        .args([
+            "-config",
+            "",
+            "-overwrite_original",
+            "-OffsetTimeOriginal=+07:00",
+        ])
+        .arg(card.join("DSCN0020.JPG"))
+        .output()
+        .unwrap();
+    assert!(corrected.status.success());
     let settings = AppSettings::default();
     let cancel = CancellationToken::new();
     let scan = scan_media_source(&card, &settings).unwrap();
@@ -1375,12 +1518,41 @@ fn coolpix_copy_geotag_repeat_and_move() {
     assert_eq!(sync_drive().pushed_count, 8);
     assert_eq!(lib.cloud_sync().uploaded_count, 8);
 
+    // Reimport a pair that only the backups still have. Inline geotagging
+    // must handle both new files and the six local duplicates.
+    for path in &first.dest_photo_paths {
+        if path.contains("DSCN0020.") {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let reimport = copy();
+    assert_eq!(
+        (
+            reimport.files_moved,
+            reimport.files_skipped,
+            reimport.files_failed
+        ),
+        (2, 6, 0)
+    );
+
     let mut gpx = load_gpx_files(&[]).unwrap();
     let preview = |track: &truongsync_geo::gpx::ParsedGpx| {
-        build_geotag_plan(&first.dest_photo_paths, track, 0, 900, false, &settings).unwrap()
+        build_geotag_plan(&reimport.dest_photo_paths, track, 0, 900, false, &settings).unwrap()
     };
     let raw = preview(&gpx);
     assert_eq!(raw.already_tagged_count, 0);
+    let pair: Vec<_> = raw
+        .items
+        .iter()
+        .filter(|i| i.filename.starts_with("DSCN0020."))
+        .collect();
+    assert_eq!(pair.len(), 2);
+    for item in pair {
+        assert_eq!(
+            item.capture_time_utc.as_deref(),
+            Some("2012-12-07T15:18:04+00:00")
+        );
+    }
     let mut points: Vec<_> = raw
         .items
         .iter()
@@ -1398,9 +1570,7 @@ fn coolpix_copy_geotag_repeat_and_move() {
     let tags = write_geotags_batch(&matches.items, None, true, &cancel, |_, _, _| {}).unwrap();
     assert_eq!(tags.tagged_count, 8, "{:?}", tags.failures);
     for rec in tags.updated_records {
-        rec.remember_copy(db).unwrap();
-        db.record_intentional_update(&rec.path, &rec.pre_md5, &rec.post_md5, "gps_backfill")
-            .unwrap();
+        rec.remember_edit(db, true).unwrap();
     }
     assert_eq!(sync_drive().backfill_replaced_count, 8);
     assert_eq!(lib.cloud_sync().backfill_replaced_count, 8);

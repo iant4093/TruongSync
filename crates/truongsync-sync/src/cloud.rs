@@ -553,6 +553,52 @@ fn config_sections(txt: &str) -> Result<Vec<(String, String)>> {
     Ok(sections)
 }
 
+fn case_insensitive_remote(conf: &Path, name: &str) -> bool {
+    let Some(section) = std::fs::read_to_string(conf)
+        .ok()
+        .and_then(|text| config_sections(&text).ok())
+        .and_then(|sections| sections.into_iter().find(|(remote, _)| remote == name))
+        .map(|(_, body)| body)
+    else {
+        return false;
+    };
+    let option = |key: &str| {
+        section
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, value)| value.trim())
+    };
+    match option("type") {
+        Some("onedrive" | "dropbox") => true,
+        Some("local") => cfg!(windows),
+        Some("alias") => {
+            cfg!(windows) && option("remote").is_some_and(|p| Path::new(p).is_absolute())
+        }
+        _ => false,
+    }
+}
+
+/// Keep the original folder spelling and its restore checks when only case
+/// changed on a case-insensitive provider. Drive can have both folders.
+pub fn save_cloud_profile(
+    db: &DbHandle,
+    profile: &mut CloudProfile,
+    conf: &Path,
+) -> Result<String> {
+    if let Some(old) = db.get_cloud_profile(&profile.id)? {
+        if old.remote_name == profile.remote_name
+            && old.remote_path != profile.remote_path
+            && truongsync_db::backup_folder(&old.remote_path).to_lowercase()
+                == truongsync_db::backup_folder(&profile.remote_path).to_lowercase()
+            && case_insensitive_remote(conf, &profile.remote_name)
+        {
+            profile.remote_path = old.remote_path;
+        }
+    }
+    db.upsert_cloud_profile(profile)
+}
+
 /// Merge new accounts without replacing any existing account or redirecting its profiles.
 pub fn import_rclone_config(source_conf: &Path, managed_conf: &Path) -> Result<Vec<String>> {
     if !source_conf.is_file() {
@@ -1020,6 +1066,9 @@ fn download_hashes(
     paths: &[&str],
     cancel: &CancellationToken,
 ) -> Result<HashMap<String, String>> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut file = NamedTempFile::new()?;
     for path in paths {
         if path.contains(['\r', '\n']) {
@@ -1335,7 +1384,8 @@ fn verify_cloud_inner(
                 (crate::is_sidecar(rel) || !crate::unchanged_local(previous, l.size, l.mtime_unix))
                     && compute_file_md5(&l.abs_path).is_ok_and(|cur| !cur.eq_ignore_ascii_case(old))
             });
-        if (previous.is_none() && l.size != r.size)
+        if (l.size != r.size
+            && previous.is_none_or(|m| m.md5_hash.is_none() && m.size_bytes == r.size as i64))
             || ((deep_md5 || local_rel != rel) && l.size == r.size)
             || intentional_by_rel.contains_key(rel)
             || changed
@@ -1687,6 +1737,15 @@ fn verify_cloud_inner(
                         up_to_date_count += 1;
                         record_match(rel, l, r, &mut manifest_changes);
                     } else {
+                        crate::remember_conflict(
+                            &mut manifest_changes,
+                            manifest.get(rel),
+                            "cloud",
+                            &profile.id,
+                            rel,
+                            r.size,
+                            r.md5.as_deref(),
+                        );
                         conflicts.push(SyncDiffItem {
                             rel_path: rel.clone(),
                             direction: "conflict".into(),
@@ -2550,6 +2609,7 @@ where
             }
         }
         db.upsert_manifest_entries(&dl_entries)?;
+        crate::finish_restored_sidecars(db, local_root, &dl_entries)?;
     }
 
     if cancel.is_cancelled() {
@@ -2594,7 +2654,7 @@ where
         let mut uploaded = Vec::new();
         let mut upload_entry = |item: &SyncDiffItem,
                                 local: &LocalFileMeta,
-                                remote_hash: Option<String>|
+                                remote_hash: Option<&str>|
          -> Result<ManifestEntry> {
             let meta = local.abs_path.symlink_metadata()?;
             if !meta.is_file()
@@ -2604,8 +2664,9 @@ where
                 return Err(anyhow!("Local file changed during upload"));
             }
             // Another client can edit an early file while the rest of the batch uploads.
+            let remote_hash = remote_hash.context("Could not verify uploaded bytes")?;
             let hash = compute_file_md5(&local.abs_path)?;
-            let changed = remote_hash.is_some_and(|h| !h.eq_ignore_ascii_case(&hash))
+            let changed = !remote_hash.eq_ignore_ascii_case(&hash)
                 || ctx
                     .transfer_hashes
                     .get(&item.rel_path)
@@ -2713,6 +2774,14 @@ where
                     cancel,
                 )?;
                 let duplicates: HashSet<_> = duplicates.into_iter().collect();
+                // Without a native checksum rclone can skip a same-size file
+                // that appeared after the scan. Read back just these uploads.
+                let needed: Vec<_> = received
+                    .values()
+                    .filter(|r| r.md5.is_none())
+                    .map(|r| r.raw_path.as_str())
+                    .collect();
+                let hashes = download_hashes(&bin, managed_conf, &remote, &needed, cancel)?;
                 for (item, local) in batch_ul {
                     if cancel.is_cancelled() {
                         return Err(anyhow!("Sync cancelled."));
@@ -2721,7 +2790,10 @@ where
                         .get(&item.rel_path)
                         .filter(|r| r.size == local.size && !duplicates.contains(&item.rel_path))
                         .context("Cloud copy missing, ambiguous or the wrong size")
-                        .and_then(|r| upload_entry(item, local, r.md5.clone()));
+                        .and_then(|r| {
+                            let hash = r.md5.as_ref().or_else(|| hashes.get(&item.rel_path));
+                            upload_entry(item, local, hash.map(String::as_str))
+                        });
                     match result {
                         Ok(entry) => uploaded.push(entry),
                         Err(err) => {
@@ -2763,7 +2835,7 @@ where
                     &loc_meta.raw_rel,
                     cancel,
                 )?;
-                match upload_entry(item, loc_meta, hash) {
+                match upload_entry(item, loc_meta, hash.as_deref()) {
                     Ok(entry) => uploaded.push(entry),
                     Err(err) => {
                         upload_failed += 1;

@@ -32,8 +32,30 @@ pub fn backup_folder(path: &str) -> String {
         .join("/")
 }
 
+/// Compare the relative destination exactly as it is joined to the mounted volume.
+pub fn drive_destination(path: &str) -> String {
+    path.trim()
+        .split(['/', '\\'])
+        .filter(|part| {
+            matches!(
+                Path::new(part).components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+        })
+        .map(|part| {
+            if cfg!(windows) {
+                part.trim_end_matches(['.', ' '])
+            } else {
+                part
+            }
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn drive_folder(path: &str) -> String {
-    let folder = backup_folder(path);
+    let folder = drive_destination(path);
     if cfg!(windows) {
         folder.to_lowercase()
     } else {

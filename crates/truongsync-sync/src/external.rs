@@ -174,15 +174,8 @@ fn scan_dir(
 
 pub fn resolve_external_target(profile: &ExternalProfile) -> Option<(DetectedVolume, PathBuf)> {
     let vol = find_mounted_volume(&profile.volume_uuid, &profile.volume_label)?;
-    let rel = profile
-        .relative_dest_path
-        .trim()
-        .trim_start_matches(['/', '\\']);
-    let dest = if rel.is_empty() {
-        PathBuf::from(&vol.mount_path)
-    } else {
-        join_rel_path(Path::new(&vol.mount_path), rel)
-    };
+    let rel = truongsync_db::drive_destination(&profile.relative_dest_path);
+    let dest = join_rel_path(Path::new(&vol.mount_path), &rel);
     Some((vol, dest))
 }
 
@@ -591,14 +584,23 @@ fn verify_external_roots_inner(
             (None, Some(e)) => {
                 if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
                     let l = &local_map[loc_variant];
-                    let matched = (l.size == e.size)
-                        .then(|| lookup_md5(&l.abs_path).ok())
-                        .flatten()
-                        .filter(|lm| lookup_md5(&e.abs_path).as_ref() == Ok(lm));
+                    let observed = lookup_md5(&e.abs_path).ok();
+                    let matched = observed.as_ref().filter(|hash| {
+                        l.size == e.size && lookup_md5(&l.abs_path).as_ref() == Ok(*hash)
+                    });
                     if let Some(hash) = matched {
                         up_to_date_count += 1;
-                        record_match(rel, l, hash, &mut manifest_changes);
+                        record_match(rel, l, hash.clone(), &mut manifest_changes);
                     } else {
+                        crate::remember_conflict(
+                            &mut manifest_changes,
+                            manifest.get(rel),
+                            "external",
+                            &profile.id,
+                            rel,
+                            e.size,
+                            observed.as_deref(),
+                        );
                         conflicts.push(SyncDiffItem {
                             rel_path: rel.clone(),
                             direction: "conflict".into(),
@@ -763,7 +765,7 @@ fn verify_external_roots_inner(
                     }
                 }
                 let previous = manifest.get(rel);
-                let observed = if previous.is_none() {
+                let observed = if previous.is_none_or(|m| m.md5_hash.is_none()) {
                     lookup_md5(&e.abs_path).ok()
                 } else {
                     None
@@ -1742,7 +1744,11 @@ where
         );
     });
 
-    db.upsert_manifest_entries(&ok_entries.into_inner())?;
+    let entries = ok_entries.into_inner();
+    db.upsert_manifest_entries(&entries)?;
+    if !pulls.is_empty() {
+        crate::finish_restored_sidecars(db, local_root, &entries)?;
+    }
     let applied_ids = applied_update_ids.lock().clone();
     if !applied_ids.is_empty() {
         let _ = db.mark_intentional_updates_applied(&applied_ids, "external", &profile.id);
