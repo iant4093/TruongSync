@@ -651,7 +651,7 @@ fn extract_bayer_quad(
 /// Estimates `AsShotNeutral` `(r, 1.0, b)` matching the Python reference converter:
 /// 1. Compares central non-clipped linear RGB means of the RAW Bayer quads against linearized sRGB
 ///    pixels decoded from the companion JPEG via `zune-jpeg`.
-/// 2. Falls back to gray-world directly from the RAW Bayer quads if the JPEG is missing/unreadable.
+/// 2. Falls back to gray-world for RAW-only shots or scenes with too few neutral pixels.
 /// 3. Falls back to `(0.67, 1.0, 0.42)`.
 pub fn estimate_as_shot_neutral(
     pixels: &[u16],
@@ -659,13 +659,13 @@ pub fn estimate_as_shot_neutral(
     h: usize,
     bayer: BayerPattern,
     jpg_bytes: Option<&[u8]>,
-) -> (f64, f64, f64) {
+) -> Result<(f64, f64, f64)> {
     let ch = h / 2;
     let cw = w / 2;
 
     if let Some(jbytes) = jpg_bytes {
-        if let Some(wb) = estimate_wb_from_companion_jpeg(pixels, w, ch, cw, bayer, jbytes) {
-            return wb;
+        if let Some(wb) = estimate_wb_from_companion_jpeg(pixels, w, ch, cw, bayer, jbytes)? {
+            return Ok(wb);
         }
     }
 
@@ -689,11 +689,11 @@ pub fn estimate_as_shot_neutral(
         let gm = sum_g / cnt as f64;
         let rm = sum_r / cnt as f64;
         let bm = sum_b / cnt as f64;
-        return ((rm / gm).clamp(0.3, 1.2), 1.0, (bm / gm).clamp(0.2, 1.2));
+        return Ok(((rm / gm).clamp(0.3, 1.2), 1.0, (bm / gm).clamp(0.2, 1.2)));
     }
 
     // Fallback #2: verified Coolpix S9300 daylight default
-    (0.67, 1.0, 0.42)
+    Ok((0.67, 1.0, 0.42))
 }
 
 fn build_srgb_to_linear_lut() -> [f64; 256] {
@@ -716,7 +716,19 @@ fn estimate_wb_from_companion_jpeg(
     cw: usize,
     bayer: BayerPattern,
     jpg_bytes: &[u8],
-) -> Option<(f64, f64, f64)> {
+) -> Result<Option<(f64, f64, f64)>> {
+    // Decode once, even in dark scenes. A forgiving decoder can fill in a
+    // truncated image and silently give the DNG the wrong white balance.
+    let opts = DecoderOptions::default()
+        .set_strict_mode(true)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpg_bytes), opts);
+    let rgb = decoder
+        .decode()
+        .map_err(|e| anyhow!("Damaged Coolpix companion JPEG: {e}"))?;
+    let info = decoder.info().context("Missing Coolpix JPEG dimensions")?;
+    let jw = usize::from(info.width);
+    let jh = usize::from(info.height);
     // Central non-clipped RAW Bayer mean
     let y0 = ch / 4;
     let y1 = (3 * ch) / 4;
@@ -740,19 +752,8 @@ fn estimate_wb_from_companion_jpeg(
             }
         }
     }
-    if raw_cnt <= 100 {
-        return None;
-    }
-
-    // Decode companion JPEG to RGB using zune-jpeg
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpg_bytes), opts);
-    let rgb = decoder.decode().ok()?;
-    let info = decoder.info()?;
-    let jw = usize::from(info.width);
-    let jh = usize::from(info.height);
-    if jw < 4 || jh < 4 || rgb.len() < jw * jh * 3 {
-        return None;
+    if raw_cnt <= 100 || jw < 4 || jh < 4 || rgb.len() < jw * jh * 3 {
+        return Ok(None);
     }
 
     let lut = build_srgb_to_linear_lut();
@@ -785,7 +786,7 @@ fn estimate_wb_from_companion_jpeg(
     }
 
     if jpg_cnt <= 100 {
-        return None;
+        return Ok(None);
     }
 
     let cm_r = raw_r / raw_cnt as f64;
@@ -806,7 +807,7 @@ fn estimate_wb_from_companion_jpeg(
     let wb_r = (cm_rn / jm_rn.max(1e-4)).clamp(0.25, 1.50);
     let wb_b = (cm_bn / jm_bn.max(1e-4)).clamp(0.25, 1.50);
 
-    Some((wb_r, 1.0, wb_b))
+    Ok(Some((wb_r, 1.0, wb_b)))
 }
 
 fn tiff_type_size(typ: u16) -> usize {
@@ -1197,13 +1198,17 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
     let payload = &raw_bytes[..raw_bytes.len() - FOOTER_SIZE];
     let (pixels, max_px) = unpack_pixels_u16(payload, &info)?;
 
-    // Read companion JPEG bytes from the first existing candidate (or auto-discovered sibling)
+    // Only use the companion selected by the scan.
     let companion = companion_jpg_candidates
         .iter()
         .find(|p| p.is_file())
         .cloned()
-        .or_else(|| companion_jpg_candidates.first().cloned())
-        .or_else(|| find_companion_jpg(raw_path));
+        .or_else(|| companion_jpg_candidates.first().cloned());
+    if companion.is_none() && find_companion_jpg(raw_path).is_some() {
+        return Err(anyhow!(
+            "Coolpix companion appeared after scanning. Scan the card again."
+        ));
+    }
     // A known companion that disappeared or became unreadable must fail the conversion.
     // Otherwise Move could discard the RAW after writing a DNG without its camera metadata.
     let jpg_bytes = companion
@@ -1216,6 +1221,18 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
         .as_deref()
         .map(parse_jpeg_exif_and_gps)
         .unwrap_or_default();
+    if let Some(jpeg) = &jpg_bytes {
+        if !jpeg.starts_with(&[0xff, 0xd8])
+            || !jpeg.ends_with(&[0xff, 0xd9])
+            || !exif_meta.date_time_original.as_deref().is_some_and(|ts| {
+                chrono::NaiveDateTime::parse_from_str(ts, "%Y:%m:%d %H:%M:%S").is_ok()
+            })
+        {
+            return Err(anyhow!(
+                "Incomplete Coolpix JPEG or missing capture time. Check the pair and scan again."
+            ));
+        }
+    }
     let copied_gps = exif_meta.gps.is_some();
 
     let as_shot_neutral = estimate_as_shot_neutral(
@@ -1224,7 +1241,7 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
         info.size_y as usize,
         info.bayer,
         jpg_bytes.as_deref(),
-    );
+    )?;
 
     let header = build_dng_header(&info, max_px, &exif_meta, as_shot_neutral);
 

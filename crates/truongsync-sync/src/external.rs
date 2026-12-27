@@ -190,6 +190,7 @@ struct ExternalVerifyContext {
     report: ExternalVerifyReport,
     local_map: HashMap<String, FileEntry>,
     ext_map: HashMap<String, FileEntry>,
+    restore_hashes: HashMap<String, String>,
     intentional_by_rel: HashMap<String, (Vec<String>, HashSet<String>, String)>,
 }
 
@@ -345,7 +346,7 @@ fn verify_external_roots_inner(
     // mid-scan disconnect never misclassifies the entire library as "missing on external".
     check_mount_device_identity(mount_guard)?;
 
-    let manifest = db.load_manifest_map("external", &profile.id)?;
+    let mut manifest = db.load_manifest_map("external", &profile.id)?;
     let pending_updates =
         db.list_pending_intentional_updates_for_target("external", &profile.id)?;
     let mut intentional_by_rel = group_intentional_by_rel(pending_updates, local_root);
@@ -366,6 +367,7 @@ fn verify_external_roots_inner(
             .push(k.clone());
     }
 
+    crate::match_backup_case(&mut manifest, &ext_lower_groups);
     // Only prune stale manifest rows when ext_root actually exists (never wipe tombstones on renamed folder!)
     if ext_root_exists {
         let stale_manifest: Vec<String> = manifest
@@ -482,9 +484,25 @@ fn verify_external_roots_inner(
     let mut up_to_date_count = 0usize;
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
+    let mut restore_hashes = HashMap::new();
     let mut manifest_changes = Vec::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
-    let mut handled_case_buckets: HashSet<String> = HashSet::new();
+    let record_match =
+        |rel: &str, l: &FileEntry, hash: String, changes: &mut Vec<ManifestEntry>| {
+            if !crate::unchanged_local(manifest.get(rel), l.size, l.mtime_unix)
+                || manifest[rel].md5_hash.as_ref() != Some(&hash)
+            {
+                changes.push(ManifestEntry {
+                    profile_kind: "external".into(),
+                    profile_id: profile.id.clone(),
+                    rel_path: rel.into(),
+                    size_bytes: l.size as i64,
+                    md5_hash: Some(hash),
+                    mtime_unix: l.mtime_unix,
+                    state: "synced".into(),
+                });
+            }
+        };
 
     for rel in keys {
         if cancel.is_cancelled() {
@@ -525,25 +543,9 @@ fn verify_external_roots_inner(
 
         match (loc, ext) {
             (Some(l), None) => {
-                if let Some(ext_variant) = ext_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    if handled_case_buckets.insert(lower) {
-                        let e = &ext_map[ext_variant];
-                        let same = l.size == e.size
-                            && matches!((lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)), (Ok(lm), Ok(em)) if lm == em);
-                        if same {
-                            up_to_date_count += 1;
-                        } else {
-                            conflicts.push(SyncDiffItem {
-                                rel_path: rel.clone(),
-                                direction: "conflict".into(),
-                                local_bytes: Some(l.size),
-                                remote_bytes: Some(e.size),
-                                note: Some(format!(
-                                    "Case-variant collision with external '{ext_variant}'; protected from silent overwrite"
-                                )),
-                            });
-                        }
-                    }
+                // Compare a case-only difference once, under the backup name.
+                // This keeps the deletion history even if the local file goes away.
+                if ext_lower_groups.contains_key(&lower) {
                     continue;
                 }
                 pending_bytes = pending_bytes.saturating_add(l.size);
@@ -557,30 +559,60 @@ fn verify_external_roots_inner(
             }
             (None, Some(e)) => {
                 if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    if handled_case_buckets.insert(lower) {
-                        let l = &local_map[loc_variant];
-                        let same = l.size == e.size
-                            && matches!((lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)), (Ok(lm), Ok(em)) if lm == em);
-                        if same {
-                            up_to_date_count += 1;
-                        } else {
-                            conflicts.push(SyncDiffItem {
-                                rel_path: rel.clone(),
-                                direction: "conflict".into(),
-                                local_bytes: Some(l.size),
-                                remote_bytes: Some(e.size),
-                                note: Some(format!(
-                                    "Case-variant collision with local '{loc_variant}'; protected from silent overwrite"
-                                )),
-                            });
-                        }
+                    let l = &local_map[loc_variant];
+                    let matched = (l.size == e.size)
+                        .then(|| lookup_md5(&l.abs_path).ok())
+                        .flatten()
+                        .filter(|lm| lookup_md5(&e.abs_path).as_ref() == Ok(lm));
+                    if let Some(hash) = matched {
+                        up_to_date_count += 1;
+                        record_match(rel, l, hash, &mut manifest_changes);
+                    } else {
+                        conflicts.push(SyncDiffItem {
+                            rel_path: rel.clone(),
+                            direction: "conflict".into(),
+                            local_bytes: Some(l.size),
+                            remote_bytes: Some(e.size),
+                            note: Some(format!(
+                                "Case-variant collision with local '{loc_variant}'; protected from silent overwrite"
+                            )),
+                        });
                     }
                     continue;
                 }
 
-                let was_synced = manifest.contains_key(rel);
-                if was_synced && !restore_mode {
-                    new_tombstones.push(rel.clone());
+                let previous = manifest.get(rel);
+                if let Some(old) = previous {
+                    let hash = if old.size_bytes == e.size as i64
+                        && old.md5_hash.is_some()
+                        && (deep_md5
+                            || restore_mode
+                            || old.state == "conflict"
+                            || old.rel_path != *rel)
+                    {
+                        Some(
+                            lookup_md5(&e.abs_path)
+                                .map_err(|err| anyhow!("Cannot verify {rel}: {err}"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(conflict) = crate::check_backup_only(
+                        old,
+                        rel,
+                        e.size,
+                        hash.as_deref(),
+                        &mut manifest_changes,
+                    ) {
+                        conflicts.push(conflict);
+                        continue;
+                    }
+                    if let Some(hash) = hash.filter(|_| restore_mode) {
+                        restore_hashes.insert(rel.clone(), hash);
+                    }
+                }
+                if let Some(old) = previous.filter(|_| !restore_mode) {
+                    new_tombstones.push(old.rel_path.clone());
                     tombstoned_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "tombstone_restore".into(),
@@ -617,7 +649,7 @@ fn verify_external_roots_inner(
                     pending_bytes = pending_bytes.saturating_add(e.size);
                     to_pull.push(SyncDiffItem {
                         rel_path: rel.clone(),
-                        direction: if was_synced {
+                        direction: if previous.is_some() {
                             "tombstone_restore".into()
                         } else {
                             "download".into()
@@ -664,19 +696,7 @@ fn verify_external_roots_inner(
                     match (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)) {
                         (Ok(lm), Ok(em)) if lm == em && l.size == e.size => {
                             up_to_date_count += 1;
-                            if !crate::unchanged_local(manifest.get(rel), l.size, l.mtime_unix)
-                                || manifest[rel].md5_hash.as_ref() != Some(&lm)
-                            {
-                                manifest_changes.push(ManifestEntry {
-                                    profile_kind: "external".into(),
-                                    profile_id: profile.id.clone(),
-                                    rel_path: rel.clone(),
-                                    size_bytes: l.size as i64,
-                                    md5_hash: Some(lm),
-                                    mtime_unix: l.mtime_unix,
-                                    state: "synced".into(),
-                                });
-                            }
+                            record_match(rel, l, lm, &mut manifest_changes);
                             continue;
                         }
                         (Ok(lm), Ok(em))
@@ -684,8 +704,8 @@ fn verify_external_roots_inner(
                                 && !intentional_by_rel.contains_key(rel)
                                 && lm != em
                                 && crate::can_update_sidecar(
-                                    rel,
-                                    l.size,
+                                    &l.abs_path,
+                                    &lm,
                                     manifest.get(rel),
                                     e.size,
                                     &em,
@@ -785,6 +805,7 @@ fn verify_external_roots_inner(
         report,
         local_map,
         ext_map,
+        restore_hashes,
         intentional_by_rel,
     })
 }
@@ -1508,7 +1529,7 @@ where
                     &src,
                     &dst,
                     false,
-                    None,
+                    ctx.restore_hashes.get(rel).map(String::as_str),
                     None,
                     skip_parent,
                     io_buf,

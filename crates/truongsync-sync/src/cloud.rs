@@ -1140,6 +1140,7 @@ struct CloudVerifyContext {
     report: CloudVerifyReport,
     local_map: HashMap<String, LocalFileMeta>,
     remote_map: HashMap<String, RemoteFileMeta>,
+    restore_history: HashMap<String, ManifestEntry>,
     intentional_by_rel: HashMap<String, (Vec<String>, HashSet<String>, String)>,
 }
 
@@ -1308,7 +1309,7 @@ fn verify_cloud_inner(
         (_, Err(re)) => return Err(re),
     };
 
-    let manifest = db.load_manifest_map("cloud", &profile.id)?;
+    let mut manifest = db.load_manifest_map("cloud", &profile.id)?;
     let pending_updates = db.list_pending_intentional_updates_for_target("cloud", &profile.id)?;
     let mut intentional_by_rel = group_intentional_by_rel(pending_updates, local_root);
 
@@ -1330,6 +1331,7 @@ fn verify_cloud_inner(
             .push(k.clone());
     }
 
+    crate::match_backup_case(&mut manifest, &remote_lower_groups);
     let mut needed = Vec::new();
     for (rel, r) in &remote_map {
         if r.md5.is_some() || dup_remote_set.contains(rel) {
@@ -1339,6 +1341,16 @@ fn verify_cloud_inner(
             .get(&rel.to_lowercase())
             .and_then(|g| g.first())
         else {
+            // Restore will hash the staged download. Don't stream it twice.
+            if !restore_mode
+                && manifest.get(rel).is_some_and(|m| {
+                    m.size_bytes == r.size as i64
+                        && m.md5_hash.is_some()
+                        && (deep_md5 || m.state == "conflict" || m.rel_path != *rel)
+                })
+            {
+                needed.push(r.raw_path.as_str());
+            }
             continue;
         };
         let l = &local_map[local_rel];
@@ -1350,7 +1362,10 @@ fn verify_cloud_inner(
                 (crate::is_sidecar(rel) || !crate::unchanged_local(previous, l.size, l.mtime_unix))
                     && compute_file_md5(&l.abs_path).is_ok_and(|cur| !cur.eq_ignore_ascii_case(old))
             });
-        if (deep_md5 && l.size == r.size) || intentional_by_rel.contains_key(rel) || changed {
+        if ((deep_md5 || local_rel != rel) && l.size == r.size)
+            || intentional_by_rel.contains_key(rel)
+            || changed
+        {
             needed.push(r.raw_path.as_str());
         }
     }
@@ -1412,7 +1427,8 @@ fn verify_cloud_inner(
                     if l.size == r.size && r.md5.is_some() {
                         md5_targets.insert(l.abs_path.as_path());
                     }
-                } else if remote_content_index.has_candidate_size(l.size) {
+                } else if !crate::is_sidecar(rel) && remote_content_index.has_candidate_size(l.size)
+                {
                     md5_targets.insert(l.abs_path.as_path());
                     pending_metadata.insert(l.abs_path.as_path(), (l.size, l.mtime_unix));
                 }
@@ -1535,7 +1551,25 @@ fn verify_cloud_inner(
     let mut new_tombstones = Vec::new();
     let mut manifest_changes = Vec::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
-    let mut handled_case_buckets: HashSet<String> = HashSet::new();
+    let record_match =
+        |rel: &str, l: &LocalFileMeta, r: &RemoteFileMeta, changes: &mut Vec<ManifestEntry>| {
+            if manifest.get(rel).is_none_or(|m| {
+                m.state != "synced"
+                    || m.size_bytes != l.size as i64
+                    || m.mtime_unix != l.mtime_unix
+                    || (r.md5.is_some() && m.md5_hash != r.md5)
+            }) {
+                changes.push(ManifestEntry {
+                    profile_kind: "cloud".into(),
+                    profile_id: profile.id.clone(),
+                    rel_path: rel.into(),
+                    size_bytes: l.size as i64,
+                    md5_hash: r.md5.clone(),
+                    mtime_unix: l.mtime_unix,
+                    state: "synced".into(),
+                });
+            }
+        };
 
     for rel in sorted_keys {
         if cancel.is_cancelled() {
@@ -1550,7 +1584,7 @@ fn verify_cloud_inner(
         // Quarantine duplicate Google Drive paths and local exact normalization collisions.
         // In upload-only mode, ignore remote-only duplicates that have no matching local file.
         let relevant_dup_remote =
-            dup_remote_set.contains(rel) && (two_way || restore_mode || loc.is_some());
+            dup_remote_set.contains(rel) && (two_way || restore_mode || loc_bucket_len > 0);
         if relevant_dup_remote || local_exact_dups.contains(rel) {
             conflicts.push(SyncDiffItem {
                 rel_path: rel.clone(),
@@ -1588,32 +1622,15 @@ fn verify_cloud_inner(
 
         match (loc, rem) {
             (Some(l), None) => {
-                // Symmetric cross-side case-variant check
-                if let Some(rem_variant) = remote_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    if handled_case_buckets.insert(lower) {
-                        let r = &remote_map[rem_variant];
-                        let same = l.size == r.size
-                            && matches!((&r.md5, lookup_local_md5(&l.abs_path)),
-                            (Some(rm), Ok(lm)) if rm.eq_ignore_ascii_case(&lm));
-                        if same {
-                            up_to_date_count += 1;
-                        } else {
-                            conflicts.push(SyncDiffItem {
-                                rel_path: rel.clone(),
-                                direction: "conflict".into(),
-                                local_bytes: Some(l.size),
-                                remote_bytes: Some(r.size),
-                                note: Some(format!(
-                                    "Case-variant collision with Drive '{rem_variant}'; protected by --immutable"
-                                )),
-                            });
-                        }
-                    }
+                // Compare a case-only difference once, under the backup name.
+                // This keeps the deletion history even if the local file goes away.
+                if remote_lower_groups.contains_key(&lower) {
                     continue;
                 }
                 // Cross-path duplicate guard: if exact size + MD5 already exists elsewhere on Drive,
                 // skip uploading to prevent duplicating a shoot placed under a different folder path.
-                if remote_content_index.has_candidate_size(l.size) {
+                // The path binds an XMP to its photo even if the edits are identical.
+                if !crate::is_sidecar(rel) && remote_content_index.has_candidate_size(l.size) {
                     match lookup_local_md5(&l.abs_path) {
                         Ok(lm) => {
                             // A folder moved or renamed on this PC leaves its Drive copies only at
@@ -1673,31 +1690,42 @@ fn verify_cloud_inner(
             (None, Some(r)) => {
                 if let Some(local_variant) = local_lower_groups.get(&lower).and_then(|v| v.first())
                 {
-                    if handled_case_buckets.insert(lower) {
-                        let l = &local_map[local_variant];
-                        let same = l.size == r.size
-                            && matches!((&r.md5, lookup_local_md5(&l.abs_path)),
-                            (Some(rm), Ok(lm)) if rm.eq_ignore_ascii_case(&lm));
-                        if same {
-                            up_to_date_count += 1;
-                        } else {
-                            conflicts.push(SyncDiffItem {
-                                rel_path: rel.clone(),
-                                direction: "conflict".into(),
-                                local_bytes: Some(l.size),
-                                remote_bytes: Some(r.size),
-                                note: Some(format!(
-                                    "Case-variant collision with local '{local_variant}'; protected by --immutable"
-                                )),
-                            });
-                        }
+                    let l = &local_map[local_variant];
+                    let same = l.size == r.size
+                        && matches!((&r.md5, lookup_local_md5(&l.abs_path)),
+                             (Some(rm), Ok(lm)) if rm.eq_ignore_ascii_case(&lm));
+                    if same {
+                        up_to_date_count += 1;
+                        record_match(rel, l, r, &mut manifest_changes);
+                    } else {
+                        conflicts.push(SyncDiffItem {
+                            rel_path: rel.clone(),
+                            direction: "conflict".into(),
+                            local_bytes: Some(l.size),
+                            remote_bytes: Some(r.size),
+                            note: Some(format!(
+                                "Case-variant collision with local '{local_variant}'; protected by --immutable"
+                            )),
+                        });
                     }
                     continue;
                 }
 
-                let was_synced = manifest.contains_key(rel);
-                if was_synced && !restore_mode {
-                    new_tombstones.push(rel.clone());
+                let previous = manifest.get(rel);
+                if let Some(conflict) = previous.and_then(|m| {
+                    crate::check_backup_only(
+                        m,
+                        rel,
+                        r.size,
+                        r.md5.as_deref(),
+                        &mut manifest_changes,
+                    )
+                }) {
+                    conflicts.push(conflict);
+                    continue;
+                }
+                if let Some(old) = previous.filter(|_| !restore_mode) {
+                    new_tombstones.push(old.rel_path.clone());
                     tombstoned_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "tombstone_restore".into(),
@@ -1733,7 +1761,7 @@ fn verify_cloud_inner(
                     pending_bytes = pending_bytes.saturating_add(r.size);
                     missing_on_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
-                        direction: if was_synced {
+                        direction: if previous.is_some() {
                             "tombstone_restore".into()
                         } else {
                             "download".into()
@@ -1780,7 +1808,11 @@ fn verify_cloud_inner(
                                 if !restore_mode
                                     && !intentional_by_rel.contains_key(rel)
                                     && crate::can_update_sidecar(
-                                        rel, l.size, previous, r.size, rm,
+                                        &l.abs_path,
+                                        &lm,
+                                        previous,
+                                        r.size,
+                                        rm,
                                     ) =>
                             {
                                 intentional_by_rel.insert(
@@ -1821,22 +1853,7 @@ fn verify_cloud_inner(
                     } else {
                         size_only_count += 1;
                     }
-                    if previous.is_none_or(|m| {
-                        m.state != "synced"
-                            || m.size_bytes != l.size as i64
-                            || m.mtime_unix != l.mtime_unix
-                            || (r.md5.is_some() && m.md5_hash != r.md5)
-                    }) {
-                        manifest_changes.push(ManifestEntry {
-                            profile_kind: "cloud".into(),
-                            profile_id: profile.id.clone(),
-                            rel_path: rel.clone(),
-                            size_bytes: l.size as i64,
-                            md5_hash: r.md5.clone(),
-                            mtime_unix: l.mtime_unix,
-                            state: "synced".into(),
-                        });
-                    }
+                    record_match(rel, l, r, &mut manifest_changes);
                 } else {
                     crate::remember_conflict(
                         &mut manifest_changes,
@@ -1921,6 +1938,11 @@ fn verify_cloud_inner(
         report,
         local_map,
         remote_map,
+        restore_history: if restore_mode {
+            manifest
+        } else {
+            HashMap::new()
+        },
         intentional_by_rel,
     })
 }
@@ -2094,7 +2116,7 @@ where
         restore_mode,
         cancel,
     )?;
-    let report = ctx.report;
+    let mut report = ctx.report;
 
     if cancel.is_cancelled() {
         return Err(anyhow!("Sync cancelled."));
@@ -2338,6 +2360,16 @@ where
     let mut downloaded_count = 0usize;
     let mut download_failed = 0usize;
     if !download_list.is_empty() {
+        // A provider can change between listing and download. Keep restores
+        // out of the library until the downloaded bytes pass verification.
+        let staging = restore_mode
+            .then(|| {
+                tempfile::Builder::new()
+                    .prefix(".truongsync-restore-")
+                    .tempdir_in(local_root)
+            })
+            .transpose()?;
+        let download_root = staging.as_ref().map_or(local_root, |s| s.path());
         let dl_total_files = download_list.len();
         let dl_total_bytes: u64 = download_list.iter().filter_map(|i| i.remote_bytes).sum();
         on_progress(CloudProgressUpdate {
@@ -2419,7 +2451,7 @@ where
                 cmd.args(["--bwlimit", bw]);
             }
             cmd.args(["--use-json-log", "--stats=1s", "--stats-log-level=NOTICE"]);
-            cmd.arg("--").arg(&remote).arg(local_root);
+            cmd.arg("--").arg(&remote).arg(download_root);
             let dl_batch_total = batch_dl.len();
             let dl_batch_bytes: u64 = batch_dl.iter().filter_map(|(i, _)| i.remote_bytes).sum();
             let out = match run_rclone_with_live_stats(cmd, cancel, |st| {
@@ -2445,7 +2477,7 @@ where
             }) {
                 Ok(o) => o,
                 Err(e) => {
-                    cleanup_cancelled_cloud_parts(local_root, &all_dl_raws);
+                    cleanup_cancelled_cloud_parts(download_root, &all_dl_raws);
                     return Err(e);
                 }
             };
@@ -2458,11 +2490,11 @@ where
 
         for (item, raw) in single_dl {
             if cancel.is_cancelled() {
-                cleanup_cancelled_cloud_parts(local_root, &all_dl_raws);
+                cleanup_cancelled_cloud_parts(download_root, &all_dl_raws);
                 return Err(anyhow!("Sync cancelled."));
             }
             let rfile = join_remote_path(&remote, raw);
-            let lfile = join_rel_path(local_root, raw);
+            let lfile = join_rel_path(download_root, raw);
             let mut cmd = new_rclone_cmd(&bin);
             cmd.arg("--config").arg(managed_conf).args([
                 "copyto",
@@ -2478,7 +2510,7 @@ where
             let out = match run_rclone_cancellable(cmd, cancel) {
                 Ok(o) => o,
                 Err(e) => {
-                    cleanup_cancelled_cloud_parts(local_root, &all_dl_raws);
+                    cleanup_cancelled_cloud_parts(download_root, &all_dl_raws);
                     return Err(e);
                 }
             };
@@ -2501,8 +2533,11 @@ where
                 .get(&item.rel_path)
                 .map(|m| m.raw_path.as_str())
                 .unwrap_or(item.rel_path.as_str());
-            let p_raw = join_rel_path(local_root, raw);
-            let p_norm = join_rel_path(local_root, &item.rel_path);
+            if cancel.is_cancelled() {
+                return Err(anyhow!("Sync cancelled."));
+            }
+            let p_raw = join_rel_path(download_root, raw);
+            let p_norm = join_rel_path(download_root, &item.rel_path);
             let found = if p_raw.is_file() {
                 let m = std::fs::metadata(&p_raw);
                 Some((p_raw, m))
@@ -2512,7 +2547,7 @@ where
             } else {
                 None
             };
-            let r_md5 = ctx
+            let mut r_md5 = ctx
                 .remote_map
                 .get(&item.rel_path)
                 .and_then(|rm| rm.md5.clone());
@@ -2520,19 +2555,52 @@ where
                 Some((path, Ok(m)))
                     if m.is_file() && item.remote_bytes.is_none_or(|rb| m.len() == rb) =>
                 {
-                    let md5_ok = if dl_had_errors {
-                        match r_md5.as_deref() {
-                            Some(expected) => compute_file_md5(&path)
-                                .map(|actual| actual.eq_ignore_ascii_case(expected))
-                                .unwrap_or(false),
-                            None => false,
+                    if restore_mode || dl_had_errors {
+                        let actual = compute_file_md5(&path)?;
+                        if let Some(old) = ctx.restore_history.get(&item.rel_path) {
+                            if let Some(conflict) = crate::check_backup_only(
+                                old,
+                                &item.rel_path,
+                                m.len(),
+                                Some(&actual),
+                                &mut dl_entries,
+                            ) {
+                                report.conflicts.push(conflict);
+                                continue;
+                            }
+                            if r_md5.is_none() {
+                                r_md5.clone_from(&old.md5_hash);
+                            }
                         }
-                    } else {
-                        true
-                    };
-                    if !md5_ok {
-                        download_failed += 1;
-                        continue;
+                        if r_md5
+                            .as_deref()
+                            .map_or(dl_had_errors, |hash| !actual.eq_ignore_ascii_case(hash))
+                        {
+                            download_failed += 1;
+                            notes.push(format!(
+                                "Downloaded contents could not be verified for {}",
+                                item.rel_path
+                            ));
+                            continue;
+                        }
+                        r_md5 = Some(actual);
+                    }
+                    if restore_mode {
+                        let dst = join_rel_path(local_root, raw);
+                        let placed = ensure_no_symlink_ancestors(local_root, &dst).and_then(|_| {
+                            std::fs::create_dir_all(
+                                dst.parent().context("Missing restore folder")?,
+                            )?;
+                            truongsync_ingest::transfer::atomic_place_no_overwrite(&path, &dst)
+                        });
+                        if !matches!(placed, Ok(true)) {
+                            download_failed += 1;
+                            notes.push(format!(
+                                "Could not restore {} without overwriting a file",
+                                item.rel_path
+                            ));
+                            continue;
+                        }
                     }
                     downloaded_count += 1;
                     let mtime = crate::modified_ns(&m);
@@ -2551,7 +2619,7 @@ where
                 }
             }
         }
-        let _ = db.upsert_manifest_entries(&dl_entries);
+        db.upsert_manifest_entries(&dl_entries)?;
     }
 
     if cancel.is_cancelled() {

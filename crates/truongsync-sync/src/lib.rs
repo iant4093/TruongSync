@@ -1,6 +1,7 @@
 pub mod cloud;
 pub mod external;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use truongsync_db::models::ManifestEntry;
 
@@ -81,7 +82,7 @@ fn remember_conflict(
     if previous.is_some_and(|m| m.state == "conflict") {
         return;
     }
-    let baseline = previous.filter(|m| m.state == "synced");
+    let baseline = previous.filter(|m| matches!(m.state.as_str(), "synced" | "local_tombstone"));
     changes.push(ManifestEntry {
         profile_kind: kind.into(),
         profile_id: profile_id.into(),
@@ -93,17 +94,109 @@ fn remember_conflict(
     });
 }
 
-// Only nonempty XMP edits may propagate automatically, and only if the backup
-// still contains the bytes we last synced. GPS writes have their own before/after hashes.
-fn can_update_sidecar(
+// Resolve case-only backup renames before pruning. Keep the original row's
+// spelling until a successful sync records the new path.
+fn match_backup_case(
+    manifest: &mut HashMap<String, ManifestEntry>,
+    groups: &HashMap<String, Vec<String>>,
+) {
+    let mut renames = Vec::new();
+    for old in manifest.keys() {
+        if let Some([name]) = groups.get(&old.to_lowercase()).map(Vec::as_slice) {
+            if name != old && !manifest.contains_key(name) {
+                renames.push((old.clone(), name));
+            }
+        }
+    }
+    for (old, name) in renames {
+        if let Some(entry) = manifest.remove(&old) {
+            manifest.insert(name.clone(), entry);
+        }
+    }
+}
+
+// A locally deleted file can still have a verified baseline. Never replace
+// that baseline with an unexpected version of the only remaining copy.
+fn check_backup_only(
+    previous: &ManifestEntry,
     rel: &str,
-    local_size: u64,
+    bytes: u64,
+    hash: Option<&str>,
+    changes: &mut Vec<ManifestEntry>,
+) -> Option<cloud::SyncDiffItem> {
+    if previous.size_bytes == bytes as i64
+        && previous
+            .md5_hash
+            .as_deref()
+            .zip(hash)
+            .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return None;
+    }
+    remember_conflict(
+        changes,
+        Some(previous),
+        &previous.profile_kind,
+        &previous.profile_id,
+        rel,
+    );
+    Some(cloud::SyncDiffItem {
+        rel_path: rel.into(),
+        direction: "conflict".into(),
+        local_bytes: None,
+        remote_bytes: Some(bytes),
+        note: Some("Backup differs from the saved copy. Restore skips this file. Try another backup or copy this one outside the library for inspection.".into()),
+    })
+}
+
+// Validate the same bytes the transfer will require. Editors can leave a
+// nonempty, unfinished packet on disk while saving.
+fn complete_xmp(path: &Path, expected: &str) -> bool {
+    use md5::Digest;
+    use quick_xml::events::Event;
+
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if hex::encode(md5::Md5::digest(data.as_bytes())) != expected || data.contains('\0') {
+        return false;
+    }
+    let mut reader = quick_xml::Reader::from_str(&data);
+    reader.config_mut().expand_empty_elements = true;
+    let mut depth = 0;
+    let mut rdf = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) => {
+                let name = tag.local_name();
+                if depth == 0 && (rdf || !matches!(name.as_ref(), "xmpmeta" | "xapmeta" | "RDF")) {
+                    return false;
+                }
+                if tag.attributes().any(|a| a.is_err()) {
+                    return false;
+                }
+                rdf |= name.as_ref() == "RDF";
+                depth += 1;
+            }
+            Ok(Event::End(_)) => depth -= 1,
+            Ok(Event::Eof) => return depth == 0 && rdf,
+            Ok(Event::Text(t)) if depth == 0 && !t.as_ref().trim().is_empty() => return false,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
+fn can_update_sidecar(
+    local: &Path,
+    local_md5: &str,
     previous: Option<&ManifestEntry>,
     backup_size: u64,
     backup_md5: &str,
 ) -> bool {
-    local_size > 0
-        && is_sidecar(rel)
+    local
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
         && previous.is_some_and(|m| {
             matches!(m.state.as_str(), "synced" | "conflict")
                 && m.size_bytes == backup_size as i64
@@ -111,4 +204,5 @@ fn can_update_sidecar(
                     .as_deref()
                     .is_some_and(|hash| hash.eq_ignore_ascii_case(backup_md5))
         })
+        && complete_xmp(local, local_md5)
 }

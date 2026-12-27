@@ -178,7 +178,7 @@ export const GeotagView: React.FC = () => {
     if (loading || writing || !plan || plan.matched_count === 0) return;
     if (isPlanStale) {
       notifyError(
-        'Geotag settings changed since the last preview. Run Match & Preview again before writing.',
+        'Geotag settings changed since the last preview. Preview again before saving GPS.',
       );
       return;
     }
@@ -197,7 +197,7 @@ export const GeotagView: React.FC = () => {
       setResult(res);
       // Invalidate the preview plan after writing so clicking Write GPS again cannot double-tag
       // or overwrite backfill pre_md5 hashes with already-tagged file hashes.
-      if (res.tagged_count > 0) {
+      if (res.tagged_count > 0 || res.failed_count > 0) {
         setPlan(null);
         setPreviewSignature(null);
       }
@@ -436,6 +436,7 @@ export const GeotagView: React.FC = () => {
               {result.tagged_count} photos tagged, {result.skipped_count} skipped,{' '}
               {result.failed_count} failed.
             </strong>
+            {result.failures.length > 0 && <div>{result.failures[0][1]}</div>}
           </div>
         </div>
       )}

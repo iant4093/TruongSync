@@ -555,6 +555,7 @@ where
         .ok();
 
     let mut md5_buf = vec![0u8; 1024 * 1024];
+    let mut parser = nom_exif::MediaParser::new();
     let mut updated_records = Vec::new();
     let mut failures: Vec<(String, String)> = Vec::new();
     let mut tagged_count = 0usize;
@@ -658,6 +659,22 @@ where
         if cancel.is_cancelled() {
             was_cancelled = true;
             break;
+        }
+        // A preview can sit open while another editor replaces or tags the photo.
+        // Reject a stale match before writing or recording an intentional update.
+        let unchanged = item.source_version.as_ref().is_some_and(|expected| {
+            truongsync_ingest::transfer::file_version(&canon_path).is_ok_and(|v| &v == expected)
+        });
+        if !unchanged
+            || (!item.has_existing_gps
+                && crate::matcher::read_photo_exif_time_and_gps(&canon_path, &mut parser).1)
+        {
+            failures.push((
+                item.path.clone(),
+                "Photo changed since preview. Preview again before saving GPS.".into(),
+            ));
+            emit_progress(&item.filename);
+            continue;
         }
         let payload = format!("{}\n", args.join("\n"));
         in_flight = Some((item.path.clone(), canon_path.clone(), pre_md5.clone()));

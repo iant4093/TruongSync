@@ -1678,8 +1678,17 @@ pub async fn run_import_pipeline(
         }
 
         // Stage 3: Sync the selected cloud profiles using the locks held since preflight.
+        let run_backups = import_res.should_run_backups();
+        if !cancel.is_cancelled() && import_res.files_failed > 0
+            && (!cloud_targets.is_empty() || !drive_targets.is_empty()) {
+            notes.push(if run_backups {
+                "Partial import. Backup stages cover the files that made it into the library."
+            } else {
+                "Backups skipped because no new files were imported. Check the card and retry."
+            }.into());
+        }
         let mut cloud_synced = 0usize;
-        if import_res.files_failed == 0 && !cancel.is_cancelled() {
+        if run_backups && !cancel.is_cancelled() {
             for profile in cloud_targets {
                 if cancel.is_cancelled() {
                     break;
@@ -1777,16 +1786,11 @@ pub async fn run_import_pipeline(
                     break;
                 }
             }
-        } else if import_res.files_failed > 0 && !req.cloud_profile_ids.is_empty() {
-            notes.push(
-                "Skipped Google Drive sync because one or more SD transfers failed. Failed files remain on the SD card."
-                    .into(),
-            );
         }
 
         // Stage 4: Sync the selected external drives.
         let mut external_synced = 0usize;
-        if import_res.files_failed == 0 && !cancel.is_cancelled() {
+        if run_backups && !cancel.is_cancelled() {
             for profile in drive_targets {
                 if cancel.is_cancelled() {
                     break;

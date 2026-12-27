@@ -162,6 +162,24 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
             gt_res.updated_records[0].post_md5
         );
 
+        // The preview crosses the desktop JSON boundary. If another editor
+        // has since tagged the photo, even a valid old preview must fail.
+        let mut stale: truongsync_geo::matcher::GeotagPlan =
+            serde_json::from_slice(&serde_json::to_vec(&gt_plan).unwrap()).unwrap();
+        let matched = stale
+            .items
+            .iter_mut()
+            .find(|i| i.status == MatchStatus::Matched)
+            .unwrap();
+        matched.lat = Some(10.0);
+        let tagged = std::path::PathBuf::from(&matched.path);
+        let good = std::fs::read(&tagged).unwrap();
+        let rejected =
+            write_geotags_batch(&stale.items, None, true, &cancel, |_, _, _| {}).unwrap();
+        assert_eq!((rejected.tagged_count, rejected.failed_count), (0, 1));
+        assert!(rejected.updated_records.is_empty());
+        assert_eq!(std::fs::read(&tagged).unwrap(), good);
+
         // Record intentional backfill update for safe Google Drive replacement
         db.record_intentional_update(
             &gt_res.updated_records[0].path,
@@ -240,6 +258,7 @@ fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
     let items = vec![
         truongsync_geo::matcher::PhotoGpsMatch {
             path: mp4_path.to_string_lossy().to_string(),
+            source_version: None,
             filename: "FAKE_VIDEO.MP4".into(),
             media_kind: "raw".into(),
             capture_time_utc: Some("2026-11-01T10:05:00Z".into()),
@@ -252,6 +271,7 @@ fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
         },
         truongsync_geo::matcher::PhotoGpsMatch {
             path: jpg_path.to_string_lossy().to_string(),
+            source_version: Some(truongsync_ingest::transfer::file_version(&jpg_path).unwrap()),
             filename: "DEATH_VALLEY.JPG".into(),
             media_kind: "jpeg".into(),
             capture_time_utc: Some("2026-11-01T10:05:00Z".into()),
@@ -298,6 +318,33 @@ fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
         "Expected altitude magnitude ~86m, got {}",
         alt
     );
+    let old = std::fs::read(&jpg_path).unwrap();
+    let mut stale = items[1].clone();
+    stale.source_version = Some(truongsync_ingest::transfer::file_version(&jpg_path).unwrap());
+    stale.lat = Some(10.0);
+    // A matching file stamp alone must not authorize overwriting existing GPS.
+    assert!(!stale.has_existing_gps);
+    let res = write_geotags_batch(
+        std::slice::from_ref(&stale),
+        None,
+        true,
+        &cancel,
+        |_, _, _| {},
+    )
+    .unwrap();
+    assert_eq!((res.tagged_count, res.failed_count), (0, 1));
+    assert_eq!(std::fs::read(&jpg_path).unwrap(), old);
+
+    // Replace the photo with a new file of the same size and modification time.
+    stale.has_existing_gps = true;
+    let modified = jpg_path.metadata().unwrap().modified().unwrap();
+    std::fs::rename(&jpg_path, dir.path().join("previous.JPG")).unwrap();
+    std::fs::write(&jpg_path, &old).unwrap();
+    truongsync_ingest::transfer::set_file_mtime(&jpg_path, modified).unwrap();
+    let res = write_geotags_batch(&[stale], None, true, &cancel, |_, _, _| {}).unwrap();
+    assert_eq!((res.tagged_count, res.failed_count), (0, 1));
+    assert!(res.updated_records.is_empty());
+    assert_eq!(std::fs::read(&jpg_path).unwrap(), old);
 }
 
 #[test]
@@ -832,7 +879,7 @@ fn external_sync_updates_backup_copy_of_file_edited_on_pc() {
     };
     std::fs::write(
         local_root.join("IMG_1.xmp"),
-        b"<x:rating>5</x:rating><x:label/>",
+        b"<x:xmpmeta><rdf:RDF><x:rating>5</x:rating><x:label/></rdf:RDF></x:xmpmeta>",
     )
     .unwrap();
     set_mtime(&local_root.join("IMG_1.xmp"), 1_900_000_000);
@@ -851,7 +898,7 @@ fn external_sync_updates_backup_copy_of_file_edited_on_pc() {
     assert_eq!(res.failed_count, 0);
     assert_eq!(
         std::fs::read(ext_root.join("IMG_1.xmp")).unwrap(),
-        b"<x:rating>5</x:rating><x:label/>"
+        b"<x:xmpmeta><rdf:RDF><x:rating>5</x:rating><x:label/></rdf:RDF></x:xmpmeta>"
     );
     assert_eq!(
         std::fs::read(ext_root.join("IMG_2.xmp")).unwrap(),
