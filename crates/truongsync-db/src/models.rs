@@ -26,6 +26,7 @@ pub fn is_mac_metadata_path(path: &str) -> bool {
             || seg.eq_ignore_ascii_case(".DS_Store")
             || seg.starts_with("._")
             || seg.starts_with(".truongsync_probe_")
+            || seg.starts_with(".truongsync-restore-")
             || seg.eq_ignore_ascii_case(".Trash")
             || seg.eq_ignore_ascii_case(".Trashes")
             || seg.eq_ignore_ascii_case(".Spotlight-V100")

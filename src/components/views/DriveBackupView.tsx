@@ -212,7 +212,7 @@ export const DriveBackupView: React.FC = () => {
           notifyError('External drive is not currently connected.');
         } else if (listTotal(rep, 'conflicts') > 0) {
           notifyInfo(
-            `${listTotal(rep, 'conflicts')} conflicting file(s) need review. Both copies were kept.`,
+            `${listTotal(rep, 'conflicts')} conflict(s) need review. See the file list for details.`,
           );
         } else {
           notifySuccess(
@@ -241,7 +241,7 @@ export const DriveBackupView: React.FC = () => {
       const ok = await confirmAction(
         `Restore missing local files from "${profile.volume_label}"?`,
         'Restore Missing Files',
-        'Copies any files from this external drive that are not currently on this computer — including files you previously removed locally. Existing files will not be overwritten.',
+        'Restores missing files, including ones you deleted locally. Skips existing files and backups that differ from their saved size or checksum.',
         'primary',
       );
       if (!ok) return;
@@ -254,7 +254,7 @@ export const DriveBackupView: React.FC = () => {
         notifyError(`${summary} — ${res.failed_count} file(s) failed (see Activity for details).`);
       } else if (res.conflicts_count > 0) {
         notifyInfo(
-          `${summary}. ${res.conflicts_count} conflict(s) need review. Both copies were kept.`,
+          `${summary}. Skipped ${res.conflicts_count} conflict(s). Use Check Differences to review them.`,
         );
       } else {
         notifySuccess(`${summary}.`);

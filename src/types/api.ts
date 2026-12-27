@@ -225,6 +225,7 @@ export type MatchStatus =
 
 export interface PhotoGpsMatch {
   path: string;
+  source_version: string | null;
   filename: string;
   media_kind: string;
   capture_time_utc: string | null;

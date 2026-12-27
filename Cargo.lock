@@ -4759,6 +4759,7 @@ dependencies = [
  "libc",
  "md-5",
  "parking_lot",
+ "quick-xml",
  "rayon",
  "serde",
  "serde_json",

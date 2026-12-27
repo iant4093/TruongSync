@@ -14,7 +14,7 @@ Import photos from camera cards, add GPS from your tracks, and back everything u
 
 </div>
 
-Plug in an SD card and TruongSync sorts RAW, JPEG and video into your folder layout, tags photos with GPS from `.gpx` tracks, then backs the shoot up to Google Drive, OneDrive, Dropbox or an external drive. Backups add missing files and keep local deletions local until you choose **Restore**. A verified GPS change or a nonempty XMP edit can update a backup only when its previous contents match. Other differences are left for review. `rclone` and `ExifTool` come inside the installer.
+Plug in an SD card and TruongSync sorts RAW, JPEG and video into your folder layout, tags photos with GPS from `.gpx` tracks, then backs the shoot up to Google Drive, OneDrive, Dropbox or an external drive. Backups add missing files and keep local deletions local until you choose **Restore**. Restore checks the saved size and checksum when available and skips unexpected changes. Only verified GPS changes and complete XMP edits can replace a backup that still matches its previous contents. `rclone` and `ExifTool` come inside the installer.
 
 ## Screenshots
 
@@ -35,9 +35,10 @@ Plug in an SD card and TruongSync sorts RAW, JPEG and video into your folder lay
 
 ## Features
 
-- **Card import** finds camera cards (`DCIM`, Sony, Panasonic and Canon layouts) and checks space for the selected dates. Move verifies each transfer with `BLAKE3` and checks both files again before removing an original. A failed Coolpix transfer keeps the RAW and its companion JPEG together for retry.
+- **Card import** finds camera cards (`DCIM`, Sony, Panasonic and Canon layouts) and checks space for the selected dates. Move verifies transfers with `BLAKE3` and rechecks the files before removing originals. Coolpix pairs share a filename suffix. A damaged companion JPEG stops conversion and keeps the pair on the card.
+- **Partial imports** still run selected backups for successfully imported files. Move removes verified originals before backups finish. Choose Copy to keep the originals until you have checked your backups.
 - **Folder layouts:** templates with `{Year}`, `{Date}`, `{Category}`, `{ShootName}`, `{Type}`, `{Camera}` and more, plus one-click presets and one folder per shoot date.
-- **GPS tagging:** matches photo times to `.gpx` tracks (clock offset and max gap), shows every match on a map, then writes GPS with `ExifTool`.
+- **GPS tagging** matches photo times to `.gpx` tracks, shows the matches on a map and writes GPS with `ExifTool`. Run the preview again if a photo changes before saving.
 - **Cloud backup** supports Google Drive, OneDrive, Dropbox and imported `rclone.conf` accounts. Check identifies size-only matches. Full Check reads those files over the network to compare their contents, which can use significant bandwidth.
 - **External drives:** remembered by volume UUID, backed up when plugged in or on a schedule, with safe eject.
 - **Runs in the background:** tray / menu bar mini view, schedules, upload speed limit, no sleep during transfers, optional pause on battery, opens itself when a card is inserted (`launchd` / Windows AutoPlay).

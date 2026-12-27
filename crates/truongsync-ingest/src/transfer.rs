@@ -37,7 +37,21 @@ pub enum MediaKind {
     Video,
 }
 
-// Kept only in the native scan. A path alone can identify a different card or file later.
+// Keep the native precision of the file ID and timestamps across the JS
+// preview round trip. JavaScript numbers lose precision for 64-bit file IDs.
+pub fn file_version(path: &Path) -> Result<String> {
+    let s = FileStamp::read(path)?;
+    Ok(format!(
+        "{}:{}:{}:{}:{}",
+        s.id.0,
+        s.id.1,
+        s.len,
+        s.modified.duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+        s.changed
+    ))
+}
+
+// A path alone can identify a different card or file later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     id: (u64, u64),
@@ -114,6 +128,8 @@ impl FileStamp {
 pub struct ScannedMediaFile {
     #[serde(skip)]
     stamp: Option<FileStamp>,
+    #[serde(skip)]
+    incomplete_companion: bool,
     pub path: String,
     pub filename: String,
     pub kind: MediaKind,
@@ -216,6 +232,13 @@ pub struct ImportExecutionResult {
     /// so inline geotagging can record `intentional_updates` for safe Drive backfill replacement.
     pub skipped_duplicate_photo_paths: Vec<String>,
     pub failures: Vec<(String, String)>,
+}
+
+impl ImportExecutionResult {
+    /// Successful moves may already be the only copies off the card.
+    pub fn should_run_backups(&self) -> bool {
+        self.files_failed == 0 || self.files_moved > 0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -629,8 +652,22 @@ pub fn scan_media_source_cancellable(
                     read_capture_timestamp_with_parser(path, *kind, Some(stamp.modified), parser)
                 };
 
+                // Check just the end marker here. The converter checks the
+                // timestamp and decodes the full JPEG before writing a DNG.
+                let incomplete_companion = companion_jpg.as_ref().is_some_and(|jpg| {
+                    use std::io::{Seek, SeekFrom};
+                    let mut end = [0; 2];
+                    File::open(jpg)
+                        .and_then(|mut file| {
+                            file.seek(SeekFrom::End(-2))?;
+                            file.read_exact(&mut end)
+                        })
+                        .is_err()
+                        || end != [0xff, 0xd9]
+                });
                 Some(ScannedMediaFile {
                     stamp: Some(stamp),
+                    incomplete_companion,
                     path: path.to_string_lossy().to_string(),
                     filename: path
                         .file_name()
@@ -823,6 +860,14 @@ pub fn run_selected_preflight(
         }
     };
 
+    if convert
+        && scan.files.iter().any(|f| {
+            f.incomplete_companion
+                && dates.is_none_or(|selected| selected.contains(&f.captured_date))
+        })
+    {
+        warnings.push("Incomplete Coolpix JPEG detected. Affected pairs will stay on the card. Check them before retrying.".into());
+    }
     if !scan.zero_byte_files.is_empty() {
         warnings.push(format!(
             "{} file(s) on the card are 0 bytes (possible interrupted write or card issue).",
@@ -1045,6 +1090,14 @@ impl PreparedCopy {
             .source_stamp
             .context("Missing source identity. Scan the card again.")?;
         source.check(src)?;
+        if item.convert_coolpix_to_dng
+            && item.companion_source_path.is_none()
+            && find_companion_jpg(src).is_some()
+        {
+            return Err(anyhow!(
+                "Coolpix companion appeared after scanning. Scan the card again."
+            ));
+        }
         let dest = self.stamp.context("Missing destination identity")?;
         dest.check(&self.dest)?;
         if source.id == dest.id || is_same_file_path(src, &self.dest) {
@@ -1122,81 +1175,105 @@ where
             }
         }
     }
-    let prepare = |i: usize, buf: &mut [u8]| -> Result<Option<PreparedCopy>> {
-        let item = &plan[i];
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        let src = Path::new(&item.source_path);
-        let dst = Path::new(&item.dest_path);
-        item.source_stamp
-            .context("Missing source identity. Scan the card again.")?
-            .check(src)?;
-        if let Some(&j) = pairs.get(&i) {
-            let other = &plan[j];
-            other
+    // Work on a Coolpix pair in one worker. The DNG must be ready before
+    // choosing a suffix, since either existing file can be a different shot.
+    let prepare = |group: &[usize], buf: &mut [u8]| -> Result<Vec<PreparedCopy>> {
+        let mut sources = Vec::with_capacity(group.len());
+        for &i in group {
+            let item = &plan[i];
+            let src = Path::new(&item.source_path);
+            let stamp = item
                 .source_stamp
-                .context("Missing companion identity. Scan the card again.")?
-                .check(Path::new(&other.source_path))?;
+                .context("Missing source identity. Scan the card again.")?;
+            stamp.check(src)?;
+            sources.push(CopySource {
+                path: src,
+                desired: Path::new(&item.dest_path),
+                size: stamp.len,
+                hash: None,
+            });
         }
-        let outcome = if item.convert_coolpix_to_dng {
-            convert_single_coolpix_raw(
-                src,
-                dst,
-                item.companion_source_path.as_deref().map(Path::new),
-                is_move || deep_verify,
+
+        let verify = is_move || deep_verify;
+        let primary = &plan[group[0]];
+        let mut dng = if primary.convert_coolpix_to_dng {
+            Some(stage_coolpix_raw(
+                sources[0].path,
+                sources[0].desired,
+                primary.companion_source_path.as_deref().map(Path::new),
+                verify,
                 cancel,
-                &reserved,
                 buf,
-                tagged_copy,
-            )?
-        } else {
-            transfer_single_file(
-                src,
-                dst,
-                is_move || deep_verify,
-                cancel,
-                &reserved,
-                buf,
-                tagged_copy,
-            )?
-        };
-        let (dest, bytes, duplicate) = match outcome {
-            SingleOutcome::Transferred(p, n) => (p, n, false),
-            SingleOutcome::SkippedDuplicate(p) => (p, 0, true),
-            SingleOutcome::Cancelled => return Ok(None),
-        };
-        let stamp = if is_move {
-            let stamp = FileStamp::read(&dest)?;
-            if !duplicate && stamp.len != bytes {
-                return Err(anyhow!("Destination size changed"));
-            }
-            Some(stamp)
+            )?)
         } else {
             None
         };
-        Ok(Some(PreparedCopy {
-            dest,
-            stamp,
-            bytes,
-            duplicate,
-        }))
+        if let Some((part, stats)) = &dng {
+            sources[0].path = &part.path;
+            sources[0].size = stats.bytes_written;
+            sources[0].hash = Some(stats.blake3_hash);
+        }
+
+        let mut copies = reserve_destinations(&mut sources, &reserved, cancel, buf, tagged_copy)?;
+        for (pos, copy) in copies.iter_mut().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(anyhow!("Cancelled"));
+            }
+            if !copy.duplicate {
+                if let Some((part, _)) = dng.as_mut().filter(|_| pos == 0) {
+                    part.place(&copy.dest)?;
+                    let mut magic = [0u8; 4];
+                    File::open(&copy.dest)?.read_exact(&mut magic)?;
+                    if &magic != b"II\x2A\x00" {
+                        return Err(anyhow!("Invalid DNG header: {}", copy.dest.display()));
+                    }
+                } else {
+                    let src = Path::new(&plan[group[pos]].source_path);
+                    transfer_single_file(src, &copy.dest, verify, cancel, buf)?;
+                }
+            }
+            if is_move {
+                copy.stamp = Some(FileStamp::read(&copy.dest)?);
+            }
+            if !copy.duplicate {
+                let len = match copy.stamp {
+                    Some(stamp) => stamp.len,
+                    None => std::fs::metadata(&copy.dest)?.len(),
+                };
+                if len != copy.bytes {
+                    return Err(anyhow!("Destination size changed: {}", copy.dest.display()));
+                }
+            }
+        }
+        Ok(copies)
     };
+
+    let groups: Vec<_> = plan
+        .iter()
+        .enumerate()
+        .filter(|(i, item)| item.kind != MediaKind::Jpeg || !pairs.contains_key(i))
+        .map(|(i, _)| {
+            std::iter::once(i)
+                .chain(pairs.get(&i).copied())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let copies: Vec<_> = pool.install(|| {
-        plan.par_iter()
-            .enumerate()
+        groups
+            .par_iter()
             .map_init(
                 || vec![0u8; 2 * 1024 * 1024],
-                |buf, (i, item)| {
-                    let copy = prepare(i, buf);
+                |buf, group| {
+                    if cancel.is_cancelled() {
+                        return Err(anyhow!("Cancelled"));
+                    }
+                    let copy = prepare(group, buf);
                     if !cancel.is_cancelled() {
                         let n = copy
                             .as_ref()
-                            .ok()
-                            .and_then(Option::as_ref)
-                            .map_or(0, |c| c.bytes);
+                            .map_or(0, |files| files.iter().map(|c| c.bytes).sum());
                         let bd = bytes_done.fetch_add(n, Ordering::Relaxed) + n;
-                        let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let fd = files_done.fetch_add(group.len(), Ordering::Relaxed) + group.len();
                         emit_throttled(
                             &last_emit,
                             &on_progress,
@@ -1205,7 +1282,7 @@ where
                             fd,
                             bytes_total,
                             bd,
-                            &item.source_path,
+                            &plan[group[0]].source_path,
                         );
                     }
                     copy
@@ -1230,57 +1307,47 @@ where
     let mut roots = HashSet::new();
     let mut photos = HashSet::new();
     let mut duplicates = HashSet::new();
-    // Processing the RAW first also keeps its JPEG available if removal of the RAW fails.
-    for (i, item) in plan.iter().enumerate() {
-        let pair = pairs.get(&i).copied().filter(|_| is_move);
-        if is_move && (cancel.is_cancelled() || (pair.is_some() && item.kind == MediaKind::Jpeg)) {
-            continue;
+    // Processing the RAW first keeps its JPEG on the card if RAW removal fails.
+    for (group, prepared) in groups.iter().zip(copies) {
+        if cancel.is_cancelled() {
+            break;
         }
-        let group = std::iter::once(i).chain(pair);
-        let ready = group.clone().try_for_each(|j| -> Result<()> {
-            let copy = copies[j]
-                .as_ref()
-                .map_err(|e| anyhow!("{e:#}"))?
-                .as_ref()
-                .context("Cancelled")?;
+        let ready = prepared.and_then(|copies| {
             if is_move {
-                if pair.is_some() || copy.duplicate {
+                for (&j, copy) in group.iter().zip(&copies) {
                     copy.check_move(&plan[j])?;
-                }
-                let parent = copy
-                    .dest
-                    .parent()
-                    .context("Missing destination directory")?;
-                if let Err(e) = synced_dirs
-                    .entry(parent)
-                    .or_insert_with(|| sync_parent_dir(&copy.dest))
-                {
-                    return Err(anyhow!("Destination directory sync failed: {e}"));
+                    let parent = copy
+                        .dest
+                        .parent()
+                        .context("Missing destination directory")?;
+                    if let Err(e) = synced_dirs
+                        .entry(parent.to_path_buf())
+                        .or_insert_with(|| sync_parent_dir(&copy.dest))
+                    {
+                        return Err(anyhow!("Destination directory sync failed: {e}"));
+                    }
                 }
             }
-            Ok(())
+            Ok(copies)
         });
-        if let Err(e) = ready {
-            for j in group {
-                if !matches!(copies[j], Ok(None)) {
+        let copies = match ready {
+            Ok(copies) => copies,
+            Err(e) => {
+                for &j in group {
                     result
                         .failures
-                        .push((plan[j].source_path.clone(), e.to_string()));
+                        .push((plan[j].source_path.clone(), format!("{e:#}")));
                 }
+                continue;
             }
-            continue;
-        }
-        let keep_pair = pair.is_some()
-            && group
-                .clone()
-                .any(|j| matches!(&copies[j], Ok(Some(c)) if c.duplicate));
+        };
+        let keep_pair = group.len() > 1 && copies.iter().any(|c| c.duplicate);
         let mut keep_companion = false;
-        for j in group {
+        for (&j, copy) in group.iter().zip(copies) {
             if is_move && cancel.is_cancelled() {
                 break;
             }
             let item = &plan[j];
-            let Ok(Some(copy)) = &copies[j] else { continue };
             if keep_companion {
                 result.failures.push((
                     item.source_path.clone(),
@@ -1362,12 +1429,6 @@ fn emit_throttled<F>(
     });
 }
 
-enum SingleOutcome {
-    Transferred(PathBuf, u64),
-    SkippedDuplicate(PathBuf),
-    Cancelled,
-}
-
 struct PartCleanup {
     path: PathBuf,
     armed: bool,
@@ -1377,8 +1438,15 @@ impl PartCleanup {
     fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
-    fn disarm(&mut self) {
+    fn place(&mut self, dst: &Path) -> Result<()> {
+        if !atomic_place_no_overwrite(&self.path, dst)? {
+            return Err(anyhow!(
+                "Destination appeared during import. Retry without overwriting {}",
+                dst.display()
+            ));
+        }
         self.armed = false;
+        Ok(())
     }
 }
 
@@ -1462,56 +1530,72 @@ fn numbered_dest(desired: &Path, idx: u32) -> PathBuf {
     desired.with_file_name(name)
 }
 
-fn reserve_unique_dest(desired: &Path, reserved: &Mutex<HashSet<String>>) -> Result<PathBuf> {
-    let mut guard = reserved.lock();
-    for idx in 0..100_000 {
-        let path = numbered_dest(desired, idx);
-        if path.symlink_metadata().is_err() && guard.insert(normalize_reservation_key(&path)) {
-            return Ok(path);
+struct CopySource<'a> {
+    path: &'a Path,
+    desired: &'a Path,
+    size: u64,
+    hash: Option<blake3::Hash>,
+}
+
+// A suffix is usable only if every member is free or holds the same photo
+// (including an edit recorded when TruongSync added GPS).
+fn reserve_destinations(
+    sources: &mut [CopySource<'_>],
+    reserved: &Mutex<HashSet<String>>,
+    cancel: &CancellationToken,
+    buf: &mut [u8],
+    tagged_copy: &TaggedCopy<'_>,
+) -> Result<Vec<PreparedCopy>> {
+    'suffix: for idx in 0..100_000 {
+        if cancel.is_cancelled() {
+            return Err(anyhow!("Cancelled"));
+        }
+        let mut copies = Vec::with_capacity(sources.len());
+        for src in &mut *sources {
+            let dest = numbered_dest(src.desired, idx);
+            let duplicate = match dest.symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+                Ok(meta) if !meta.is_file() => continue 'suffix,
+                Ok(meta) => {
+                    let same = if meta.len() == src.size {
+                        if src.hash.is_none() {
+                            src.hash = hash_file_blake3(src.path, cancel, false, buf)?;
+                        }
+                        src.hash.is_some()
+                            && hash_file_blake3(&dest, cancel, false, buf)? == src.hash
+                    } else {
+                        false
+                    };
+                    if !same && !tagged_copy(src.path, &dest) {
+                        continue 'suffix;
+                    }
+                    true
+                }
+            };
+            copies.push(PreparedCopy {
+                dest,
+                stamp: None,
+                bytes: if duplicate { 0 } else { src.size },
+                duplicate,
+            });
+        }
+        let keys: Vec<_> = copies
+            .iter()
+            .map(|c| normalize_reservation_key(&c.dest))
+            .collect();
+        let mut names = reserved.lock();
+        if keys.iter().all(|key| !names.contains(key)) {
+            names.extend(keys);
+            return Ok(copies);
         }
     }
     Err(anyhow!(
         "Too many filename collisions for {}",
-        desired.display()
+        sources[0].desired.display()
     ))
 }
 
-// The card file (or freshly converted DNG) must match the existing bytes or a
-// recorded before/after GPS edit. A shared filename alone never proves identity.
-fn existing_copy(
-    src: &Path,
-    dst: &Path,
-    size: u64,
-    mut hash: Option<blake3::Hash>,
-    cancel: &CancellationToken,
-    buf: &mut [u8],
-    tagged_copy: &TaggedCopy<'_>,
-) -> Result<Option<PathBuf>> {
-    for idx in 0..100_000 {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let path = numbered_dest(dst, idx);
-        let Ok(meta) = path.symlink_metadata() else {
-            break;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        if size == meta.len() {
-            if hash.is_none() {
-                hash = hash_file_blake3(src, cancel, false, buf)?;
-            }
-            if hash.is_some() && hash_file_blake3(&path, cancel, false, buf)? == hash {
-                return Ok(Some(path));
-            }
-        }
-        if tagged_copy(src, &path) {
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
-}
 fn make_unique_part_path(final_dst: &Path) -> PathBuf {
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = final_dst.parent().unwrap_or_else(|| Path::new("."));
@@ -1524,7 +1608,7 @@ fn make_unique_part_path(final_dst: &Path) -> PathBuf {
 
 /// Atomically places `part_path` at `final_dst` WITHOUT overwriting an existing file.
 /// Returns `Ok(true)` if placed, `Ok(false)` if `final_dst` already existed (caller should retry with a new name).
-fn atomic_place_no_overwrite(part_path: &Path, final_dst: &Path) -> Result<bool> {
+pub fn atomic_place_no_overwrite(part_path: &Path, final_dst: &Path) -> Result<bool> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
@@ -1652,27 +1736,12 @@ fn transfer_single_file(
     dst: &Path,
     deep_verify: bool,
     cancel: &CancellationToken,
-    reserved_dests: &Mutex<HashSet<String>>,
     buf: &mut [u8],
-    tagged_copy: &TaggedCopy<'_>,
-) -> Result<SingleOutcome> {
-    if is_same_file_path(src, dst) {
-        return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
-    }
-
-    let src_meta = std::fs::metadata(src)
-        .with_context(|| format!("failed to stat source {}", src.display()))?;
+) -> Result<()> {
+    let src_meta = std::fs::metadata(src)?;
     let src_len = src_meta.len();
     let src_mtime = src_meta.modified().ok();
-
-    if let Some(found) = existing_copy(src, dst, src_len, None, cancel, buf, tagged_copy)? {
-        return Ok(SingleOutcome::SkippedDuplicate(found));
-    }
-    if cancel.is_cancelled() {
-        return Ok(SingleOutcome::Cancelled);
-    }
-    let mut final_dst = reserve_unique_dest(dst, reserved_dests)?;
-    let part_path = make_unique_part_path(&final_dst);
+    let part_path = make_unique_part_path(dst);
     let mut cleanup = PartCleanup::new(part_path.clone());
 
     let mut reader =
@@ -1693,7 +1762,7 @@ fn transfer_single_file(
     loop {
         if cancel.is_cancelled() {
             drop(writer);
-            return Ok(SingleOutcome::Cancelled);
+            return Err(anyhow!("Cancelled"));
         }
         let n = match reader.read(buf) {
             Ok(0) => break,
@@ -1727,7 +1796,7 @@ fn transfer_single_file(
 
     if let Some(expected_hash) = src_hasher.map(|h| h.finalize()) {
         let Some(actual_hash) = hash_file_blake3(&part_path, cancel, true, buf)? else {
-            return Ok(SingleOutcome::Cancelled);
+            return Err(anyhow!("Cancelled"));
         };
         if actual_hash != expected_hash {
             return Err(anyhow!(
@@ -1737,51 +1806,17 @@ fn transfer_single_file(
         }
     }
 
-    // Non-overwriting atomic placement (retries with a fresh unique name if another process raced)
-    for _ in 0..32 {
-        if atomic_place_no_overwrite(&part_path, &final_dst)? {
-            cleanup.disarm();
-            break;
-        }
-        final_dst = reserve_unique_dest(dst, reserved_dests)?;
-    }
-    if cleanup.armed {
-        return Err(anyhow!(
-            "could not place {} without colliding with existing destination files",
-            src.display()
-        ));
-    }
-
-    // Verify final destination exists with exact expected size before ever removing source!
-    let verified_len = std::fs::metadata(&final_dst)?.len();
-    if verified_len != src_len {
-        return Err(anyhow!(
-            "post-rename verification failed for {}",
-            final_dst.display()
-        ));
-    }
-
-    Ok(SingleOutcome::Transferred(final_dst, copied))
+    cleanup.place(dst)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn convert_single_coolpix_raw(
+fn stage_coolpix_raw(
     src: &Path,
     dst: &Path,
     companion_jpg: Option<&Path>,
     deep_verify: bool,
     cancel: &CancellationToken,
-    reserved_dests: &Mutex<HashSet<String>>,
     buf: &mut [u8],
-    tagged_copy: &TaggedCopy<'_>,
-) -> Result<SingleOutcome> {
-    if cancel.is_cancelled() {
-        return Ok(SingleOutcome::Cancelled);
-    }
-    if is_same_file_path(src, dst) {
-        return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
-    }
-
+) -> Result<(PartCleanup, crate::coolpix_raw::ConvertedDngStats)> {
     let companion_candidates: Vec<PathBuf> = companion_jpg
         .map(|p| vec![p.to_path_buf()])
         .unwrap_or_default();
@@ -1794,7 +1829,7 @@ fn convert_single_coolpix_raw(
         .or_else(|| std::fs::metadata(src).ok().and_then(|m| m.modified().ok()));
 
     let part_path = make_unique_part_path(dst);
-    let mut cleanup = PartCleanup::new(part_path.clone());
+    let cleanup = PartCleanup::new(part_path.clone());
 
     let mut writer = OpenOptions::new()
         .write(true)
@@ -1806,7 +1841,7 @@ fn convert_single_coolpix_raw(
 
     if cancel.is_cancelled() {
         drop(writer);
-        return Ok(SingleOutcome::Cancelled);
+        return Err(anyhow!("Cancelled"));
     }
 
     if let Some(mtime) = preserved_mtime {
@@ -1816,24 +1851,10 @@ fn convert_single_coolpix_raw(
     writer.sync_all()?;
     drop(writer);
 
-    if let Some(found) = existing_copy(
-        &part_path,
-        dst,
-        stats.bytes_written,
-        Some(stats.blake3_hash),
-        cancel,
-        buf,
-        tagged_copy,
-    )? {
-        return Ok(SingleOutcome::SkippedDuplicate(found));
-    }
-    if cancel.is_cancelled() {
-        return Ok(SingleOutcome::Cancelled);
-    }
     // Deep-verify written DNG on disk before atomic placement / Move-mode source deletion.
     if deep_verify {
         let Some(actual_hash) = hash_file_blake3(&part_path, cancel, true, buf)? else {
-            return Ok(SingleOutcome::Cancelled);
+            return Err(anyhow!("Cancelled"));
         };
         if actual_hash != stats.blake3_hash {
             return Err(anyhow!(
@@ -1843,39 +1864,7 @@ fn convert_single_coolpix_raw(
         }
     }
 
-    let mut final_dst = reserve_unique_dest(dst, reserved_dests)?;
-    for _ in 0..32 {
-        if atomic_place_no_overwrite(&part_path, &final_dst)? {
-            cleanup.disarm();
-            break;
-        }
-        final_dst = reserve_unique_dest(dst, reserved_dests)?;
-    }
-    if cleanup.armed {
-        return Err(anyhow!(
-            "could not place converted DNG for {} without colliding with existing destination files",
-            src.display()
-        ));
-    }
-
-    // Post-rename verification: confirm exact byte length and valid TIFF/DNG magic (`II\x2A\x00`).
-    let verified_len = std::fs::metadata(&final_dst)?.len();
-    if verified_len != stats.bytes_written {
-        return Err(anyhow!(
-            "post-rename size verification failed for converted DNG {}",
-            final_dst.display()
-        ));
-    }
-    let mut magic = [0u8; 4];
-    File::open(&final_dst)?.read_exact(&mut magic)?;
-    if &magic != b"II\x2A\x00" {
-        return Err(anyhow!(
-            "post-rename header verification failed for converted DNG {}",
-            final_dst.display()
-        ));
-    }
-
-    Ok(SingleOutcome::Transferred(final_dst, stats.bytes_written))
+    Ok((cleanup, stats))
 }
 
 pub fn set_file_mtime(path: &Path, mtime: SystemTime) -> Result<()> {
@@ -1906,6 +1895,9 @@ mod tests {
     }
 
     use tempfile::tempdir;
+
+    // The 1x1 JPEG used in pipeline_integration with DateTimeOriginal set by ExifTool.
+    const COMPANION: &[u8] = include_bytes!("../tests/fixtures/companion.jpg");
 
     fn test_plan(src: &Path, dst: &Path) -> Vec<ImportPlanItem> {
         let scan = scan_media_source(src, &AppSettings::default()).unwrap();
@@ -2008,6 +2000,113 @@ mod tests {
     }
 
     #[test]
+    fn coolpix_move_rejects_incomplete_or_unpreviewed_companions() {
+        // Keep the timestamp and end marker but remove the JPEG scan data.
+        let mut no_pixels = COMPANION[..COMPANION.len() - 14].to_vec();
+        no_pixels.extend_from_slice(&[0xff, 0xd9]);
+        for bad in [
+            Some(&COMPANION[..0]),
+            Some(&COMPANION[..32]),
+            Some(&COMPANION[..COMPANION.len() - 2]),
+            Some(&b"\xff\xd8\xff\xd9"[..]),
+            Some(no_pixels.as_slice()),
+            None,
+        ] {
+            let card = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            let raw = card.path().join("DSCN0020.RAW");
+            let jpg = card.path().join("DSCN0020.JPG");
+            let pixels = make_test_coolpix_raw(32, 24, 72);
+            std::fs::write(&raw, &pixels).unwrap();
+            if let Some(bytes) = bad {
+                std::fs::write(&jpg, bytes).unwrap();
+                let scan = scan_media_source(card.path(), &AppSettings::default()).unwrap();
+                if !bytes.ends_with(&[0xff, 0xd9]) {
+                    assert!(!run_preflight_checks(&scan, dst.path(), true)
+                        .warnings
+                        .is_empty());
+                }
+            }
+            let plan = test_plan(card.path(), dst.path());
+            if bad.is_none() {
+                std::fs::write(&jpg, COMPANION).unwrap();
+            }
+            let r = execute_import_plan(&plan, true, 4, true, &CancellationToken::new(), |_| {})
+                .unwrap();
+            assert_eq!((r.files_failed, r.files_moved), (plan.len(), 0));
+            assert!(!r.should_run_backups());
+            assert!(plan.iter().all(|p| !Path::new(&p.dest_path).exists()));
+            assert_eq!(std::fs::read(&raw).unwrap(), pixels);
+            assert_eq!(std::fs::read(&jpg).unwrap(), bad.unwrap_or(COMPANION));
+        }
+    }
+
+    #[test]
+    fn coolpix_reserves_one_suffix_for_both_files_and_finds_it_on_retry() {
+        for ext in ["JPG", "DNG"] {
+            let card = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            std::fs::write(
+                card.path().join("DSCN0020.RAW"),
+                make_test_coolpix_raw(32, 24, 72),
+            )
+            .unwrap();
+            std::fs::write(card.path().join("DSCN0020.JPG"), COMPANION).unwrap();
+            let plan = test_plan(card.path(), dst.path());
+            let occupied = Path::new(
+                &plan
+                    .iter()
+                    .find(|p| p.dest_path.ends_with(ext))
+                    .unwrap()
+                    .dest_path,
+            );
+            std::fs::create_dir_all(occupied.parent().unwrap()).unwrap();
+            std::fs::write(occupied, b"different shot").unwrap();
+            let run = |mv| {
+                execute_import_plan(&plan, mv, 4, true, &CancellationToken::new(), |_| {}).unwrap()
+            };
+            let first = run(false);
+            assert_eq!((first.files_moved, first.files_failed), (2, 0));
+            assert!(first
+                .dest_photo_paths
+                .iter()
+                .all(|p| Path::new(p).file_stem().unwrap() == "DSCN0020_1"));
+            let again = run(true);
+            assert_eq!(
+                (again.files_moved, again.files_skipped, again.files_failed),
+                (0, 2, 0)
+            );
+            assert!(plan.iter().all(|p| Path::new(&p.source_path).exists()));
+            assert_eq!(std::fs::read(occupied).unwrap(), b"different shot");
+        }
+    }
+
+    #[test]
+    fn mixed_move_runs_backups_for_the_good_pair_and_keeps_the_bad_pair() {
+        let card = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        for name in ["DSCN0020", "DSCN0021"] {
+            std::fs::write(
+                card.path().join(format!("{name}.RAW")),
+                make_test_coolpix_raw(32, 24, 72),
+            )
+            .unwrap();
+            std::fs::write(card.path().join(format!("{name}.JPG")), COMPANION).unwrap();
+        }
+        let plan = test_plan(card.path(), dst.path());
+        std::fs::write(card.path().join("DSCN0021.JPG"), b"interrupted write").unwrap();
+        let r =
+            execute_import_plan(&plan, true, 4, true, &CancellationToken::new(), |_| {}).unwrap();
+        assert_eq!((r.files_moved, r.files_failed), (2, 2));
+        assert!(r.should_run_backups());
+        for p in plan {
+            let good = p.source_path.contains("DSCN0020");
+            assert_eq!(Path::new(&p.source_path).exists(), !good);
+            assert_eq!(Path::new(&p.dest_path).exists(), good);
+        }
+    }
+
+    #[test]
     fn coolpix_move_keeps_both_sources_if_either_transfer_fails() {
         for fail in [MediaKind::Raw, MediaKind::Jpeg] {
             let card = tempdir().unwrap();
@@ -2015,7 +2114,7 @@ mod tests {
             let raw = card.path().join("DSCN0020.RAW");
             let jpg = card.path().join("DSCN0020.JPG");
             std::fs::write(&raw, make_test_coolpix_raw(32, 24, 72)).unwrap();
-            std::fs::write(&jpg, b"jpeg").unwrap();
+            std::fs::write(&jpg, COMPANION).unwrap();
             let mut plan = test_plan(card.path(), dst.path());
             let target = plan.iter_mut().find(|p| p.kind == fail).unwrap();
             // An unreadable card item becomes a failed transfer without depending on OS permissions.
@@ -2044,7 +2143,7 @@ mod tests {
             let raw = card.path().join("DSCN0020.RAW");
             let jpg = card.path().join("DSCN0020.JPG");
             std::fs::write(&raw, make_test_coolpix_raw(32, 24, 72)).unwrap();
-            std::fs::write(&jpg, b"jpeg").unwrap();
+            std::fs::write(&jpg, COMPANION).unwrap();
             let plan = test_plan(card.path(), dst.path());
             let lock = OpenOptions::new()
                 .read(true)
@@ -2234,7 +2333,7 @@ mod tests {
 
         let raw_bytes = make_test_coolpix_raw(32, 24, 72);
         std::fs::write(dcim.join("DSCN0020.RAW"), &raw_bytes).unwrap();
-        std::fs::write(dcim.join("DSCN0020.JPG"), b"dummy-jpg-bytes").unwrap();
+        std::fs::write(dcim.join("DSCN0020.JPG"), COMPANION).unwrap();
         // Unrelated arbitrary .raw file must NOT be treated as Coolpix RAW or imported
         std::fs::write(dcim.join("random_dump.raw"), vec![0xAAu8; 2048]).unwrap();
 

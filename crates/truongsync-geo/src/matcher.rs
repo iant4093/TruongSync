@@ -25,6 +25,7 @@ pub enum MatchStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhotoGpsMatch {
     pub path: String,
+    pub source_version: Option<String>,
     pub filename: String,
     pub media_kind: String,
     pub capture_time_utc: Option<String>,
@@ -297,7 +298,7 @@ fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
     trimmed.parse::<FixedOffset>().ok()
 }
 
-fn read_photo_exif_time_and_gps(
+pub(crate) fn read_photo_exif_time_and_gps(
     path: &Path,
     parser: &mut MediaParser,
 ) -> (Option<DateTime<Utc>>, bool) {
@@ -451,6 +452,7 @@ pub fn build_geotag_plan(
             if matches!(kind, MediaKind::Video) {
                 return PhotoGpsMatch {
                     path: path_str,
+                    source_version: None,
                     filename,
                     media_kind,
                     capture_time_utc: None,
@@ -463,10 +465,12 @@ pub fn build_geotag_plan(
                 };
             }
 
+            let source_version = truongsync_ingest::transfer::file_version(path).ok();
             let (raw_ts, has_existing) = read_photo_exif_time_and_gps(path, parser);
             let Some(ts) = raw_ts else {
                 return PhotoGpsMatch {
                     path: path_str,
+                    source_version: None,
                     filename,
                     media_kind,
                     capture_time_utc: None,
@@ -482,6 +486,7 @@ pub fn build_geotag_plan(
             let Some(adjusted) = ts.checked_add_signed(offset) else {
                 return PhotoGpsMatch {
                     path: path_str,
+                    source_version: None,
                     filename,
                     media_kind,
                     capture_time_utc: None,
@@ -496,6 +501,7 @@ pub fn build_geotag_plan(
             if has_existing && !overwrite_existing {
                 return PhotoGpsMatch {
                     path: path_str,
+                    source_version: None,
                     filename,
                     media_kind,
                     capture_time_utc: Some(adjusted.to_rfc3339()),
@@ -511,6 +517,7 @@ pub fn build_geotag_plan(
             match interpolate_strict_in_range(gpx, adjusted, max_gap_secs) {
                 Some((lat, lon, ele, delta)) => PhotoGpsMatch {
                     path: path_str,
+                    source_version,
                     filename,
                     media_kind,
                     capture_time_utc: Some(adjusted.to_rfc3339()),
@@ -523,6 +530,7 @@ pub fn build_geotag_plan(
                 },
                 None => PhotoGpsMatch {
                     path: path_str,
+                    source_version: None,
                     filename,
                     media_kind,
                     capture_time_utc: Some(adjusted.to_rfc3339()),
