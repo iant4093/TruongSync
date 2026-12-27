@@ -1344,6 +1344,7 @@ fn verify_cloud_inner(
         let l = &local_map[local_rel];
         let previous = manifest.get(rel);
         let changed = previous
+            .filter(|m| m.state != "conflict" || crate::is_sidecar(rel))
             .and_then(|m| m.md5_hash.as_deref())
             .is_some_and(|old| {
                 (crate::is_sidecar(rel) || !crate::unchanged_local(previous, l.size, l.mtime_unix))
@@ -1378,6 +1379,9 @@ fn verify_cloud_inner(
     // Pre-compute needed local MD5s (deep_md5, GPS backfill, or cross-path duplicate candidates)
     // in parallel with per-thread reused 1 MiB buffers instead of hashing sequentially.
     let mut md5_targets: HashSet<&Path> = HashSet::new();
+    // Only pending uploads can reuse cached hashes for duplicate detection.
+    // Rechecking an existing pair must see repairs even if the timestamp stayed the same.
+    let mut pending_metadata = HashMap::new();
     for &rel in &sorted_keys {
         if dup_remote_set.contains(rel) || local_exact_dups.contains(rel) {
             continue;
@@ -1410,15 +1414,12 @@ fn verify_cloud_inner(
                     }
                 } else if remote_content_index.has_candidate_size(l.size) {
                     md5_targets.insert(l.abs_path.as_path());
+                    pending_metadata.insert(l.abs_path.as_path(), (l.size, l.mtime_unix));
                 }
             }
             _ => {}
         }
     }
-    let local_meta_by_path: HashMap<&Path, (u64, i64)> = local_map
-        .values()
-        .map(|l| (l.abs_path.as_path(), (l.size, l.mtime_unix)))
-        .collect();
     let mut cached_md5s: HashMap<PathBuf, Result<String, String>> = HashMap::new();
     // A deep check re-reads every file on purpose, so it never uses the cache.
     md5_targets.retain(|p| {
@@ -1428,7 +1429,7 @@ fn verify_cloud_inner(
         {
             return true;
         }
-        let hit = local_meta_by_path
+        let hit = pending_metadata
             .get(p)
             .and_then(|&(size, mtime)| cached_local_md5(p, size, mtime));
         match hit {
@@ -1486,7 +1487,7 @@ fn verify_cloud_inner(
         HashMap::new()
     };
     for (p, res) in &precomputed_md5s {
-        if let (Ok(h), Some(&(size, mtime))) = (res, local_meta_by_path.get(p.as_path())) {
+        if let (Ok(h), Some(&(size, mtime))) = (res, pending_metadata.get(p.as_path())) {
             remember_local_md5(p, size, mtime, h);
         }
     }
@@ -1532,7 +1533,7 @@ fn verify_cloud_inner(
     let mut size_only_count = 0usize;
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
-    let mut confirmed_both: Vec<ManifestEntry> = Vec::new();
+    let mut manifest_changes = Vec::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
     let mut handled_case_buckets: HashSet<String> = HashSet::new();
 
@@ -1807,6 +1808,9 @@ fn verify_cloud_inner(
                             && crate::unchanged_local(previous, l.size, l.mtime_unix)
                             && previous.and_then(|m| m.md5_hash.as_ref()) == Some(rm)
                     }
+                } else if l.size == r.size && previous.is_some_and(|m| m.state == "conflict") {
+                    note = Some("These copies previously differed. Run Full Check to compare their contents again over the network.".into());
+                    false
                 } else {
                     !deep_md5 && l.size == r.size
                 };
@@ -1823,7 +1827,7 @@ fn verify_cloud_inner(
                             || m.mtime_unix != l.mtime_unix
                             || (r.md5.is_some() && m.md5_hash != r.md5)
                     }) {
-                        confirmed_both.push(ManifestEntry {
+                        manifest_changes.push(ManifestEntry {
                             profile_kind: "cloud".into(),
                             profile_id: profile.id.clone(),
                             rel_path: rel.clone(),
@@ -1834,6 +1838,13 @@ fn verify_cloud_inner(
                         });
                     }
                 } else {
+                    crate::remember_conflict(
+                        &mut manifest_changes,
+                        previous,
+                        "cloud",
+                        &profile.id,
+                        rel,
+                    );
                     conflicts.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "conflict".into(),
@@ -1849,9 +1860,7 @@ fn verify_cloud_inner(
         }
     }
 
-    if !confirmed_both.is_empty() {
-        let _ = db.upsert_manifest_entries(&confirmed_both);
-    }
+    db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
         let _ = db.upsert_manifest_entries(&first_sync_tombstones);
     }

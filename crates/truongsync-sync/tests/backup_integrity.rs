@@ -190,6 +190,9 @@ fn exercise_edits(lib: &Library, sync: impl Fn() -> (usize, usize)) {
     }
     lib.assert_backup("same.xmp", "rating=5");
     lib.assert_backup("both.XMP", "rating=3");
+    lib.write("empty.xmp", "rating=2", 1_700_000_003);
+    assert_eq!(sync(), (1, 4));
+    lib.assert_backup("empty.xmp", "rating=2");
 }
 
 #[test]
@@ -213,7 +216,68 @@ fn cloud_never_replaces_originals_or_independently_edited_sidecars() {
         assert_eq!(res.failed_count, 0);
         (res.backfill_replaced_count, res.conflicts_count)
     });
-    assert_eq!(lib.check(true).conflicts.len(), 5);
+    assert_eq!(lib.check(true).conflicts.len(), 4);
+}
+
+#[test]
+fn quick_sync_cannot_erase_a_full_check_conflict_with_unchanged_timestamps() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let lib = Library::new();
+        let sync = || {
+            if cloud {
+                lib.cloud_sync().conflicts_count
+            } else {
+                lib.drive_sync().conflicts_count
+            }
+        };
+        let check = |deep| {
+            if cloud {
+                lib.check(deep).conflicts.len()
+            } else {
+                verify_external_roots(
+                    &lib.drive,
+                    &lib.local,
+                    &lib.backup,
+                    &lib.db,
+                    deep,
+                    false,
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+                .conflicts
+                .len()
+            }
+        };
+        let status = || {
+            if cloud {
+                lib.db
+                    .get_cloud_profile(&lib.cloud.id)
+                    .unwrap()
+                    .unwrap()
+                    .last_status
+            } else {
+                lib.db
+                    .get_external_profile(&lib.drive.id)
+                    .unwrap()
+                    .unwrap()
+                    .last_status
+            }
+        };
+        lib.write("photo.jpg", "intact", 1_700_000_000);
+        assert_eq!(sync(), 0);
+        lib.write("photo.jpg", "broken", 1_700_000_000);
+        assert_eq!(check(true), 1);
+        assert_eq!(check(false), 1);
+        assert_eq!(sync(), 1);
+        assert_eq!(status(), "needs_review");
+        lib.assert_backup("photo.jpg", "intact");
+        lib.write("photo.jpg", "intact", 1_700_000_000);
+        assert_eq!(sync(), 0);
+        assert_eq!(status(), "up_to_date");
+    }
 }
 
 #[test]
@@ -413,7 +477,10 @@ fn no_native_md5_full_check_compares_bytes_and_verifies_same_size_gps_updates() 
         ),
         (1, 1, 1)
     );
-    assert_eq!(lib.cloud_sync().backfill_replaced_count, 1);
+    let synced = lib.cloud_sync();
+    assert_eq!(synced.backfill_replaced_count, 1);
+    assert_eq!(synced.conflicts_count, 1);
+    assert_eq!(lib.check(false).conflicts.len(), 1);
     let full = lib.check(true);
     assert_eq!(
         (
@@ -423,6 +490,9 @@ fn no_native_md5_full_check_compares_bytes_and_verifies_same_size_gps_updates() 
         ),
         (2, 1, 0)
     );
+    lib.write("different.jpg", "different.jpg", 1_700_000_000);
+    assert_eq!(lib.check(true).up_to_date_count, 3);
+    assert_eq!(lib.cloud_sync().conflicts_count, 0);
 }
 
 #[test]
