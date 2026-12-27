@@ -272,7 +272,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                         let latest_ref = latest_timestamp(
                             p.last_sync_at.as_deref(),
                             p.last_verify_at.as_deref(),
-                            p.schedule_action == "check",
+                            p.schedule_action == "check" || p.last_status == "needs_review",
                         );
                         let daily_mem = last_daily_key.lock().get(&key).cloned();
                         let due = match p.schedule_mode.as_str() {
@@ -341,7 +341,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                             let latest_ref = latest_timestamp(
                                 p.last_sync_at.as_deref(),
                                 p.last_verify_at.as_deref(),
-                                p.schedule_action == "check",
+                                p.schedule_action == "check" || p.last_status == "needs_review",
                             );
                             let daily_mem = last_daily_key.lock().get(&key).cloned();
                             let due = !locked

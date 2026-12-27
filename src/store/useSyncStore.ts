@@ -228,6 +228,7 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
 
       set((state) => ({
         ...patch,
+        ...(initialVol ? { activeNav: 'import' as const } : {}),
         pendingAutoImportPath: state.pendingAutoImportPath ?? initialVol,
       }));
 

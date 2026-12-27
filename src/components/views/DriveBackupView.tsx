@@ -210,6 +210,10 @@ export const DriveBackupView: React.FC = () => {
         setReports((prev) => ({ ...prev, [profileId]: rep }));
         if (!rep.volume_connected) {
           notifyError('External drive is not currently connected.');
+        } else if (listTotal(rep, 'conflicts') > 0) {
+          notifyInfo(
+            `${listTotal(rep, 'conflicts')} conflicting file(s) need review. Both copies were kept.`,
+          );
         } else {
           notifySuccess(
             `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${listTotal(rep, 'to_push')} to drive, ↓${listTotal(rep, 'to_pull')} from drive.`,
@@ -248,6 +252,10 @@ export const DriveBackupView: React.FC = () => {
       const summary = `${restoreMode ? 'Restored' : 'Synced'} "${profile.name}": ↑${res.pushed_count} pushed, ↓${res.pulled_count} pulled (${formatBytes(res.bytes_transferred)})`;
       if (res.failed_count > 0) {
         notifyError(`${summary} — ${res.failed_count} file(s) failed (see Activity for details).`);
+      } else if (res.conflicts_count > 0) {
+        notifyInfo(
+          `${summary}. ${res.conflicts_count} conflict(s) need review. Both copies were kept.`,
+        );
       } else {
         notifySuccess(`${summary}.`);
       }

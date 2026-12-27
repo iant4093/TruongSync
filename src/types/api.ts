@@ -119,6 +119,8 @@ export interface DateGroupSummary {
 }
 
 export interface CardScanResult {
+  scan_id: string;
+  volume_uuid?: string | null;
   source_root: string;
   files: ScannedMediaFile[];
   date_groups: DateGroupSummary[];
@@ -166,6 +168,7 @@ export interface ImportPlanItem {
 }
 
 export interface ImportPipelineRequest {
+  scan_id: string;
   source_root: string;
   dest_root: string;
   folder_template: string;
@@ -218,11 +221,7 @@ export interface WatchedGpxMatch {
 }
 
 export type MatchStatus =
-  | 'matched'
-  | 'already_tagged'
-  | 'out_of_range'
-  | 'no_timestamp'
-  | 'skipped_video';
+  'matched' | 'already_tagged' | 'out_of_range' | 'no_timestamp' | 'skipped_video';
 
 export interface PhotoGpsMatch {
   path: string;
@@ -317,6 +316,7 @@ export interface CloudVerifyReport {
   local_file_count: number;
   remote_file_count: number;
   up_to_date_count: number;
+  size_only_count: number;
   missing_on_remote: SyncDiffItem[];
   missing_on_local: SyncDiffItem[];
   tombstoned_local: SyncDiffItem[];
@@ -368,6 +368,7 @@ export interface ExternalSyncResult {
   pushed_count: number;
   backfill_replaced_count: number;
   failed_count: number;
+  conflicts_count: number;
   bytes_transferred: number;
   duration_ms: number;
   failures: [string, string][];

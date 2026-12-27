@@ -230,6 +230,18 @@ export const CloudSyncView: React.FC = () => {
   };
 
   const handleVerify = async (profileId: string, deepMd5 = false) => {
+    const count = verifyReports[profileId]?.size_only_count ?? 0;
+    if (
+      deepMd5 &&
+      count > 0 &&
+      !(await confirmAction(
+        `Download ${count.toLocaleString()} file(s) for comparison?`,
+        'Full Check',
+        'This provider does not supply matching checksums. TruongSync will read these files over the network without saving extra copies. This can use a lot of data.',
+        'primary',
+      ))
+    )
+      return;
     setProfileBusy(profileId, 'verify');
     try {
       const rep = await api.verifyCloud(profileId, deepMd5);
@@ -256,11 +268,19 @@ export const CloudSyncView: React.FC = () => {
           dupCount > 0
             ? `, ${dupCount} duplicate${dupCount === 1 ? '' : 's'} already on Drive (skipped)`
             : '';
-        notifySuccess(
-          isPushOnly
-            ? `Verified (Upload Only): ${rep.up_to_date_count.toLocaleString()} up to date, ↑${listTotal(rep, 'missing_on_remote')} to upload${dupSuffix}.`
-            : `Verified: ${rep.up_to_date_count.toLocaleString()} up to date, ↑${listTotal(rep, 'missing_on_remote')} upload, ↓${listTotal(rep, 'missing_on_local')} download${dupSuffix}.`,
-        );
+        const summary = [
+          `${rep.up_to_date_count.toLocaleString()} up to date`,
+          rep.size_only_count > 0 && `${rep.size_only_count.toLocaleString()} matched by size only`,
+          `↑${listTotal(rep, 'missing_on_remote')} to upload`,
+          !isPushOnly && `↓${listTotal(rep, 'missing_on_local')} to download`,
+          listTotal(rep, 'conflicts') > 0 &&
+            `${listTotal(rep, 'conflicts')} conflict(s) need review`,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        const notify =
+          rep.size_only_count > 0 || listTotal(rep, 'conflicts') > 0 ? notifyInfo : notifySuccess;
+        notify(`${summary}${dupSuffix}.`);
       } else {
         setVerifyReports((prev) => {
           const next = { ...prev };
@@ -798,6 +818,11 @@ export const CloudSyncView: React.FC = () => {
                           <CheckCircle2 size={12} /> {report.up_to_date_count.toLocaleString()} up
                           to date
                         </Badge>
+                        {report.size_only_count > 0 && (
+                          <Badge tone="warn">
+                            {report.size_only_count.toLocaleString()} matched by size only
+                          </Badge>
+                        )}
                         <Badge>↑ {listTotal(report, 'missing_on_remote')} to upload</Badge>
                         {!isPushOnly && (
                           <Badge>↓ {listTotal(report, 'missing_on_local')} new on Drive</Badge>

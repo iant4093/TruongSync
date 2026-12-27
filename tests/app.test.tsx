@@ -97,6 +97,16 @@ describe('TruongSync formatting & UI components', () => {
     );
     expect(screen.getByText(/Up to date/)).toBeTruthy();
 
+    rerender(
+      <FreshnessBadge
+        lastSyncAt={new Date().toISOString()}
+        lastStatus="partial"
+        staleAfterDays={7}
+      />,
+    );
+    expect(screen.getByText(/Incomplete/)).toBeTruthy();
+    expect(screen.queryByText(/Up to date/)).toBeNull();
+
     const oldDate = new Date(Date.now() - 20 * 86400 * 1000).toISOString();
     rerender(<FreshnessBadge lastSyncAt={oldDate} lastStatus="up_to_date" staleAfterDays={7} />);
     expect(screen.getByText(/Stale/)).toBeTruthy();
@@ -265,6 +275,7 @@ describe('TruongSync formatting & UI components', () => {
 
   it('ejects an SD card from ImportView without triggering a scan', async () => {
     const scanSpy = vi.spyOn(api, 'scanCard').mockResolvedValue({
+      scan_id: 'sample-scan',
       source_root: 'H:\\',
       files: [],
       date_groups: [],

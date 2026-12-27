@@ -71,7 +71,7 @@ function previewDateFormat(iso: string, fmt: string): string {
   const mNum = Math.max(1, Math.min(12, Number(m) || 1));
   const dNum = Math.max(1, Math.min(31, Number(d) || 1));
   let out = '';
-  for (let i = 0; i < fmt.length; ) {
+  for (let i = 0; i < fmt.length;) {
     const rest = fmt.slice(i);
     if (rest.startsWith("'")) {
       const end = rest.indexOf("'", 1);
@@ -111,6 +111,13 @@ function previewDateFormat(iso: string, fmt: string): string {
     }
   }
   return out;
+}
+
+function coversDestination(root: string, destination: string): boolean {
+  if (!root.trim() || !destination.trim()) return false;
+  const normalize = (s: string) =>
+    s.trim().replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase() + '/';
+  return normalize(destination).startsWith(normalize(root));
 }
 
 export const ImportView: React.FC = () => {
@@ -191,8 +198,23 @@ export const ImportView: React.FC = () => {
     clockParsed <= 86400;
   const clockOffsetSecs = clockOffsetValid ? clockParsed : 0;
   const [ejectAfter, setEjectAfter] = useState(false);
-  const [selectedCloudIds, setSelectedCloudIds] = useState<string[]>([]);
-  const [selectedExternalIds, setSelectedExternalIds] = useState<string[]>([]);
+  const [cloudChoice, setCloudChoice] = useState<string[] | null>(null);
+  const [externalChoice, setExternalChoice] = useState<string[] | null>(null);
+  const preset = presets.find((p) => p.id === selectedPresetId) ?? defaultPreset;
+  const selectedCloudIds = cloudProfiles
+    .filter(
+      (p) =>
+        coversDestination(p.local_root, destRoot) &&
+        (cloudChoice?.includes(p.id) ?? (preset?.auto_cloud_sync && p.enabled)),
+    )
+    .map((p) => p.id);
+  const selectedExternalIds = externalProfiles
+    .filter(
+      (p) =>
+        coversDestination(p.local_root, destRoot) &&
+        (externalChoice?.includes(p.id) ?? (preset?.auto_external_sync && p.enabled)),
+    )
+    .map((p) => p.id);
 
   const [running, setRunning] = useState(false);
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
@@ -220,12 +242,8 @@ export const ImportView: React.FC = () => {
       setTransferMode(p.transfer_mode === 'copy' ? 'copy' : 'move');
       setGeotagEnabled(p.auto_geotag);
       setEjectAfter(p.eject_after);
-      if (p.auto_cloud_sync) {
-        setSelectedCloudIds(cloudProfiles.filter((c) => c.enabled).map((c) => c.id));
-      }
-      if (p.auto_external_sync) {
-        setSelectedExternalIds(externalProfiles.filter((e) => e.enabled).map((e) => e.id));
-      }
+      setCloudChoice(null);
+      setExternalChoice(null);
     } else if (prev && !running) {
       prevPresetRef.current = p;
       if (prev.root_path !== p.root_path) {
@@ -244,16 +262,22 @@ export const ImportView: React.FC = () => {
     }
   }, [presets, selectedPresetId, settings?.default_import_root, running]);
 
-  // Prune deleted cloud/external profile IDs without overriding user selections or transferMode
+  // Discard a stale preview, even if the new drive took the same mount path.
   useEffect(() => {
-    const validCloud = new Set(cloudProfiles.map((c) => c.id));
-    setSelectedCloudIds((prev) => prev.filter((id) => validCloud.has(id)));
-  }, [cloudProfiles]);
-
-  useEffect(() => {
-    const validExt = new Set(externalProfiles.map((e) => e.id));
-    setSelectedExternalIds((prev) => prev.filter((id) => validExt.has(id)));
-  }, [externalProfiles]);
+    if (running || !scan?.volume_uuid) return;
+    if (
+      volumes.some((v) => v.mount_path === scan.source_root && v.volume_uuid === scan.volume_uuid)
+    )
+      return;
+    scanSeqRef.current += 1;
+    planPreviewSeqRef.current += 1;
+    setScanning(false);
+    setScan(null);
+    setSourceRoot('');
+    setPlanPreview(null);
+    setGpxFiles([]);
+    setGpxSuggestions([]);
+  }, [volumes, scan, running]);
 
   // Handle auto-open from SD card arrival (defer while an import pipeline is actively running)
   useEffect(() => {
@@ -308,6 +332,13 @@ export const ImportView: React.FC = () => {
   }, [destRoot, folderDate, settings?.default_categories, usesCategory]);
 
   // Re-run preflight automatically when scan, destRoot, or transferMode changes (debounced)
+  const selectedDates =
+    splitByDate && scan && scan.date_groups.length > 1
+      ? scan.date_groups
+          .filter((g) => dateAssignments[g.date]?.included)
+          .map((g) => g.date)
+          .join(',')
+      : null;
   useEffect(() => {
     if (!scan) {
       setPreflight(null);
@@ -318,7 +349,13 @@ export const ImportView: React.FC = () => {
     setPreflightPending(true);
     const timer = window.setTimeout(() => {
       void api
-        .preflightImport(scan, destRoot, transferMode === 'move')
+        .preflightImport(
+          scan.scan_id,
+          destRoot,
+          transferMode === 'move',
+          selectedDates == null ? null : selectedDates.split(',').filter(Boolean),
+          convertCoolpixToDng,
+        )
         .then((rep) => {
           if (!cancelled) {
             setPreflight(rep);
@@ -337,7 +374,7 @@ export const ImportView: React.FC = () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [scan, destRoot, transferMode]);
+  }, [scan, destRoot, transferMode, selectedDates, convertCoolpixToDng]);
 
   // Invalidate stale dry-run plan preview whenever destination/naming inputs change
   useEffect(() => {
@@ -377,8 +414,20 @@ export const ImportView: React.FC = () => {
       setLastSummary(null);
     }
     try {
-      const res = await api.scanCard(path);
+      const res = await api.scanCard(path, true);
       if (scanSeqRef.current !== seq) return;
+      // At launch the scan can finish before the first volume list arrives.
+      if (
+        res.volume_uuid &&
+        !useSyncStore
+          .getState()
+          .volumes.some(
+            (v) => v.mount_path === res.source_root && v.volume_uuid === res.volume_uuid,
+          )
+      ) {
+        await useSyncStore.getState().refreshVolumes();
+        if (scanSeqRef.current !== seq) return;
+      }
       setScan(res);
       if (res.date_groups.length > 0) {
         const firstDate = res.date_groups[0].date;
@@ -565,7 +614,7 @@ export const ImportView: React.FC = () => {
     const seq = ++planPreviewSeqRef.current;
     try {
       const items = await api.previewImportPlan({
-        scan,
+        scanId: scan.scan_id,
         destRoot,
         folderTemplate,
         dateFormat,
@@ -619,6 +668,7 @@ export const ImportView: React.FC = () => {
     setLastSummary(null);
     try {
       const summary = await api.runImportPipeline({
+        scan_id: scan.scan_id,
         source_root: sourceRoot,
         dest_root: destRoot,
         folder_template: folderTemplate,
@@ -1241,9 +1291,17 @@ export const ImportView: React.FC = () => {
                           key={cp.id}
                           type="button"
                           className={`chip-button ${on ? 'is-selected' : ''}`}
+                          disabled={!coversDestination(cp.local_root, destRoot)}
+                          title={
+                            coversDestination(cp.local_root, destRoot)
+                              ? cp.local_root
+                              : 'This profile does not cover the destination folder'
+                          }
                           onClick={() =>
-                            setSelectedCloudIds((prev) =>
-                              on ? prev.filter((id) => id !== cp.id) : [...prev, cp.id],
+                            setCloudChoice(
+                              on
+                                ? selectedCloudIds.filter((id) => id !== cp.id)
+                                : [...selectedCloudIds, cp.id],
                             )
                           }
                         >
@@ -1266,9 +1324,17 @@ export const ImportView: React.FC = () => {
                           key={ep.id}
                           type="button"
                           className={`chip-button ${on ? 'is-selected' : ''}`}
+                          disabled={!coversDestination(ep.local_root, destRoot)}
+                          title={
+                            coversDestination(ep.local_root, destRoot)
+                              ? ep.local_root
+                              : 'This profile does not cover the destination folder'
+                          }
                           onClick={() =>
-                            setSelectedExternalIds((prev) =>
-                              on ? prev.filter((id) => id !== ep.id) : [...prev, ep.id],
+                            setExternalChoice(
+                              on
+                                ? selectedExternalIds.filter((id) => id !== ep.id)
+                                : [...selectedExternalIds, ep.id],
                             )
                           }
                         >
@@ -1379,7 +1445,7 @@ export const ImportView: React.FC = () => {
                     : importProgress?.stage === 'geotag'
                       ? 'Adding GPS Tags…'
                       : 'Importing from SD Card…'
-                : `${transferMode === 'move' ? 'Import & Move' : 'Copy'} ${totalCount} Files (${formatBytes(selectedTotals.bytes)})`}
+                : `${transferMode === 'move' ? 'Import & Move' : 'Copy'} ${totalCount} Files (${formatBytes(preflight?.required_bytes ?? selectedTotals.bytes)})`}
             </button>
           </div>
 

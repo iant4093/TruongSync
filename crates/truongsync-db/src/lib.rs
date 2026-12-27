@@ -13,6 +13,7 @@ use uuid::Uuid;
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_backfill_targets.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_cloud_direction.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_gps_copies.sql");
 
 /// Runs kept in the Activity history; older ones are dropped when the app starts.
 const KEPT_JOB_HISTORY: i64 = 500;
@@ -104,6 +105,7 @@ impl DbHandle {
             (1, MIGRATION_0001),
             (2, MIGRATION_0002),
             (3, MIGRATION_0003),
+            (4, MIGRATION_0004),
         ];
         for (ver, sql) in migrations {
             let applied: Option<i64> = tx
@@ -896,6 +898,29 @@ impl DbHandle {
     }
 
     // ── Intentional Updates (GPS Backfill Safe Replacement) ──────────────────
+
+    pub fn remember_gps_copy(&self, path: &str, before: &str, after: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO gps_copies(path, original_md5, tagged_md5) VALUES (?1, ?2, ?3)
+             ON CONFLICT(path) DO UPDATE SET
+               original_md5=CASE WHEN gps_copies.tagged_md5=?2 THEN gps_copies.original_md5 ELSE ?2 END,
+               tagged_md5=?3",
+            params![path, before, after],
+        )?;
+        Ok(())
+    }
+
+    pub fn gps_copy(&self, path: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT original_md5, tagged_md5 FROM gps_copies WHERE path=?1",
+                params![path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
 
     pub fn record_intentional_update(
         &self,

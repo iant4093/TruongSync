@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use truongsync_db::models::{
     is_mac_metadata_path, matches_exclude_patterns, relative_normalized, AppSettings,
@@ -67,6 +67,7 @@ pub struct ExternalSyncResult {
     pub pushed_count: usize,
     pub backfill_replaced_count: usize,
     pub failed_count: usize,
+    pub conflicts_count: usize,
     pub bytes_transferred: u64,
     pub duration_ms: u64,
     pub failures: Vec<(String, String)>,
@@ -79,27 +80,26 @@ struct FileEntry {
     mtime_unix: i64,
 }
 
-/// Strictly matches TruongSync / Backup-Photos timestamped marker files (never arbitrary user `.txt` notes).
-fn is_timestamped_marker_filename(name: &str) -> bool {
-    if !name.ends_with(".txt") || name.contains('/') || name.contains('\\') {
-        return false;
-    }
-    let rest = name
+fn is_sync_marker(name: &str, path: &Path) -> bool {
+    let Some(stamp) = name
         .strip_prefix("Last Sync - ")
-        .or_else(|| name.strip_prefix("Last Backup - "))
-        .or_else(|| name.strip_prefix("Last Backup "));
-    let Some(r) = rest else {
+        .and_then(|s| s.strip_suffix(".txt"))
+    else {
         return false;
     };
-    let b = r.as_bytes();
-    b.len() >= 10
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[7] == b'-'
-        && b[8..10].iter().all(u8::is_ascii_digit)
+    stamp.len() == 19
+        && chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H-%M-%S").is_ok()
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
+fn check_roots(local_root: &Path, ext_root: &Path) -> Result<()> {
+    if crate::paths_overlap(local_root, ext_root) {
+        return Err(anyhow!("The photo folder and external backup folder must be separate. Neither may contain the other."));
+    }
+    Ok(())
+}
 fn scan_dir(
     root: &Path,
     must_exist: bool,
@@ -148,7 +148,7 @@ fn scan_dir(
             || lower_rel.ends_with(".truongsync.part")
             || lower_rel.ends_with(".partial")
             || lower_rel.ends_with("_exiftool_tmp")
-            || (ignore_root_markers && is_timestamped_marker_filename(&rel))
+            || (ignore_root_markers && is_sync_marker(&rel, p))
         {
             ignored_mac += 1;
             continue;
@@ -156,12 +156,7 @@ fn scan_dir(
         let meta = entry
             .metadata()
             .with_context(|| format!("failed to stat {}", p.display()))?;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let mtime = crate::modified_ns(&meta);
         if map.contains_key(&rel) {
             exact_collisions.insert(rel.clone());
         }
@@ -305,7 +300,8 @@ fn verify_external_roots_inner(
     restore_mode: bool,
     cancel: &CancellationToken,
 ) -> Result<ExternalVerifyContext> {
-    let ext_root_exists = ext_root.exists();
+    check_roots(local_root, ext_root)?;
+    let ext_root_exists = ext_root.is_dir();
     let exclude_patterns = db
         .load_settings()
         .map(|s| s.backup_exclude_patterns)
@@ -374,7 +370,11 @@ fn verify_external_roots_inner(
     if ext_root_exists {
         let stale_manifest: Vec<String> = manifest
             .keys()
-            .filter(|k| !local_map.contains_key(*k) && !ext_map.contains_key(*k))
+            .filter(|k| {
+                !local_map.contains_key(*k)
+                    && !ext_map.contains_key(*k)
+                    && !matches_exclude_patterns(k, &exclude_patterns)
+            })
             .cloned()
             .collect();
         if !stale_manifest.is_empty() {
@@ -390,45 +390,24 @@ fn verify_external_roots_inner(
         .collect();
     keys.sort();
 
-    // Pre-compute needed MD5s (deep_md5 or GPS backfill candidates) in parallel across up to 4 threads
-    // using reused per-thread 1 MiB buffers.
+    // Only re-read photos when the scan changed. Small sidecars may be edited
+    // without changing either their length or their timestamp.
     let mut md5_targets: HashSet<&Path> = HashSet::new();
-    for &rel in &keys {
-        if local_exact_dups.contains(rel) || ext_exact_dups.contains(rel) {
-            continue;
-        }
-        let lower = rel.to_lowercase();
-        let loc_bucket_len = local_lower_groups.get(&lower).map_or(0, Vec::len);
-        let ext_bucket_len = ext_lower_groups.get(&lower).map_or(0, Vec::len);
-        if loc_bucket_len > 1 || ext_bucket_len > 1 {
-            continue;
-        }
-        match (local_map.get(rel), ext_map.get(rel)) {
-            (Some(l), Some(e)) => {
-                if intentional_by_rel.contains_key(rel) || (deep_md5 && l.size == e.size) {
-                    md5_targets.insert(l.abs_path.as_path());
-                    md5_targets.insert(e.abs_path.as_path());
-                }
-            }
-            (Some(l), None) if deep_md5 => {
-                if let Some(ext_variant) = ext_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    let e = &ext_map[ext_variant];
-                    if l.size == e.size {
-                        md5_targets.insert(l.abs_path.as_path());
-                        md5_targets.insert(e.abs_path.as_path());
-                    }
-                }
-            }
-            (None, Some(e)) if deep_md5 => {
-                if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
-                    let l = &local_map[loc_variant];
-                    if l.size == e.size {
-                        md5_targets.insert(l.abs_path.as_path());
-                        md5_targets.insert(e.abs_path.as_path());
-                    }
-                }
-            }
-            _ => {}
+    for (rel, l) in &local_map {
+        let Some(e) = ext_map.get(rel) else { continue };
+        let sidecar = crate::is_sidecar(rel);
+        let same_timestamp = l.mtime_unix == e.mtime_unix
+            || (e.mtime_unix % 10_000_000 == 0
+                && e.mtime_unix.abs_diff(l.mtime_unix) <= 2_000_000_000);
+        if intentional_by_rel.contains_key(rel)
+            || sidecar
+            || (l.size == e.size
+                && (deep_md5
+                    || !same_timestamp
+                    || !crate::unchanged_local(manifest.get(rel), l.size, l.mtime_unix)))
+        {
+            md5_targets.insert(l.abs_path.as_path());
+            md5_targets.insert(e.abs_path.as_path());
         }
     }
     let precomputed_md5s: HashMap<PathBuf, Result<String, String>> = if md5_targets.len() > 1 {
@@ -549,16 +528,8 @@ fn verify_external_roots_inner(
                 if let Some(ext_variant) = ext_lower_groups.get(&lower).and_then(|v| v.first()) {
                     if handled_case_buckets.insert(lower) {
                         let e = &ext_map[ext_variant];
-                        let same = if l.size != e.size {
-                            false
-                        } else if deep_md5 {
-                            match (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)) {
-                                (Ok(lm), Ok(em)) => lm == em,
-                                _ => false,
-                            }
-                        } else {
-                            true
-                        };
+                        let same = l.size == e.size
+                            && matches!((lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)), (Ok(lm), Ok(em)) if lm == em);
                         if same {
                             up_to_date_count += 1;
                         } else {
@@ -588,16 +559,8 @@ fn verify_external_roots_inner(
                 if let Some(loc_variant) = local_lower_groups.get(&lower).and_then(|v| v.first()) {
                     if handled_case_buckets.insert(lower) {
                         let l = &local_map[loc_variant];
-                        let same = if l.size != e.size {
-                            false
-                        } else if deep_md5 {
-                            match (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)) {
-                                (Ok(lm), Ok(em)) => lm == em,
-                                _ => false,
-                            }
-                        } else {
-                            true
-                        };
+                        let same = l.size == e.size
+                            && matches!((lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)), (Ok(lm), Ok(em)) if lm == em);
                         if same {
                             up_to_date_count += 1;
                         } else {
@@ -672,7 +635,8 @@ fn verify_external_roots_inner(
                     {
                         if ext_md5.eq_ignore_ascii_case(post_md5) {
                             auto_applied_update_ids.extend(ids.iter().cloned());
-                        } else if pre_set.contains(&ext_md5.to_ascii_lowercase())
+                        } else if l.size > 0
+                            && pre_set.contains(&ext_md5.to_ascii_lowercase())
                             && loc_md5.eq_ignore_ascii_case(post_md5)
                         {
                             pending_bytes = pending_bytes.saturating_add(l.size);
@@ -691,104 +655,69 @@ fn verify_external_roots_inner(
                     }
                 }
 
-                let size_same = l.size == e.size;
-                let mut hash_error_note: Option<String> = None;
-                let content_same = if !size_same {
-                    false
-                } else if deep_md5 {
-                    match (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)) {
-                        (Ok(lm), Ok(em)) => lm == em,
-                        (Err(err), _) => {
-                            hash_error_note = Some(format!(
-                                "Failed reading local file for MD5 verification: {err}"
-                            ));
-                            false
-                        }
-                        (_, Err(err)) => {
-                            hash_error_note = Some(format!(
-                                "Failed reading external file for MD5 verification: {err}"
-                            ));
-                            false
-                        }
-                    }
-                } else {
-                    true
-                };
-
-                if content_same {
+                if l.size == e.size && !precomputed_md5s.contains_key(&l.abs_path) {
                     up_to_date_count += 1;
-                    let needs_upsert = match manifest.get(rel) {
-                        Some(existing) => {
-                            existing.size_bytes != l.size as i64
-                                || existing.mtime_unix != l.mtime_unix
-                                || existing.state != "synced"
-                        }
-                        None => true,
-                    };
-                    if needs_upsert {
-                        confirmed_both.push(ManifestEntry {
-                            profile_kind: "external".into(),
-                            profile_id: profile.id.clone(),
-                            rel_path: rel.clone(),
-                            size_bytes: l.size as i64,
-                            md5_hash: None,
-                            mtime_unix: l.mtime_unix,
-                            state: "synced".into(),
-                        });
-                    }
-                } else {
-                    // Edited on this PC since the last sync (an .xmp sidecar, an in-place metadata
-                    // edit) while the drive copy still has the size and date of the last synced
-                    // version: update it through the same verified replace path as GPS backfills.
-                    let edited_here = hash_error_note.is_none()
-                        && !restore_mode
-                        && !intentional_by_rel.contains_key(rel)
-                        && manifest.get(rel).is_some_and(|m| {
-                            m.state == "synced"
-                                && (m.size_bytes != l.size as i64 || m.mtime_unix != l.mtime_unix)
-                                && m.size_bytes == e.size as i64
-                                && (m.mtime_unix - e.mtime_unix).abs() <= 2
-                        });
-                    if edited_here {
-                        if let (Ok(lm), Ok(em)) = (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path))
-                        {
-                            if !lm.eq_ignore_ascii_case(&em) {
-                                intentional_by_rel.insert(
-                                    rel.clone(),
-                                    (
-                                        Vec::new(),
-                                        HashSet::from([em.to_ascii_lowercase()]),
-                                        lm.to_ascii_lowercase(),
-                                    ),
-                                );
-                                pending_bytes = pending_bytes.saturating_add(l.size);
-                                backfill_updates.push(SyncDiffItem {
-                                    rel_path: rel.clone(),
-                                    direction: "backfill_replace".into(),
-                                    local_bytes: Some(l.size),
-                                    remote_bytes: Some(e.size),
-                                    note: Some(
-                                        "Edited on this PC since last sync; drive copy will be updated"
-                                            .into(),
-                                    ),
-                                });
-                                continue;
-                            }
-                        }
-                    }
-                    conflicts.push(SyncDiffItem {
-                        rel_path: rel.clone(),
-                        direction: "conflict".into(),
-                        local_bytes: Some(l.size),
-                        remote_bytes: Some(e.size),
-                        note: hash_error_note.or_else(|| {
-                            Some(
-                                "Same path differs between PC and external drive; protected from silent overwrite"
-                                    .into(),
-                            )
-                        }),
-                    });
+                    continue;
                 }
+                let mut hash_error_note = None;
+                if precomputed_md5s.contains_key(&l.abs_path) {
+                    match (lookup_md5(&l.abs_path), lookup_md5(&e.abs_path)) {
+                        (Ok(lm), Ok(em)) if lm == em && l.size == e.size => {
+                            up_to_date_count += 1;
+                            if !crate::unchanged_local(manifest.get(rel), l.size, l.mtime_unix)
+                                || manifest[rel].md5_hash.as_ref() != Some(&lm)
+                            {
+                                confirmed_both.push(ManifestEntry {
+                                    profile_kind: "external".into(),
+                                    profile_id: profile.id.clone(),
+                                    rel_path: rel.clone(),
+                                    size_bytes: l.size as i64,
+                                    md5_hash: Some(lm),
+                                    mtime_unix: l.mtime_unix,
+                                    state: "synced".into(),
+                                });
+                            }
+                            continue;
+                        }
+                        (Ok(lm), Ok(em))
+                            if !restore_mode
+                                && !intentional_by_rel.contains_key(rel)
+                                && lm != em
+                                && crate::can_update_sidecar(
+                                    rel,
+                                    l.size,
+                                    manifest.get(rel),
+                                    e.size,
+                                    &em,
+                                ) =>
+                        {
+                            intentional_by_rel
+                                .insert(rel.clone(), (Vec::new(), HashSet::from([em]), lm));
+                            pending_bytes = pending_bytes.saturating_add(l.size);
+                            backfill_updates.push(SyncDiffItem {
+                                rel_path: rel.clone(),
+                                direction: "backfill_replace".into(),
+                                local_bytes: Some(l.size),
+                                remote_bytes: Some(e.size),
+                                note: Some("Edited XMP sidecar. The drive still has the last synced version.".into()),
+                            });
+                            continue;
+                        }
+                        (Err(err), _) | (_, Err(err)) => {
+                            hash_error_note = Some(format!("Could not verify file contents: {err}"))
+                        }
+                        _ => {}
+                    }
+                }
+                conflicts.push(SyncDiffItem {
+                    rel_path: rel.clone(),
+                    direction: "conflict".into(),
+                    local_bytes: Some(l.size),
+                    remote_bytes: Some(e.size),
+                    note: hash_error_note.or_else(|| {
+                        Some("The local and drive copies differ. Both were kept.".into())
+                    }),
+                });
             }
             (None, None) => {}
         }
@@ -1161,7 +1090,7 @@ fn atomic_copy_preserve_mtime(
     skip_parent_setup: bool,
     buf: &mut [u8],
     cancel: &CancellationToken,
-) -> Result<(u64, i64)> {
+) -> Result<(u64, i64, String)> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     if !skip_parent_setup {
         crate::cloud::ensure_no_symlink_ancestors(dst_root, dst)?;
@@ -1190,10 +1119,7 @@ fn atomic_copy_preserve_mtime(
     let meta = std::fs::metadata(src)?;
     let expected = meta.len();
     let mtime = meta.modified().ok();
-    let mtime_unix = mtime
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let mtime_unix = crate::modified_ns(&meta);
     let seq = EXT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
     // Short fixed-length sibling temp file prevents ENAMETOOLONG / Windows MAX_PATH overflow
     let part = parent.join(format!(
@@ -1210,7 +1136,7 @@ fn atomic_copy_preserve_mtime(
         .open(&part)?;
     use md5::Digest;
     let mut copied = 0u64;
-    let mut hasher = expected_src_md5.map(|_| md5::Md5::new());
+    let mut hasher = md5::Md5::new();
     loop {
         if cancel.is_cancelled() {
             drop(w);
@@ -1223,10 +1149,7 @@ fn atomic_copy_preserve_mtime(
             Err(e) => return Err(e.into()),
         };
         w.write_all(&buf[..n])?;
-        if let Some(ref mut h) = hasher {
-            use md5::Digest;
-            h.update(&buf[..n]);
-        }
+        hasher.update(&buf[..n]);
         copied += n as u64;
     }
     // Flush data BEFORE set_modified so exFAT/FAT32/Windows flush never clobbers preserved mtime,
@@ -1240,15 +1163,12 @@ fn atomic_copy_preserve_mtime(
     if copied != expected {
         return Err(anyhow!("size mismatch copying {}", src.display()));
     }
-    if let (Some(exp_md5), Some(h)) = (expected_src_md5, hasher) {
-        use md5::Digest;
-        let streamed = hex::encode(h.finalize());
-        if !streamed.eq_ignore_ascii_case(exp_md5) {
-            return Err(anyhow!(
-                "Aborted update: source bytes changed mid-copy for {}",
-                src.display()
-            ));
-        }
+    let streamed = hex::encode(hasher.finalize());
+    if expected_src_md5.is_some_and(|expected| !streamed.eq_ignore_ascii_case(expected)) {
+        return Err(anyhow!(
+            "Aborted update: source bytes changed mid-copy for {}",
+            src.display()
+        ));
     }
     if let Some(pre_set) = expected_dst_pre_md5s {
         let live_dst_md5 = compute_file_md5_with_buf(dst, buf)?;
@@ -1261,7 +1181,7 @@ fn atomic_copy_preserve_mtime(
     }
     commit_part_file(&part, dst, allow_overwrite)?;
     guard.disarm();
-    Ok((copied, mtime_unix))
+    Ok((copied, mtime_unix, streamed))
 }
 
 /// Runs 2-way strictly-additive sync with an external drive (matching `Backup-Photos.ps1`).
@@ -1364,6 +1284,7 @@ where
     F: Fn(&str, usize, usize, u64) + Send + Sync,
 {
     let started = Instant::now();
+    check_roots(local_root, ext_root)?;
     check_mount_device_identity(mount_guard)?;
     if !local_root.is_dir() {
         if !restore_mode {
@@ -1483,7 +1404,18 @@ where
     let pull_failures = Arc::new(AtomicUsize::new(0));
     let push_failures = Arc::new(AtomicUsize::new(0));
     let failures: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let succeeded_rels: Arc<Mutex<Vec<(String, u64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ok_entries = Mutex::new(Vec::new());
+    let record_success = |rel: &str, size: u64, mtime_unix, md5| {
+        ok_entries.lock().push(ManifestEntry {
+            profile_kind: "external".into(),
+            profile_id: profile.id.clone(),
+            rel_path: rel.to_owned(),
+            size_bytes: size as i64,
+            md5_hash: Some(md5),
+            mtime_unix,
+            state: "synced".into(),
+        });
+    };
     let applied_update_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let last_mount_check_ms = AtomicU64::new(0);
     let last_progress_emit = Mutex::new(Instant::now() - std::time::Duration::from_secs(1));
@@ -1577,9 +1509,9 @@ where
                     io_buf,
                     &worker_cancel,
                 ) {
-                    Ok((n, mtime_unix)) => {
+                    Ok((n, mtime_unix, md5)) => {
                         pulled.fetch_add(1, Ordering::Relaxed);
-                        succeeded_rels.lock().push((rel.clone(), n, mtime_unix));
+                        record_success(rel, n, mtime_unix, md5);
                         let b = bytes.fetch_add(n, Ordering::Relaxed) + n;
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                         emit_progress(&format!("Pulling {rel}"), d, b);
@@ -1641,9 +1573,9 @@ where
                     io_buf,
                     &worker_cancel,
                 ) {
-                    Ok((n, mtime_unix)) => {
+                    Ok((n, mtime_unix, md5)) => {
                         pushed.fetch_add(1, Ordering::Relaxed);
-                        succeeded_rels.lock().push((rel.clone(), n, mtime_unix));
+                        record_success(rel, n, mtime_unix, md5);
                         let b = bytes.fetch_add(n, Ordering::Relaxed) + n;
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                         emit_progress(&format!("Copying {rel}"), d, b);
@@ -1716,9 +1648,9 @@ where
                     io_buf,
                     &worker_cancel,
                 ) {
-                    Ok((n, mtime_unix)) => {
+                    Ok((n, mtime_unix, md5)) => {
                         backfilled.fetch_add(1, Ordering::Relaxed);
-                        succeeded_rels.lock().push((rel.clone(), n, mtime_unix));
+                        record_success(rel, n, mtime_unix, md5);
                         applied_update_ids.lock().extend(ids.iter().cloned());
                         let b = bytes.fetch_add(n, Ordering::Relaxed) + n;
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1746,22 +1678,7 @@ where
         );
     });
 
-    // Record manifest ONLY for files that actually transferred cleanly (reusing copied size & mtime)
-    let ok_entries: Vec<ManifestEntry> = succeeded_rels
-        .lock()
-        .iter()
-        .map(|(rel, size, mtime_unix)| ManifestEntry {
-            profile_kind: "external".into(),
-            profile_id: profile.id.clone(),
-            rel_path: rel.clone(),
-            size_bytes: *size as i64,
-            md5_hash: None,
-            mtime_unix: *mtime_unix,
-            state: "synced".into(),
-        })
-        .collect();
-    let _ = db.upsert_manifest_entries(&ok_entries);
-
+    db.upsert_manifest_entries(&ok_entries.into_inner())?;
     let applied_ids = applied_update_ids.lock().clone();
     if !applied_ids.is_empty() {
         let _ = db.mark_intentional_updates_applied(&applied_ids, "external", &profile.id);
@@ -1783,6 +1700,7 @@ where
 
     // Update timestamped marker file inside `ext_root` ONLY when writable, zero failures, and opted in
     if failed_count == 0
+        && report.conflicts.is_empty()
         && !restore_mode
         && profile.write_marker_file
         && ext_writable
@@ -1827,7 +1745,7 @@ where
     };
     db.update_external_freshness(
         &profile.id,
-        failed_count == 0 && !restore_mode,
+        status == "up_to_date" && !restore_mode,
         true,
         status,
         err_msg.as_deref(),
@@ -1846,6 +1764,7 @@ where
         pushed_count: pushed.load(Ordering::Relaxed),
         backfill_replaced_count: backfilled.load(Ordering::Relaxed),
         failed_count,
+        conflicts_count: report.conflicts.len(),
         bytes_transferred: bytes.load(Ordering::Relaxed),
         duration_ms: started.elapsed().as_millis() as u64,
         failures: failed_list,
@@ -1853,16 +1772,18 @@ where
 }
 
 fn update_last_sync_marker_file(backup_root: &Path) -> Result<()> {
-    if let Ok(rd) = std::fs::read_dir(backup_root) {
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if is_timestamped_marker_filename(&name) && entry.path().is_file() {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
     let stamp = Local::now().format("%Y-%m-%d %H-%M-%S");
     let marker = backup_root.join(format!("Last Sync - {stamp}.txt"));
-    File::create(marker)?;
+    match File::create_new(&marker) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    for entry in std::fs::read_dir(backup_root)?.flatten() {
+        let path = entry.path();
+        if path != marker && is_sync_marker(&entry.file_name().to_string_lossy(), &path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     Ok(())
 }

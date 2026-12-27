@@ -336,6 +336,32 @@ pub fn compute_file_md5(path: &Path) -> Result<String> {
     compute_file_md5_with_buf(path, &mut buf)
 }
 
+fn gps_copy_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+impl GeotagWriteRecord {
+    pub fn remember_copy(&self, db: &truongsync_db::DbHandle) -> Result<()> {
+        db.remember_gps_copy(
+            &gps_copy_key(Path::new(&self.path)),
+            &self.pre_md5,
+            &self.post_md5,
+        )
+    }
+}
+
+/// Only recognize a GPS edit if both the original and current bytes can be proven.
+pub fn is_tagged_copy(db: &truongsync_db::DbHandle, original: &Path, existing: &Path) -> bool {
+    let Ok(Some((before, after))) = db.gps_copy(&gps_copy_key(existing)) else {
+        return false;
+    };
+    compute_file_md5(existing).is_ok_and(|h| h == after)
+        && compute_file_md5(original).is_ok_and(|h| h == before)
+}
+
 /// Writes matched GPS coordinates to RAW & JPEG photos using persistent
 /// `exiftool -config "" -stay_open True -@ - -common_args -charset filename=UTF8` worker session(s).
 ///

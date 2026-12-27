@@ -9,7 +9,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 use truongsync_db::models::{is_mac_metadata_path, normalize_rel_path, AppSettings};
@@ -38,8 +37,83 @@ pub enum MediaKind {
     Video,
 }
 
+// Kept only in the native scan. A path alone can identify a different card or file later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    id: (u64, u64),
+    len: u64,
+    modified: SystemTime,
+    // Editors can restore mtime after an in-place write. Check the OS change time too.
+    changed: i64,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Result<Self> {
+        if !path.symlink_metadata()?.is_file() {
+            return Err(anyhow!("Expected a regular file: {}", path.display()));
+        }
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        let (id, changed) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                (meta.dev(), meta.ino()),
+                meta.ctime()
+                    .wrapping_mul(1_000_000_000)
+                    .wrapping_add(meta.ctime_nsec()),
+            )
+        };
+        #[cfg(windows)]
+        let (id, changed) = {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::{
+                FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+                BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            let mut basic = FILE_BASIC_INFO::default();
+            let handle = HANDLE(file.as_raw_handle());
+            // The file owns the handle and both output buffers have the requested type.
+            unsafe {
+                GetFileInformationByHandle(handle, &mut info)?;
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    std::ptr::from_mut(&mut basic).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )?;
+            }
+            let id = (
+                u64::from(info.dwVolumeSerialNumber),
+                u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            );
+            (id, basic.ChangeTime)
+        };
+        Ok(Self {
+            id,
+            changed,
+            len: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+
+    fn check(&self, path: &Path) -> Result<()> {
+        if Self::read(path).ok().as_ref() != Some(self) {
+            return Err(anyhow!(
+                "File changed or became unavailable: {}. Scan again.",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScannedMediaFile {
+    #[serde(skip)]
+    stamp: Option<FileStamp>,
     pub path: String,
     pub filename: String,
     pub kind: MediaKind,
@@ -82,6 +156,10 @@ pub struct PreflightReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardScanResult {
+    #[serde(default)]
+    pub scan_id: String,
+    #[serde(default)]
+    pub volume_uuid: Option<String>,
     pub source_root: String,
     pub files: Vec<ScannedMediaFile>,
     pub date_groups: Vec<DateGroupSummary>,
@@ -110,6 +188,8 @@ pub struct ShootAssignment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportPlanItem {
+    #[serde(skip)]
+    source_stamp: Option<FileStamp>,
     pub source_path: String,
     pub dest_path: String,
     pub shoot_root: String,
@@ -466,23 +546,11 @@ pub fn scan_media_source_cancellable(
                 }
                 if let Some(kind) = classify_extension(p, settings) {
                     let is_raw_ext = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
-                    candidate_paths.push((
-                        p.to_path_buf(),
-                        kind,
-                        entry.metadata().ok(),
-                        is_raw_ext,
-                        false,
-                    ));
+                    candidate_paths.push((p.to_path_buf(), kind, is_raw_ext, false));
                 } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw")) {
                     // Probe `.RAW` files for the verified Coolpix S9300 footer signature even when
                     // `"raw"` is not in `settings.raw_extensions` (unrelated `.raw` files are ignored).
-                    candidate_paths.push((
-                        p.to_path_buf(),
-                        MediaKind::Raw,
-                        entry.metadata().ok(),
-                        true,
-                        true,
-                    ));
+                    candidate_paths.push((p.to_path_buf(), MediaKind::Raw, true, true));
                 }
             }
         }
@@ -498,29 +566,22 @@ pub fn scan_media_source_cancellable(
         .par_iter()
         .map_init(
             MediaParser::new,
-            |parser, (path, kind, pre_meta, check_coolpix, require_coolpix)| {
+            |parser, (path, kind, check_coolpix, require_coolpix)| {
                 if cancel.is_cancelled() {
                     return None;
                 }
-                let meta = match pre_meta.as_ref() {
-                    Some(m) => m.clone(),
-                    None => match std::fs::metadata(path) {
-                        Ok(m) => m,
-                        Err(_) => {
-                            if !*require_coolpix {
-                                unreadable.lock().push(path.to_string_lossy().to_string());
-                            }
-                            return None;
-                        }
-                    },
+                let likely_coolpix = || {
+                    path.file_stem().is_some_and(|s| {
+                        s.to_string_lossy().to_ascii_uppercase().starts_with("DSCN")
+                    }) || find_companion_jpg(path).is_some()
                 };
-                if File::open(path).is_err() {
-                    if !*require_coolpix {
+                let Ok(stamp) = FileStamp::read(path) else {
+                    if !*require_coolpix || likely_coolpix() {
                         unreadable.lock().push(path.to_string_lossy().to_string());
                     }
                     return None;
-                }
-                let size = meta.len();
+                };
+                let size = stamp.len;
 
                 let coolpix_info = if *check_coolpix {
                     probe_coolpix_raw_file(path)
@@ -528,6 +589,12 @@ pub fn scan_media_source_cancellable(
                     None
                 };
                 if *require_coolpix && coolpix_info.is_none() {
+                    if likely_coolpix() {
+                        unreadable.lock().push(format!(
+                            "{} (invalid or incomplete Coolpix RAW)",
+                            path.display()
+                        ));
+                    }
                     return None;
                 }
 
@@ -545,7 +612,7 @@ pub fn scan_media_source_cancellable(
                         let (d, dt, model) = read_capture_timestamp_with_parser(
                             jpg,
                             MediaKind::Jpeg,
-                            jpg_mtime.or_else(|| meta.modified().ok()),
+                            jpg_mtime.or(Some(stamp.modified)),
                             parser,
                         );
                         (d, dt, model.or_else(|| Some("COOLPIX S9300".to_string())))
@@ -553,16 +620,17 @@ pub fn scan_media_source_cancellable(
                         let (d, dt, _) = read_capture_timestamp_with_parser(
                             path,
                             MediaKind::Raw,
-                            meta.modified().ok(),
+                            Some(stamp.modified),
                             parser,
                         );
                         (d, dt, Some("COOLPIX S9300".to_string()))
                     }
                 } else {
-                    read_capture_timestamp_with_parser(path, *kind, meta.modified().ok(), parser)
+                    read_capture_timestamp_with_parser(path, *kind, Some(stamp.modified), parser)
                 };
 
                 Some(ScannedMediaFile {
+                    stamp: Some(stamp),
                     path: path.to_string_lossy().to_string(),
                     filename: path
                         .file_name()
@@ -636,6 +704,8 @@ pub fn scan_media_source_cancellable(
     }
 
     Ok(CardScanResult {
+        scan_id: String::new(),
+        volume_uuid: None,
         source_root: source.to_string_lossy().to_string(),
         files: scanned,
         date_groups: groups.into_values().collect(),
@@ -660,6 +730,16 @@ pub fn run_preflight_checks(
     dest_root: &Path,
     is_move: bool,
 ) -> PreflightReport {
+    run_selected_preflight(scan, dest_root, is_move, None, true)
+}
+
+pub fn run_selected_preflight(
+    scan: &CardScanResult,
+    dest_root: &Path,
+    is_move: bool,
+    dates: Option<&HashSet<String>>,
+    convert: bool,
+) -> PreflightReport {
     let source = Path::new(&scan.source_root);
     let source_readable = source.exists() && std::fs::read_dir(source).is_ok();
     let source_writable = if !source_readable {
@@ -673,13 +753,15 @@ pub fn run_preflight_checks(
     let required_bytes: u64 = scan
         .files
         .iter()
+        .filter(|f| dates.is_none_or(|selected| selected.contains(&f.captured_date)))
         .map(|f| {
-            f.estimated_dng_bytes
-                .unwrap_or(f.size_bytes)
-                .max(f.size_bytes)
+            if convert {
+                f.estimated_dng_bytes.unwrap_or(f.size_bytes)
+            } else {
+                f.size_bytes
+            }
         })
-        .sum::<u64>()
-        .max(scan.total_bytes);
+        .sum();
     let safety_buffer_bytes = (required_bytes / 20).clamp(1_073_741_824, 10_737_418_240);
     let dest_trimmed = dest_root.to_string_lossy().trim().to_string();
     let dest_path = PathBuf::from(&dest_trimmed);
@@ -909,6 +991,7 @@ pub fn build_import_plan_with_options(
             f.size_bytes
         };
         items.push(ImportPlanItem {
+            source_stamp: f.stamp,
             source_path: f.path.clone(),
             dest_path: dest_dir.join(&final_filename).to_string_lossy().to_string(),
             shoot_root: shoot_root.to_string_lossy().to_string(),
@@ -916,21 +999,14 @@ pub fn build_import_plan_with_options(
             size_bytes: planned_size,
             captured_date: f.captured_date.clone(),
             convert_coolpix_to_dng: will_convert_coolpix,
-            companion_source_path: if will_convert_coolpix {
-                f.companion_jpg_path.clone()
-            } else {
-                None
-            },
+            companion_source_path: f.companion_jpg_path.clone(),
         });
     }
     Ok(items)
 }
 
-/// Executes a multithreaded two-phase verified move (or copy) across `plan`.
-/// Uses per-transfer unique `.truongsync.part` files with RAII cleanup, shared destination
-/// reservation across parallel workers, non-overwriting atomic placement (`hard_link` + unlink
-/// on Unix, `MoveFileExW` without replace on Windows), parent-dir `fsync` before SD deletion,
-/// and strict `same_file` protection.
+/// Copy and verify first. In Move mode, commit a RAW/JPEG pair together only once
+/// both destinations are durable. Never remove a file that changed since the scan.
 pub fn execute_import_plan<F>(
     plan: &[ImportPlanItem],
     is_move: bool,
@@ -942,295 +1018,321 @@ pub fn execute_import_plan<F>(
 where
     F: Fn(TransferProgress) + Send + Sync,
 {
+    execute_import_with_history(
+        plan,
+        is_move,
+        threads,
+        deep_verify,
+        cancel,
+        &|_, _| false,
+        on_progress,
+    )
+}
+
+type TaggedCopy<'a> = dyn Fn(&Path, &Path) -> bool + Sync + 'a;
+
+struct PreparedCopy {
+    dest: PathBuf,
+    stamp: Option<FileStamp>,
+    bytes: u64,
+    duplicate: bool,
+}
+
+impl PreparedCopy {
+    fn check_move(&self, item: &ImportPlanItem) -> Result<()> {
+        let src = Path::new(&item.source_path);
+        let source = item
+            .source_stamp
+            .context("Missing source identity. Scan the card again.")?;
+        source.check(src)?;
+        let dest = self.stamp.context("Missing destination identity")?;
+        dest.check(&self.dest)?;
+        if source.id == dest.id || is_same_file_path(src, &self.dest) {
+            return Err(anyhow!("Source and destination are the same file"));
+        }
+        Ok(())
+    }
+}
+
+pub fn execute_import_with_history<F>(
+    plan: &[ImportPlanItem],
+    is_move: bool,
+    threads: usize,
+    deep_verify: bool,
+    cancel: &CancellationToken,
+    tagged_copy: &TaggedCopy<'_>,
+    on_progress: F,
+) -> Result<ImportExecutionResult>
+where
+    F: Fn(TransferProgress) + Send + Sync,
+{
     let started = Instant::now();
     let files_total = plan.len();
     let bytes_total: u64 = plan.iter().map(|p| p.size_bytes).sum();
-
-    let unique_dirs: HashSet<PathBuf> = plan
+    let unique_dirs: HashSet<_> = plan
         .iter()
-        .filter_map(|p| Path::new(&p.dest_path).parent().map(Path::to_path_buf))
+        .filter_map(|p| Path::new(&p.dest_path).parent())
         .collect();
     for d in unique_dirs {
-        std::fs::create_dir_all(&d)
+        std::fs::create_dir_all(d)
             .with_context(|| format!("failed to create destination folder {}", d.display()))?;
     }
 
-    let files_done = Arc::new(AtomicUsize::new(0));
-    let files_moved = Arc::new(AtomicUsize::new(0));
-    let files_skipped = Arc::new(AtomicUsize::new(0));
-    let files_failed = Arc::new(AtomicUsize::new(0));
-    let bytes_done = Arc::new(AtomicU64::new(0));
-    let bytes_moved = Arc::new(AtomicU64::new(0));
-    let failures: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let dest_photos: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let dup_photos: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let shoot_roots_set: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let reserved_dests: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let last_emit = Arc::new(Mutex::new(Instant::now()));
-
-    let worker_count = threads.clamp(1, 16);
+    let files_done = AtomicUsize::new(0);
+    let bytes_done = AtomicU64::new(0);
+    let reserved = Mutex::new(HashSet::new());
+    let last_emit = Mutex::new(Instant::now());
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count)
+        .num_threads(threads.clamp(1, 16))
         .thread_name(|i| format!("ts-ingest-{i}"))
         .build()
         .context("failed to build ingest thread pool")?;
-
-    // Collect companion JPEG source paths referenced by Coolpix RAW->DNG items so Move mode
-    // defers unlinking those companion JPEGs until all Coolpix conversions across all chunks finish.
-    let companion_sources: HashSet<String> = plan
-        .iter()
-        .filter(|item| item.convert_coolpix_to_dng)
-        .filter_map(|item| item.companion_source_path.as_deref())
-        .map(|p| normalize_reservation_key(Path::new(p)))
-        .collect();
-    let mut deferred_companion_unlinks: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
-
-    // Process in chunks of 64 so Move mode batches `sync_parent_dir` ONCE per unique dirty
-    // destination directory per chunk before unlinking verified SD sources (up to 64x fewer
-    // F_FULLFSYNC directory barriers with identical crash durability).
-    for chunk in plan.chunks(64) {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let pending_unlinks: Mutex<Vec<(PathBuf, PathBuf, bool, u64)>> = Mutex::new(Vec::new());
-        pool.install(|| {
-            chunk.par_iter().for_each_init(
-                || vec![0u8; 2 * 1024 * 1024],
-                |io_buf, item| {
-                    if cancel.is_cancelled() {
-                        return;
-                    }
-                    let src = Path::new(&item.source_path);
-                    let dst = Path::new(&item.dest_path);
-
-                    let outcome = if item.convert_coolpix_to_dng {
-                        convert_single_coolpix_raw(
-                            src,
-                            dst,
-                            item.companion_source_path.as_deref().map(Path::new),
-                            deep_verify,
-                            cancel,
-                            &reserved_dests,
-                            io_buf,
-                        )
-                    } else {
-                        transfer_single_file(src, dst, deep_verify, cancel, &reserved_dests, io_buf)
-                    };
-
-                    match outcome {
-                        Ok(SingleOutcome::Transferred(final_dst, nbytes)) => {
-                            shoot_roots_set.lock().insert(item.shoot_root.clone());
-                            let is_photo = matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg);
-                            let bd = bytes_done.fetch_add(nbytes, Ordering::Relaxed) + nbytes;
-                            let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                            if is_move {
-                                pending_unlinks.lock().push((
-                                    src.to_path_buf(),
-                                    final_dst,
-                                    is_photo,
-                                    nbytes,
-                                ));
-                            } else {
-                                files_moved.fetch_add(1, Ordering::Relaxed);
-                                bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
-                                if is_photo {
-                                    dest_photos
-                                        .lock()
-                                        .push(final_dst.to_string_lossy().to_string());
-                                }
-                            }
-                            emit_throttled(
-                                &last_emit,
-                                &on_progress,
-                                started,
-                                files_total,
-                                fd,
-                                bytes_total,
-                                bd,
-                                &item.source_path,
-                            );
-                        }
-                        Ok(SingleOutcome::SkippedDuplicate(final_dst)) => {
-                            shoot_roots_set.lock().insert(item.shoot_root.clone());
-                            files_skipped.fetch_add(1, Ordering::Relaxed);
-                            let bd = bytes_done.load(Ordering::Relaxed);
-                            let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                            if matches!(item.kind, MediaKind::Raw | MediaKind::Jpeg) {
-                                let p = final_dst.to_string_lossy().to_string();
-                                dest_photos.lock().push(p.clone());
-                                dup_photos.lock().push(p);
-                            }
-                            emit_throttled(
-                                &last_emit,
-                                &on_progress,
-                                started,
-                                files_total,
-                                fd,
-                                bytes_total,
-                                bd,
-                                &item.source_path,
-                            );
-                        }
-                        Ok(SingleOutcome::Cancelled) => {}
-                        Err(err) => {
-                            files_failed.fetch_add(1, Ordering::Relaxed);
-                            let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                            failures
-                                .lock()
-                                .push((item.source_path.clone(), err.to_string()));
-                            emit_throttled(
-                                &last_emit,
-                                &on_progress,
-                                started,
-                                files_total,
-                                fd,
-                                bytes_total,
-                                bytes_done.load(Ordering::Relaxed),
-                                &item.source_path,
-                            );
-                        }
-                    }
-                },
-            );
-        });
-
-        if is_move && !cancel.is_cancelled() {
-            let unlinks = pending_unlinks.into_inner();
-            if !unlinks.is_empty() {
-                let mut synced_dirs: HashMap<PathBuf, Result<(), String>> = HashMap::new();
-                for (_, final_dst, _, _) in &unlinks {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    let parent = final_dst.parent().unwrap_or_else(|| Path::new("."));
-                    if !synced_dirs.contains_key(parent) {
-                        let res = sync_parent_dir(final_dst).map_err(|e| e.to_string());
-                        synced_dirs.insert(parent.to_path_buf(), res);
-                    }
-                }
-                for (src, final_dst, is_photo, nbytes) in unlinks {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    let parent = final_dst.parent().unwrap_or_else(|| Path::new("."));
-                    if let Some(Err(sync_err)) = synced_dirs.get(parent) {
-                        files_failed.fetch_add(1, Ordering::Relaxed);
-                        failures.lock().push((
-                            src.to_string_lossy().to_string(),
-                            format!(
-                                "Destination directory fsync failed before source removal (source kept safely): {sync_err}"
-                            ),
-                        ));
-                        continue;
-                    }
-                    if is_photo {
-                        dest_photos
-                            .lock()
-                            .push(final_dst.to_string_lossy().to_string());
-                    }
-                    if is_same_file_path(&src, &final_dst) {
-                        files_failed.fetch_add(1, Ordering::Relaxed);
-                        failures.lock().push((
-                            src.to_string_lossy().to_string(),
-                            "Refusing to delete source because source and destination resolve to the same file".into(),
-                        ));
-                        continue;
-                    }
-                    if !companion_sources.is_empty()
-                        && companion_sources.contains(&normalize_reservation_key(&src))
-                    {
-                        deferred_companion_unlinks.push((src, final_dst, nbytes));
-                        continue;
-                    }
-                    if let Err(err) = std::fs::remove_file(&src) {
-                        files_failed.fetch_add(1, Ordering::Relaxed);
-                        failures.lock().push((
-                            src.to_string_lossy().to_string(),
-                            format!(
-                                "File safely copied to {}, but source could not be removed (possibly camera-protected/locked): {err}",
-                                final_dst.display()
-                            ),
-                        ));
-                    } else {
-                        files_moved.fetch_add(1, Ordering::Relaxed);
-                        bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-    }
-
-    if is_move && !cancel.is_cancelled() {
-        for (src, final_dst, nbytes) in deferred_companion_unlinks {
-            if cancel.is_cancelled() {
-                break;
-            }
-            if let Err(err) = std::fs::remove_file(&src) {
-                files_failed.fetch_add(1, Ordering::Relaxed);
-                failures.lock().push((
-                    src.to_string_lossy().to_string(),
-                    format!(
-                        "File safely copied to {}, but source could not be removed (possibly camera-protected/locked): {err}",
-                        final_dst.display()
-                    ),
+    // Pair both directions before any writes. A locked or replaced JPEG must
+    // prevent RAW conversion, and a locked RAW must leave its JPEG on the card.
+    let mut pairs = HashMap::new();
+    if plan.iter().any(|p| p.companion_source_path.is_some()) {
+        let mut jpegs = HashMap::new();
+        for (i, item) in plan
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == MediaKind::Jpeg)
+        {
+            let key = normalize_reservation_key(Path::new(&item.source_path));
+            if jpegs.insert(key, i).is_some() {
+                return Err(anyhow!(
+                    "Ambiguous companion JPEG paths. Both originals kept."
                 ));
-            } else {
-                files_moved.fetch_add(1, Ordering::Relaxed);
-                bytes_moved.fetch_add(nbytes, Ordering::Relaxed);
+            }
+        }
+        for (i, item) in plan.iter().enumerate() {
+            let Some(path) = &item.companion_source_path else {
+                continue;
+            };
+            if let Some(&j) = jpegs.get(&normalize_reservation_key(Path::new(path))) {
+                if pairs.insert(j, i).is_some() {
+                    return Err(anyhow!(
+                        "Multiple RAW files share a companion JPEG. Originals kept."
+                    ));
+                }
+                pairs.insert(i, j);
+            } else if is_move {
+                return Err(anyhow!(
+                    "The companion JPEG was not included. Both originals kept."
+                ));
             }
         }
     }
-
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let total_bd = bytes_moved.load(Ordering::Relaxed);
-    let final_moved = files_moved.load(Ordering::Relaxed);
-    let final_skipped = files_skipped.load(Ordering::Relaxed);
-    let final_failed = files_failed.load(Ordering::Relaxed);
-    on_progress(TransferProgress {
-        files_total,
-        files_done: final_moved + final_skipped + final_failed,
-        bytes_total,
-        bytes_done: total_bd,
-        speed_bps: if elapsed_ms > 0 {
-            total_bd.saturating_mul(1000) / elapsed_ms
+    let prepare = |i: usize, buf: &mut [u8]| -> Result<Option<PreparedCopy>> {
+        let item = &plan[i];
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let src = Path::new(&item.source_path);
+        let dst = Path::new(&item.dest_path);
+        item.source_stamp
+            .context("Missing source identity. Scan the card again.")?
+            .check(src)?;
+        if let Some(&j) = pairs.get(&i) {
+            let other = &plan[j];
+            other
+                .source_stamp
+                .context("Missing companion identity. Scan the card again.")?
+                .check(Path::new(&other.source_path))?;
+        }
+        let outcome = if item.convert_coolpix_to_dng {
+            convert_single_coolpix_raw(
+                src,
+                dst,
+                item.companion_source_path.as_deref().map(Path::new),
+                is_move || deep_verify,
+                cancel,
+                &reserved,
+                buf,
+                tagged_copy,
+            )?
         } else {
-            0
-        },
-        current_file: String::new(),
+            transfer_single_file(
+                src,
+                dst,
+                is_move || deep_verify,
+                cancel,
+                &reserved,
+                buf,
+                tagged_copy,
+            )?
+        };
+        let (dest, bytes, duplicate) = match outcome {
+            SingleOutcome::Transferred(p, n) => (p, n, false),
+            SingleOutcome::SkippedDuplicate(p) => (p, 0, true),
+            SingleOutcome::Cancelled => return Ok(None),
+        };
+        let stamp = if is_move {
+            let stamp = FileStamp::read(&dest)?;
+            if !duplicate && stamp.len != bytes {
+                return Err(anyhow!("Destination size changed"));
+            }
+            Some(stamp)
+        } else {
+            None
+        };
+        Ok(Some(PreparedCopy {
+            dest,
+            stamp,
+            bytes,
+            duplicate,
+        }))
+    };
+    let copies: Vec<_> = pool.install(|| {
+        plan.par_iter()
+            .enumerate()
+            .map_init(
+                || vec![0u8; 2 * 1024 * 1024],
+                |buf, (i, item)| {
+                    let copy = prepare(i, buf);
+                    if !cancel.is_cancelled() {
+                        let n = copy
+                            .as_ref()
+                            .ok()
+                            .and_then(Option::as_ref)
+                            .map_or(0, |c| c.bytes);
+                        let bd = bytes_done.fetch_add(n, Ordering::Relaxed) + n;
+                        let fd = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        emit_throttled(
+                            &last_emit,
+                            &on_progress,
+                            started,
+                            files_total,
+                            fd,
+                            bytes_total,
+                            bd,
+                            &item.source_path,
+                        );
+                    }
+                    copy
+                },
+            )
+            .collect()
     });
 
-    let mut shoot_roots: Vec<String> = shoot_roots_set.lock().iter().cloned().collect();
-    shoot_roots.sort();
-    let mut dest_seen = HashSet::new();
-    let dest_photo_paths: Vec<String> = dest_photos
-        .lock()
-        .iter()
-        .filter(|p| dest_seen.insert((*p).clone()))
-        .cloned()
-        .collect();
-    let mut dup_seen = HashSet::new();
-    let skipped_duplicate_photo_paths: Vec<String> = dup_photos
-        .lock()
-        .iter()
-        .filter(|p| dup_seen.insert((*p).clone()))
-        .cloned()
-        .collect();
-    let final_failures = failures.lock().clone();
-
-    Ok(ImportExecutionResult {
+    let mut result = ImportExecutionResult {
         files_total,
-        files_moved: files_moved.load(Ordering::Relaxed),
-        files_skipped: files_skipped.load(Ordering::Relaxed),
-        files_failed: files_failed.load(Ordering::Relaxed),
-        bytes_transferred: total_bd,
-        duration_ms: elapsed_ms,
-        shoot_roots,
-        dest_photo_paths,
-        skipped_duplicate_photo_paths,
-        failures: final_failures,
-    })
+        files_moved: 0,
+        files_skipped: 0,
+        files_failed: 0,
+        bytes_transferred: 0,
+        duration_ms: 0,
+        shoot_roots: Vec::new(),
+        dest_photo_paths: Vec::new(),
+        skipped_duplicate_photo_paths: Vec::new(),
+        failures: Vec::new(),
+    };
+    let mut synced_dirs = HashMap::new();
+    let mut roots = HashSet::new();
+    let mut photos = HashSet::new();
+    let mut duplicates = HashSet::new();
+    // Processing the RAW first also keeps its JPEG available if removal of the RAW fails.
+    for (i, item) in plan.iter().enumerate() {
+        let pair = pairs.get(&i).copied().filter(|_| is_move);
+        if is_move && (cancel.is_cancelled() || (pair.is_some() && item.kind == MediaKind::Jpeg)) {
+            continue;
+        }
+        let group = std::iter::once(i).chain(pair);
+        let ready = group.clone().try_for_each(|j| -> Result<()> {
+            let copy = copies[j]
+                .as_ref()
+                .map_err(|e| anyhow!("{e:#}"))?
+                .as_ref()
+                .context("Cancelled")?;
+            if is_move {
+                if pair.is_some() || copy.duplicate {
+                    copy.check_move(&plan[j])?;
+                }
+                let parent = copy
+                    .dest
+                    .parent()
+                    .context("Missing destination directory")?;
+                if let Err(e) = synced_dirs
+                    .entry(parent)
+                    .or_insert_with(|| sync_parent_dir(&copy.dest))
+                {
+                    return Err(anyhow!("Destination directory sync failed: {e}"));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = ready {
+            for j in group {
+                if !matches!(copies[j], Ok(None)) {
+                    result
+                        .failures
+                        .push((plan[j].source_path.clone(), e.to_string()));
+                }
+            }
+            continue;
+        }
+        let keep_pair = pair.is_some()
+            && group
+                .clone()
+                .any(|j| matches!(&copies[j], Ok(Some(c)) if c.duplicate));
+        let mut keep_companion = false;
+        for j in group {
+            if is_move && cancel.is_cancelled() {
+                break;
+            }
+            let item = &plan[j];
+            let Ok(Some(copy)) = &copies[j] else { continue };
+            if keep_companion {
+                result.failures.push((
+                    item.source_path.clone(),
+                    "JPEG kept with its RAW for retry.".into(),
+                ));
+                continue;
+            }
+            let dest = copy.dest.to_string_lossy().to_string();
+            if copy.duplicate {
+                result.files_skipped += 1;
+                if item.kind != MediaKind::Video {
+                    duplicates.insert(dest.clone());
+                }
+            } else {
+                // Skipped duplicates stay on the card. Keep their companion too.
+                if is_move && !keep_pair {
+                    let remove = copy.check_move(item).and_then(|()| {
+                        std::fs::remove_file(&item.source_path)
+                            .context("Could not remove the original")
+                    });
+                    if let Err(err) = remove {
+                        result
+                            .failures
+                            .push((item.source_path.clone(), format!("{err:#}")));
+                        keep_companion = true;
+                        continue;
+                    }
+                }
+                result.files_moved += 1;
+                result.bytes_transferred += copy.bytes;
+            }
+            roots.insert(item.shoot_root.clone());
+            if item.kind != MediaKind::Video && photos.insert(dest.clone()) {
+                result.dest_photo_paths.push(dest);
+            }
+        }
+    }
+    result.shoot_roots = roots.into_iter().collect();
+    result.shoot_roots.sort();
+    result.skipped_duplicate_photo_paths = duplicates.into_iter().collect();
+    result.files_failed = result.failures.len();
+    result.duration_ms = started.elapsed().as_millis() as u64;
+    on_progress(TransferProgress {
+        files_total,
+        files_done: result.files_moved + result.files_skipped + result.files_failed,
+        bytes_total,
+        bytes_done: result.bytes_transferred,
+        speed_bps: result.bytes_transferred.saturating_mul(1000) / result.duration_ms.max(1),
+        current_file: String::new(),
+    });
+    Ok(result)
 }
-
 #[allow(clippy::too_many_arguments)]
 fn emit_throttled<F>(
     last_emit: &Mutex<Instant>,
@@ -1347,37 +1449,69 @@ fn normalize_reservation_key(p: &Path) -> String {
     normalize_rel_path(&p.to_string_lossy()).to_lowercase()
 }
 
+fn numbered_dest(desired: &Path, idx: u32) -> PathBuf {
+    if idx == 0 {
+        return desired.to_path_buf();
+    }
+    let stem = desired.file_stem().unwrap_or_default().to_string_lossy();
+    let mut name = format!("{stem}_{idx}");
+    if let Some(ext) = desired.extension() {
+        name.push('.');
+        name.push_str(&ext.to_string_lossy());
+    }
+    desired.with_file_name(name)
+}
+
 fn reserve_unique_dest(desired: &Path, reserved: &Mutex<HashSet<String>>) -> Result<PathBuf> {
     let mut guard = reserved.lock();
-    let desired_key = normalize_reservation_key(desired);
-    if desired.symlink_metadata().is_err() && !guard.contains(&desired_key) {
-        guard.insert(desired_key);
-        return Ok(desired.to_path_buf());
-    }
-    let stem = desired
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".into());
-    let ext = desired.extension().map(|e| e.to_string_lossy().to_string());
-    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
-    for idx in 1..100_000u32 {
-        let name = match &ext {
-            Some(e) if !e.is_empty() => format!("{stem}_{idx}.{e}"),
-            _ => format!("{stem}_{idx}"),
-        };
-        let cand = parent.join(name);
-        let key = normalize_reservation_key(&cand);
-        if cand.symlink_metadata().is_err() && !guard.contains(&key) {
-            guard.insert(key);
-            return Ok(cand);
+    for idx in 0..100_000 {
+        let path = numbered_dest(desired, idx);
+        if path.symlink_metadata().is_err() && guard.insert(normalize_reservation_key(&path)) {
+            return Ok(path);
         }
     }
     Err(anyhow!(
-        "Too many filename collisions (>99,999) for {}",
+        "Too many filename collisions for {}",
         desired.display()
     ))
 }
 
+// The card file (or freshly converted DNG) must match the existing bytes or a
+// recorded before/after GPS edit. A shared filename alone never proves identity.
+fn existing_copy(
+    src: &Path,
+    dst: &Path,
+    size: u64,
+    mut hash: Option<blake3::Hash>,
+    cancel: &CancellationToken,
+    buf: &mut [u8],
+    tagged_copy: &TaggedCopy<'_>,
+) -> Result<Option<PathBuf>> {
+    for idx in 0..100_000 {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let path = numbered_dest(dst, idx);
+        let Ok(meta) = path.symlink_metadata() else {
+            break;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if size == meta.len() {
+            if hash.is_none() {
+                hash = hash_file_blake3(src, cancel, false, buf)?;
+            }
+            if hash.is_some() && hash_file_blake3(&path, cancel, false, buf)? == hash {
+                return Ok(Some(path));
+            }
+        }
+        if tagged_copy(src, &path) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
 fn make_unique_part_path(final_dst: &Path) -> PathBuf {
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = final_dst.parent().unwrap_or_else(|| Path::new("."));
@@ -1520,6 +1654,7 @@ fn transfer_single_file(
     cancel: &CancellationToken,
     reserved_dests: &Mutex<HashSet<String>>,
     buf: &mut [u8],
+    tagged_copy: &TaggedCopy<'_>,
 ) -> Result<SingleOutcome> {
     if is_same_file_path(src, dst) {
         return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
@@ -1530,26 +1665,12 @@ fn transfer_single_file(
     let src_len = src_meta.len();
     let src_mtime = src_meta.modified().ok();
 
-    // Check existing destination (duplicate vs collision)
-    if let Ok(dst_meta) = std::fs::metadata(dst) {
-        if dst_meta.is_file() && dst_meta.len() == src_len {
-            let same = if deep_verify || src_len > 0 {
-                let Some(src_h) = hash_file_blake3(src, cancel, false, buf)? else {
-                    return Ok(SingleOutcome::Cancelled);
-                };
-                let Some(dst_h) = hash_file_blake3(dst, cancel, false, buf)? else {
-                    return Ok(SingleOutcome::Cancelled);
-                };
-                src_h == dst_h
-            } else {
-                true
-            };
-            if same {
-                return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
-            }
-        }
+    if let Some(found) = existing_copy(src, dst, src_len, None, cancel, buf, tagged_copy)? {
+        return Ok(SingleOutcome::SkippedDuplicate(found));
     }
-
+    if cancel.is_cancelled() {
+        return Ok(SingleOutcome::Cancelled);
+    }
     let mut final_dst = reserve_unique_dest(dst, reserved_dests)?;
     let part_path = make_unique_part_path(&final_dst);
     let mut cleanup = PartCleanup::new(part_path.clone());
@@ -1643,6 +1764,7 @@ fn transfer_single_file(
     Ok(SingleOutcome::Transferred(final_dst, copied))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_single_coolpix_raw(
     src: &Path,
     dst: &Path,
@@ -1651,6 +1773,7 @@ fn convert_single_coolpix_raw(
     cancel: &CancellationToken,
     reserved_dests: &Mutex<HashSet<String>>,
     buf: &mut [u8],
+    tagged_copy: &TaggedCopy<'_>,
 ) -> Result<SingleOutcome> {
     if cancel.is_cancelled() {
         return Ok(SingleOutcome::Cancelled);
@@ -1693,18 +1816,20 @@ fn convert_single_coolpix_raw(
     writer.sync_all()?;
     drop(writer);
 
-    // Check if an identical converted DNG already exists at `dst` (e.g. re-importing in Copy mode).
-    if let Ok(dst_meta) = std::fs::metadata(dst) {
-        if dst_meta.is_file() && dst_meta.len() == stats.bytes_written {
-            let Some(dst_hash) = hash_file_blake3(dst, cancel, false, buf)? else {
-                return Ok(SingleOutcome::Cancelled);
-            };
-            if dst_hash == stats.blake3_hash {
-                return Ok(SingleOutcome::SkippedDuplicate(dst.to_path_buf()));
-            }
-        }
+    if let Some(found) = existing_copy(
+        &part_path,
+        dst,
+        stats.bytes_written,
+        Some(stats.blake3_hash),
+        cancel,
+        buf,
+        tagged_copy,
+    )? {
+        return Ok(SingleOutcome::SkippedDuplicate(found));
     }
-
+    if cancel.is_cancelled() {
+        return Ok(SingleOutcome::Cancelled);
+    }
     // Deep-verify written DNG on disk before atomic placement / Move-mode source deletion.
     if deep_verify {
         let Some(actual_hash) = hash_file_blake3(&part_path, cancel, true, buf)? else {
@@ -1781,6 +1906,219 @@ mod tests {
     }
 
     use tempfile::tempdir;
+
+    fn test_plan(src: &Path, dst: &Path) -> Vec<ImportPlanItem> {
+        let scan = scan_media_source(src, &AppSettings::default()).unwrap();
+        build_import_plan(
+            &scan,
+            dst,
+            "{ShootName}/{Type}",
+            "M-dd",
+            "RAW",
+            "JPEG",
+            "VID",
+            &[ShootAssignment {
+                dates: vec![],
+                shoot_name: "Trip".into(),
+                category: String::new(),
+                folder_date: "2025-01-01".into(),
+            }],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn move_rechecks_both_files_after_verification() {
+        for case in [
+            "missing",
+            "truncated",
+            "replaced destination",
+            "replaced source",
+            "edited destination",
+            "edited source",
+            "cancel",
+        ] {
+            let src = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            let photo = src.path().join("IMG.jpg");
+            std::fs::write(&photo, b"photo").unwrap();
+            let plan = test_plan(src.path(), dst.path());
+            let target = Path::new(&plan[0].dest_path);
+            let cancel = CancellationToken::new();
+            let res = execute_import_plan(&plan, true, 2, true, &cancel, |p| {
+                if p.current_file.is_empty() {
+                    return;
+                }
+                match case {
+                    "missing" => std::fs::remove_file(target).unwrap(),
+                    "truncated" => std::fs::write(target, []).unwrap(),
+                    "cancel" => cancel.cancel(),
+                    _ => {
+                        let path = if case.ends_with("source") {
+                            &photo
+                        } else {
+                            target
+                        };
+                        let modified = path.metadata().unwrap().modified().unwrap();
+                        if case.starts_with("replaced") {
+                            std::fs::rename(path, path.with_extension("previous")).unwrap();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        std::fs::write(path, b"other").unwrap();
+                        set_file_mtime(path, modified).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+            assert!(photo.exists(), "{case}");
+            assert_eq!(res.files_moved, 0, "{case}");
+            assert_eq!(res.files_failed, usize::from(case != "cancel"), "{case}");
+        }
+    }
+
+    #[test]
+    fn move_never_imports_unpreviewed_files_after_card_swap() {
+        let card = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let src = card.path().join("DCIM");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("IMG.jpg"), "photo").unwrap();
+        let plan = test_plan(&src, dst.path());
+        std::fs::rename(&src, card.path().join("first")).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("IMG.jpg"), "other").unwrap();
+        std::fs::write(src.join("extra.jpg"), "unrelated").unwrap();
+        let r =
+            execute_import_plan(&plan, true, 2, true, &CancellationToken::new(), |_| {}).unwrap();
+        assert_eq!((r.files_failed, r.files_moved), (1, 0));
+        assert_eq!(src.read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn invalid_coolpix_raw_is_reported_and_unrelated_raw_is_ignored() {
+        let card = tempdir().unwrap();
+        for name in ["DSCN0020.RAW", "DSCN0020.JPG", "random.raw"] {
+            std::fs::write(card.path().join(name), "bad").unwrap();
+        }
+        let scan = scan_media_source(card.path(), &AppSettings::default()).unwrap();
+        assert_eq!(scan.unreadable_files.len(), 1);
+        assert!(scan.unreadable_files[0].contains("DSCN0020.RAW"));
+        assert_eq!(scan.files.len(), 1);
+    }
+
+    #[test]
+    fn coolpix_move_keeps_both_sources_if_either_transfer_fails() {
+        for fail in [MediaKind::Raw, MediaKind::Jpeg] {
+            let card = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            let raw = card.path().join("DSCN0020.RAW");
+            let jpg = card.path().join("DSCN0020.JPG");
+            std::fs::write(&raw, make_test_coolpix_raw(32, 24, 72)).unwrap();
+            std::fs::write(&jpg, b"jpeg").unwrap();
+            let mut plan = test_plan(card.path(), dst.path());
+            let target = plan.iter_mut().find(|p| p.kind == fail).unwrap();
+            // An unreadable card item becomes a failed transfer without depending on OS permissions.
+            target.source_stamp = None;
+            let r = execute_import_plan(&plan, true, 2, true, &CancellationToken::new(), |_| {})
+                .unwrap();
+            assert_eq!(r.files_failed, 2);
+            assert!(raw.is_file() && jpg.is_file());
+            let retry = test_plan(card.path(), dst.path());
+            assert!(retry.iter().any(|p| p.companion_source_path.is_some()));
+            let r = execute_import_plan(&retry, true, 2, true, &CancellationToken::new(), |_| {})
+                .unwrap();
+            assert_eq!(r.files_failed, 0);
+            assert_eq!(r.dest_photo_paths.len(), 2);
+            assert!(!raw.exists() && !jpg.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn coolpix_windows_file_lock_before_scan_and_after_preview() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for locked in ["DSCN0020.RAW", "DSCN0020.JPG"] {
+            let card = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            let raw = card.path().join("DSCN0020.RAW");
+            let jpg = card.path().join("DSCN0020.JPG");
+            std::fs::write(&raw, make_test_coolpix_raw(32, 24, 72)).unwrap();
+            std::fs::write(&jpg, b"jpeg").unwrap();
+            let plan = test_plan(card.path(), dst.path());
+            let lock = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(card.path().join(locked))
+                .unwrap();
+            let scan = scan_media_source(card.path(), &AppSettings::default()).unwrap();
+            assert!(scan.unreadable_files.iter().any(|p| p.contains(locked)));
+            assert!(!run_preflight_checks(&scan, dst.path(), true)
+                .blockers
+                .is_empty());
+            let run = || {
+                execute_import_plan(&plan, true, 2, false, &CancellationToken::new(), |_| {})
+                    .unwrap()
+            };
+            let failed = run();
+            assert_eq!((failed.files_moved, failed.files_failed), (0, 2));
+            assert!(raw.exists() && jpg.exists());
+            assert!(plan.iter().all(|p| !Path::new(&p.dest_path).exists()));
+            drop(lock);
+            let retry = run();
+            assert_eq!((retry.files_moved, retry.files_failed), (2, 0));
+            assert!(!raw.exists() && !jpg.exists());
+        }
+    }
+
+    #[test]
+    fn repeated_copy_finds_the_previous_numbered_collision() {
+        let card = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        std::fs::write(card.path().join("IMG.JPG"), b"new").unwrap();
+        let plan = test_plan(card.path(), dst.path());
+        let occupied = Path::new(&plan[0].dest_path);
+        std::fs::create_dir_all(occupied.parent().unwrap()).unwrap();
+        std::fs::write(occupied, b"old").unwrap();
+        for expected in [0, 1, 1] {
+            let r = execute_import_plan(&plan, false, 2, false, &CancellationToken::new(), |_| {})
+                .unwrap();
+            assert_eq!(r.files_skipped, expected);
+        }
+        assert_eq!(std::fs::read(occupied).unwrap(), b"old");
+        assert!(numbered_dest(occupied, 1).exists());
+        assert!(!numbered_dest(occupied, 2).exists());
+    }
+
+    #[test]
+    fn preflight_counts_only_selected_dates_and_respects_conversion() {
+        let card = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        std::fs::write(
+            card.path().join("DSCN0001.RAW"),
+            make_test_coolpix_raw(32, 24, 72),
+        )
+        .unwrap();
+        std::fs::write(card.path().join("other.JPG"), b"ignored").unwrap();
+        let mut scan = scan_media_source(card.path(), &AppSettings::default()).unwrap();
+        let ignored = scan
+            .files
+            .iter_mut()
+            .find(|f| f.kind == MediaKind::Jpeg)
+            .unwrap();
+        ignored.captured_date = "2000-01-01".into();
+        ignored.size_bytes = u64::MAX / 2;
+        let raw = scan.files.iter().find(|f| f.is_coolpix_raw).unwrap();
+        let dates = HashSet::from([raw.captured_date.clone()]);
+        for (convert, expected) in [
+            (false, raw.size_bytes),
+            (true, raw.estimated_dng_bytes.unwrap()),
+        ] {
+            let r = run_selected_preflight(&scan, dst.path(), false, Some(&dates), convert);
+            assert_eq!(r.required_bytes, expected);
+            assert!(r.blockers.is_empty());
+        }
+    }
 
     #[test]
     fn multithreaded_verified_move_handles_same_filename_across_subfolders_and_sony_clips() {

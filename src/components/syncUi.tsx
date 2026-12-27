@@ -12,6 +12,9 @@ export const FreshnessBadge: React.FC<{
   if (lastStatus === 'failed') {
     return <Badge tone="danger">Failed · {age.label}</Badge>;
   }
+  if (lastStatus === 'partial') {
+    return <Badge tone="warn">Incomplete · {age.label}</Badge>;
+  }
   if (lastStatus === 'needs_review') {
     return <Badge tone="warn">Review needed · {age.label}</Badge>;
   }
@@ -24,7 +27,11 @@ export const FreshnessBadge: React.FC<{
   if (lastStatus === 'behind') {
     return <Badge>Changes pending · {age.label}</Badge>;
   }
-  return <Badge>Up to date · {age.label}</Badge>;
+  return lastStatus === 'up_to_date' ? (
+    <Badge>Up to date · {age.label}</Badge>
+  ) : (
+    <Badge>Last synced · {age.label}</Badge>
+  );
 };
 
 export const EjectIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (

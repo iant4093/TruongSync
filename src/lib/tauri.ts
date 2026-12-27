@@ -85,11 +85,24 @@ export const api = {
   saveImportPreset: (preset: ImportPreset) => invoke<void>('save_import_preset', { preset }),
   deleteImportPreset: (id: string) => invoke<void>('delete_import_preset', { id }),
 
-  scanCard: (sourceRoot: string) => invoke<CardScanResult>('scan_card', { sourceRoot }),
-  preflightImport: (scan: CardScanResult, destRoot: string, isMove: boolean) =>
-    invoke<PreflightReport>('preflight_import', { scan, destRoot, isMove }),
+  scanCard: (sourceRoot: string, forImport = false) =>
+    invoke<CardScanResult>('scan_card', { sourceRoot, forImport }),
+  preflightImport: (
+    scanId: string,
+    destRoot: string,
+    isMove: boolean,
+    dates: string[] | null,
+    convertCoolpixRawToDng: boolean,
+  ) =>
+    invoke<PreflightReport>('preflight_import', {
+      scanId,
+      destRoot,
+      isMove,
+      dates,
+      convertCoolpixRawToDng,
+    }),
   previewImportPlan: (params: {
-    scan: CardScanResult;
+    scanId: string;
     destRoot: string;
     folderTemplate: string;
     dateFormat: string;
