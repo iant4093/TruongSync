@@ -69,6 +69,30 @@ fn unchanged_local(previous: Option<&ManifestEntry>, size: u64, mtime: i64) -> b
     })
 }
 
+// A content mismatch invalidates the metadata shortcut even when an editor
+// preserves the timestamp. Keep the last verified baseline until the copies agree.
+fn remember_conflict(
+    changes: &mut Vec<ManifestEntry>,
+    previous: Option<&ManifestEntry>,
+    kind: &str,
+    profile_id: &str,
+    rel: &str,
+) {
+    if previous.is_some_and(|m| m.state == "conflict") {
+        return;
+    }
+    let baseline = previous.filter(|m| m.state == "synced");
+    changes.push(ManifestEntry {
+        profile_kind: kind.into(),
+        profile_id: profile_id.into(),
+        rel_path: rel.into(),
+        size_bytes: baseline.map_or(0, |m| m.size_bytes),
+        md5_hash: baseline.and_then(|m| m.md5_hash.clone()),
+        mtime_unix: baseline.map_or(0, |m| m.mtime_unix),
+        state: "conflict".into(),
+    });
+}
+
 // Only nonempty XMP edits may propagate automatically, and only if the backup
 // still contains the bytes we last synced. GPS writes have their own before/after hashes.
 fn can_update_sidecar(
@@ -81,7 +105,7 @@ fn can_update_sidecar(
     local_size > 0
         && is_sidecar(rel)
         && previous.is_some_and(|m| {
-            m.state == "synced"
+            matches!(m.state.as_str(), "synced" | "conflict")
                 && m.size_bytes == backup_size as i64
                 && m.md5_hash
                     .as_deref()

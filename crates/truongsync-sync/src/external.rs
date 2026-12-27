@@ -482,7 +482,7 @@ fn verify_external_roots_inner(
     let mut up_to_date_count = 0usize;
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
-    let mut confirmed_both: Vec<ManifestEntry> = Vec::new();
+    let mut manifest_changes = Vec::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
     let mut handled_case_buckets: HashSet<String> = HashSet::new();
 
@@ -667,7 +667,7 @@ fn verify_external_roots_inner(
                             if !crate::unchanged_local(manifest.get(rel), l.size, l.mtime_unix)
                                 || manifest[rel].md5_hash.as_ref() != Some(&lm)
                             {
-                                confirmed_both.push(ManifestEntry {
+                                manifest_changes.push(ManifestEntry {
                                     profile_kind: "external".into(),
                                     profile_id: profile.id.clone(),
                                     rel_path: rel.clone(),
@@ -709,6 +709,13 @@ fn verify_external_roots_inner(
                         _ => {}
                     }
                 }
+                crate::remember_conflict(
+                    &mut manifest_changes,
+                    manifest.get(rel),
+                    "external",
+                    &profile.id,
+                    rel,
+                );
                 conflicts.push(SyncDiffItem {
                     rel_path: rel.clone(),
                     direction: "conflict".into(),
@@ -723,9 +730,7 @@ fn verify_external_roots_inner(
         }
     }
 
-    if !confirmed_both.is_empty() {
-        let _ = db.upsert_manifest_entries(&confirmed_both);
-    }
+    db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
         let _ = db.upsert_manifest_entries(&first_sync_tombstones);
     }
