@@ -1615,7 +1615,7 @@ struct CopySource<'a> {
 
 // Index existing suffixes once per folder. A previous import can still
 // be present at _3 after the base file or _1 was moved elsewhere.
-fn index_numbered_files(dir: &Path, index: &mut HashMap<PathBuf, Vec<u32>>) -> Result<()> {
+fn index_numbered_files(dir: &Path, index: &mut HashMap<String, Vec<u32>>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let name = entry?.file_name();
         let Some((stem, ext)) = name.to_str().and_then(|s| s.rsplit_once('.')) else {
@@ -1626,7 +1626,9 @@ fn index_numbered_files(dir: &Path, index: &mut HashMap<PathBuf, Vec<u32>>) -> R
         };
         if let Ok(n @ 1..=99_999) = suffix.parse::<u32>() {
             index
-                .entry(dir.join(format!("{base}.{ext}")))
+                .entry(normalize_reservation_key(
+                    &dir.join(format!("{base}.{ext}")),
+                ))
                 .or_default()
                 .push(n);
         }
@@ -1639,14 +1641,14 @@ fn index_numbered_files(dir: &Path, index: &mut HashMap<PathBuf, Vec<u32>>) -> R
 fn reserve_destinations(
     sources: &mut [CopySource<'_>],
     reserved: &Mutex<HashSet<String>>,
-    numbered: &HashMap<PathBuf, Vec<u32>>,
+    numbered: &HashMap<String, Vec<u32>>,
     cancel: &CancellationToken,
     buf: &mut [u8],
     tagged_copy: &TaggedCopy<'_>,
 ) -> Result<Vec<PreparedCopy>> {
     // Only a complete match should take priority over the first free name.
     let existing = numbered
-        .get(sources[0].desired)
+        .get(&normalize_reservation_key(sources[0].desired))
         .into_iter()
         .flatten()
         .map(|&n| (n, true));
@@ -2237,6 +2239,15 @@ mod tests {
             assert!(plan.iter().all(|p| Path::new(&p.source_path).exists()));
             assert_eq!(std::fs::read(occupied).unwrap(), b"different shot");
             std::fs::remove_file(occupied).unwrap();
+            if ext == "DNG" {
+                let dng = numbered_dest(occupied, 1);
+                let lowercase = dng.with_extension("dng");
+                std::fs::rename(&dng, &lowercase).unwrap();
+                // Only equivalent spellings should match on this filesystem.
+                if !dng.exists() {
+                    std::fs::rename(lowercase, dng).unwrap();
+                }
+            }
             let retry = run(true);
             assert_eq!(
                 (retry.files_moved, retry.files_skipped, retry.files_failed),
