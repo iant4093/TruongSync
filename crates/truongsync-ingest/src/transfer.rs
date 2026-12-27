@@ -43,6 +43,8 @@ struct FileStamp {
     id: (u64, u64),
     len: u64,
     modified: SystemTime,
+    // Editors can restore mtime after an in-place write. Check the OS change time too.
+    changed: i64,
 }
 
 impl FileStamp {
@@ -53,27 +55,45 @@ impl FileStamp {
         let file = File::open(path)?;
         let meta = file.metadata()?;
         #[cfg(unix)]
-        let id = {
+        let (id, changed) = {
             use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
+            (
+                (meta.dev(), meta.ino()),
+                meta.ctime()
+                    .wrapping_mul(1_000_000_000)
+                    .wrapping_add(meta.ctime_nsec()),
+            )
         };
         #[cfg(windows)]
-        let id = {
+        let (id, changed) = {
             use std::os::windows::io::AsRawHandle;
             use windows::Win32::Foundation::HANDLE;
             use windows::Win32::Storage::FileSystem::{
-                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+                BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
             };
             let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            // The open file owns the handle for the duration of this call.
-            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
-            (
+            let mut basic = FILE_BASIC_INFO::default();
+            let handle = HANDLE(file.as_raw_handle());
+            // The file owns the handle and both output buffers have the requested type.
+            unsafe {
+                GetFileInformationByHandle(handle, &mut info)?;
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    std::ptr::from_mut(&mut basic).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )?;
+            }
+            let id = (
                 u64::from(info.dwVolumeSerialNumber),
                 u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-            )
+            );
+            (id, basic.ChangeTime)
         };
         Ok(Self {
             id,
+            changed,
             len: meta.len(),
             modified: meta.modified()?,
         })
@@ -1914,6 +1934,8 @@ mod tests {
             "truncated",
             "replaced destination",
             "replaced source",
+            "edited destination",
+            "edited source",
             "cancel",
         ] {
             let src = tempdir().unwrap();
@@ -1932,13 +1954,17 @@ mod tests {
                     "truncated" => std::fs::write(target, []).unwrap(),
                     "cancel" => cancel.cancel(),
                     _ => {
-                        let path = if case == "replaced source" {
+                        let path = if case.ends_with("source") {
                             &photo
                         } else {
                             target
                         };
                         let modified = path.metadata().unwrap().modified().unwrap();
-                        std::fs::rename(path, path.with_extension("previous")).unwrap();
+                        if case.starts_with("replaced") {
+                            std::fs::rename(path, path.with_extension("previous")).unwrap();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
                         std::fs::write(path, b"other").unwrap();
                         set_file_mtime(path, modified).unwrap();
                     }
