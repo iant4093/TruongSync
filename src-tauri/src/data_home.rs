@@ -330,6 +330,15 @@ pub fn migrate(home: &Home, items: &[Item]) -> Outcome {
         paths,
     };
     let journal_path = home.root.join(JOURNAL_FILE);
+    // layout.json commits the move. A leftover journal must never roll back
+    // a database the app has already started using.
+    if home.is_current() {
+        if journal_path.exists() {
+            let _ = std::fs::remove_file(&journal_path);
+        }
+        outcome.current = true;
+        return outcome;
+    }
     if journal_path.exists() {
         // A move was cut short: put everything back, then try again below.
         if let Some(journal) = read_json::<Journal>(&journal_path) {
@@ -339,10 +348,6 @@ pub fn migrate(home: &Home, items: &[Item]) -> Outcome {
             }
         }
         let _ = std::fs::remove_file(&journal_path);
-    }
-    if home.is_current() {
-        outcome.current = true;
-        return outcome;
     }
     match run_move(home, items, &journal_path) {
         Ok((moved, backups)) => {
@@ -688,6 +693,31 @@ mod tests {
         assert!(!home.root.join("data/app.db-wal").exists());
         assert!(!home.is_current());
         assert!(!home.root.join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn committed_move_keeps_new_data_if_journal_cleanup_was_interrupted() {
+        let tmp = Tmp::new("committed");
+        let old = old_layout(&tmp.0);
+        let home = Home::at(tmp.0.join("TruongX"));
+        let journal = home.root.join(JOURNAL_FILE);
+        let (_, backups) = run_move(&home, &items(&old), &journal).unwrap();
+        write_json(
+            &home.root.join(LAYOUT_FILE),
+            &LayoutRecord {
+                version: LAYOUT_VERSION,
+                moved_at: now_secs(),
+                backups,
+            },
+        )
+        .unwrap();
+        // The move finished, but the journal was still open in another process.
+        std::fs::write(home.data().join("app.db"), b"new edits").unwrap();
+        let again = migrate(&home, &items(&old));
+        assert!(again.current && again.moved.is_empty() && again.error.is_none());
+        assert_eq!(std::fs::read(again.path("db")).unwrap(), b"new edits");
+        assert!(!old.join("app.db").exists());
+        assert!(!journal.exists());
     }
 
     #[test]

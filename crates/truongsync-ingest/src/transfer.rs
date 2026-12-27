@@ -209,6 +209,8 @@ pub struct ShootAssignment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportPlanItem {
     #[serde(skip)]
+    library_root: PathBuf,
+    #[serde(skip)]
     source_stamp: Option<FileStamp>,
     pub source_path: String,
     pub dest_path: String,
@@ -1061,6 +1063,7 @@ pub fn build_import_plan_with_options(
         };
         items.push(ImportPlanItem {
             source_stamp: f.stamp,
+            library_root: dest_root.to_path_buf(),
             source_path: f.path.clone(),
             dest_path: dest_dir.join(&final_filename).to_string_lossy().to_string(),
             shoot_root: shoot_root.to_string_lossy().to_string(),
@@ -1098,6 +1101,47 @@ where
     )
 }
 
+/// A generated subfolder must not redirect transfers through a symlink or junction.
+pub fn ensure_no_symlink_ancestors(root: &Path, dst: &Path) -> Result<()> {
+    let rel = dst
+        .strip_prefix(root)
+        .context("Destination outside selected folder")?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => cur.push(seg),
+            std::path::Component::CurDir => continue,
+            _ => return Err(anyhow!("Invalid destination path: {}", dst.display())),
+        }
+        match cur.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(anyhow!(
+                    "Refusing to traverse symlink or junction: {}",
+                    cur.display()
+                ))
+            }
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_for_late_companion(item: &ImportPlanItem) -> Result<()> {
+    let src = Path::new(&item.source_path);
+    let appeared = if item.kind == MediaKind::Jpeg {
+        src.with_extension("RAW").try_exists()? || src.with_extension("raw").try_exists()?
+    } else {
+        item.convert_coolpix_to_dng && find_companion_jpg(src).is_some()
+    };
+    if appeared {
+        return Err(anyhow!(
+            "Coolpix companion appeared after scanning. Scan the card again."
+        ));
+    }
+    Ok(())
+}
+
 type TaggedCopy<'a> = dyn Fn(&Path, &Path) -> bool + Sync + 'a;
 
 struct PreparedCopy {
@@ -1108,20 +1152,16 @@ struct PreparedCopy {
 }
 
 impl PreparedCopy {
-    fn check_move(&self, item: &ImportPlanItem) -> Result<()> {
+    fn check_move(&self, item: &ImportPlanItem, paired: bool) -> Result<()> {
         let src = Path::new(&item.source_path);
         let source = item
             .source_stamp
             .context("Missing source identity. Scan the card again.")?;
         source.check(src)?;
-        if item.convert_coolpix_to_dng
-            && item.companion_source_path.is_none()
-            && find_companion_jpg(src).is_some()
-        {
-            return Err(anyhow!(
-                "Coolpix companion appeared after scanning. Scan the card again."
-            ));
+        if !paired {
+            check_for_late_companion(item)?;
         }
+        ensure_no_symlink_ancestors(&item.library_root, &self.dest)?;
         let dest = self.stamp.context("Missing destination identity")?;
         dest.check(&self.dest)?;
         if source.id == dest.id || is_same_file_path(src, &self.dest) {
@@ -1148,11 +1188,19 @@ where
     let bytes_total: u64 = plan.iter().map(|p| p.size_bytes).sum();
     let unique_dirs: HashSet<_> = plan
         .iter()
-        .filter_map(|p| Path::new(&p.dest_path).parent())
+        .filter_map(|p| Some((&p.library_root, Path::new(&p.dest_path).parent()?)))
         .collect();
-    for d in unique_dirs {
+    let mut numbered = HashMap::new();
+    for (root, d) in unique_dirs {
+        if is_move {
+            ensure_no_symlink_ancestors(root, d)?;
+        }
         std::fs::create_dir_all(d)
             .with_context(|| format!("failed to create destination folder {}", d.display()))?;
+        index_numbered_files(d, &mut numbered)?;
+    }
+    for suffixes in numbered.values_mut() {
+        suffixes.sort_unstable();
     }
 
     let files_done = AtomicUsize::new(0);
@@ -1210,6 +1258,9 @@ where
                 .source_stamp
                 .context("Missing source identity. Scan the card again.")?;
             stamp.check(src)?;
+            if is_move && group.len() == 1 {
+                check_for_late_companion(item)?;
+            }
             sources.push(CopySource {
                 path: src,
                 desired: Path::new(&item.dest_path),
@@ -1238,7 +1289,8 @@ where
             sources[0].hash = Some(stats.blake3_hash);
         }
 
-        let mut copies = reserve_destinations(&mut sources, &reserved, cancel, buf, tagged_copy)?;
+        let mut copies =
+            reserve_destinations(&mut sources, &reserved, &numbered, cancel, buf, tagged_copy)?;
         for (pos, copy) in copies.iter_mut().enumerate() {
             if cancel.is_cancelled() {
                 return Err(anyhow!("Cancelled"));
@@ -1339,7 +1391,7 @@ where
         let ready = prepared.and_then(|copies| {
             if is_move {
                 for (&j, copy) in group.iter().zip(&copies) {
-                    copy.check_move(&plan[j])?;
+                    copy.check_move(&plan[j], group.len() > 1)?;
                     let parent = copy
                         .dest
                         .parent()
@@ -1388,7 +1440,7 @@ where
             } else {
                 // Skipped duplicates stay on the card. Keep their companion too.
                 if is_move && !keep_pair {
-                    let remove = copy.check_move(item).and_then(|()| {
+                    let remove = copy.check_move(item, group.len() > 1).and_then(|()| {
                         std::fs::remove_file(&item.source_path)
                             .context("Could not remove the original")
                     });
@@ -1561,16 +1613,46 @@ struct CopySource<'a> {
     hash: Option<blake3::Hash>,
 }
 
+// Index existing suffixes once per folder. A previous import can still
+// be present at _3 after the base file or _1 was moved elsewhere.
+fn index_numbered_files(dir: &Path, index: &mut HashMap<String, Vec<u32>>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some((stem, ext)) = name.to_str().and_then(|s| s.rsplit_once('.')) else {
+            continue;
+        };
+        let Some((base, suffix)) = stem.rsplit_once('_') else {
+            continue;
+        };
+        if let Ok(n @ 1..=99_999) = suffix.parse::<u32>() {
+            index
+                .entry(normalize_reservation_key(
+                    &dir.join(format!("{base}.{ext}")),
+                ))
+                .or_default()
+                .push(n);
+        }
+    }
+    Ok(())
+}
+
 // A suffix is usable only if every member is free or holds the same photo
 // (including an edit recorded when TruongSync added GPS).
 fn reserve_destinations(
     sources: &mut [CopySource<'_>],
     reserved: &Mutex<HashSet<String>>,
+    numbered: &HashMap<String, Vec<u32>>,
     cancel: &CancellationToken,
     buf: &mut [u8],
     tagged_copy: &TaggedCopy<'_>,
 ) -> Result<Vec<PreparedCopy>> {
-    'suffix: for idx in 0..100_000 {
+    // Only a complete match should take priority over the first free name.
+    let existing = numbered
+        .get(&normalize_reservation_key(sources[0].desired))
+        .into_iter()
+        .flatten()
+        .map(|&n| (n, true));
+    'suffix: for (idx, require_match) in existing.chain((0..100_000).map(|n| (n, false))) {
         if cancel.is_cancelled() {
             return Err(anyhow!("Cancelled"));
         }
@@ -1578,7 +1660,12 @@ fn reserve_destinations(
         for src in &mut *sources {
             let dest = numbered_dest(src.desired, idx);
             let duplicate = match dest.symlink_metadata() {
-                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if require_match {
+                        continue 'suffix;
+                    }
+                    false
+                }
                 Err(e) => return Err(e.into()),
                 Ok(meta) if !meta.is_file() => continue 'suffix,
                 Ok(meta) => {
@@ -2024,6 +2111,55 @@ mod tests {
     }
 
     #[test]
+    fn move_rejects_a_shoot_folder_redirected_onto_the_card() {
+        let card = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let jpeg = card.path().join("DSCN0020.JPG");
+        std::fs::write(&jpeg, COMPANION).unwrap();
+        let plan = test_plan(card.path(), dst.path());
+        let link = dst.path().join("Trip");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(card.path(), &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_CARD -ErrorAction Stop | Out-Null"])
+            .env("TEST_LINK", &link)
+            .env("TEST_CARD", card.path())
+            .status().unwrap().success());
+        let result = execute_import_plan(&plan, true, 2, true, &CancellationToken::new(), |_| {});
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(jpeg).unwrap(), COMPANION);
+        assert!(!card.path().join("JPEG").exists());
+    }
+
+    #[test]
+    fn coolpix_move_keeps_the_jpeg_if_its_raw_appears_after_preview() {
+        for ext in ["RAW", "raw"] {
+            let card = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            let jpg = card.path().join("DSCN0020.JPG");
+            let raw = jpg.with_extension(ext);
+            std::fs::write(&jpg, COMPANION).unwrap();
+            let plan = test_plan(card.path(), dst.path());
+            let pixels = make_test_coolpix_raw(32, 24, 72);
+            std::fs::write(&raw, &pixels).unwrap();
+            let run = |p: &[ImportPlanItem]| {
+                execute_import_plan(p, true, 2, true, &CancellationToken::new(), |_| {}).unwrap()
+            };
+            let first = run(&plan);
+            assert_eq!((first.files_failed, first.files_moved), (1, 0));
+            assert!(!Path::new(&plan[0].dest_path).exists());
+            assert_eq!(std::fs::read(&raw).unwrap(), pixels);
+            assert_eq!(std::fs::read(&jpg).unwrap(), COMPANION);
+            let retry = run(&test_plan(card.path(), dst.path()));
+            assert_eq!((retry.files_failed, retry.files_moved), (0, 2));
+            assert!(!jpg.exists() && !raw.exists());
+        }
+    }
+
+    #[test]
     fn coolpix_move_rejects_incomplete_or_unpreviewed_companions() {
         // Keep the timestamp and end marker but remove the JPEG scan data.
         let mut no_pixels = COMPANION[..COMPANION.len() - 14].to_vec();
@@ -2102,6 +2238,24 @@ mod tests {
             );
             assert!(plan.iter().all(|p| Path::new(&p.source_path).exists()));
             assert_eq!(std::fs::read(occupied).unwrap(), b"different shot");
+            std::fs::remove_file(occupied).unwrap();
+            if ext == "DNG" {
+                let dng = numbered_dest(occupied, 1);
+                let lowercase = dng.with_extension("dng");
+                std::fs::rename(&dng, &lowercase).unwrap();
+                // Only equivalent spellings should match on this filesystem.
+                if !dng.exists() {
+                    std::fs::rename(lowercase, dng).unwrap();
+                }
+            }
+            let retry = run(true);
+            assert_eq!(
+                (retry.files_moved, retry.files_skipped, retry.files_failed),
+                (0, 2, 0)
+            );
+            assert!(plan
+                .iter()
+                .all(|p| Path::new(&p.source_path).exists() && !Path::new(&p.dest_path).exists()));
         }
     }
 
@@ -2211,6 +2365,13 @@ mod tests {
         assert_eq!(std::fs::read(occupied).unwrap(), b"old");
         assert!(numbered_dest(occupied, 1).exists());
         assert!(!numbered_dest(occupied, 2).exists());
+        std::fs::rename(numbered_dest(occupied, 1), numbered_dest(occupied, 3)).unwrap();
+        std::fs::write(occupied.with_file_name("IMG_01.JPG"), b"unrelated").unwrap();
+        let retry =
+            execute_import_plan(&plan, true, 2, true, &CancellationToken::new(), |_| {}).unwrap();
+        assert_eq!((retry.files_skipped, retry.files_moved), (1, 0));
+        assert!(card.path().join("IMG.JPG").exists());
+        assert!(!numbered_dest(occupied, 1).exists());
     }
 
     #[test]

@@ -42,22 +42,25 @@ pub fn old_dir() -> PathBuf {
     })
 }
 
-fn items(old: &Path) -> Vec<Item> {
-    vec![
+fn items(home: &Home, old: &Path) -> Vec<Item> {
+    let mut items = vec![
         Item::copy("db", old.join("state.db"), "data/state.db"),
         Item::copy("rclone", old.join("rclone.conf"), "data/rclone.conf"),
-        Item::copy(
-            "auto_update",
-            old.join("auto_update.json"),
-            // In the folder root, where TruongLauncher reads and sets the switch.
-            "auto_update.json",
-        ),
         Item::copy(
             "seen_mounts",
             old.join("launch_agent_seen_mounts.json"),
             "data/launch_agent_seen_mounts.json",
         ),
-    ]
+    ];
+    // On macOS the update switch already lives at its final path.
+    if old != home.root {
+        items.push(Item::copy(
+            "auto_update",
+            old.join("auto_update.json"),
+            "auto_update.json",
+        ));
+    }
+    items
 }
 
 /// The folder that holds state.db and rclone.conf right now, without moving anything. The Mac
@@ -225,7 +228,7 @@ pub fn prepare() -> Placement {
             error: None,
         };
     }
-    let outcome = data_home::migrate(&home, &items(&old));
+    let outcome = data_home::migrate(&home, &items(&home, &old));
     if outcome.current {
         tidy_old_folder(&home, &old);
         move_auto_update_to_root(&home);
@@ -274,10 +277,11 @@ mod tests {
         std::fs::create_dir_all(old.join("logs")).unwrap();
         drop(DbHandle::open(&old.join("state.db")).unwrap());
         std::fs::write(old.join("rclone.conf"), "[gdrive]\ntype = drive\n").unwrap();
+        std::fs::write(old.join("auto_update.json"), r#"{"enabled":true}"#).unwrap();
 
         // No cloud profiles in the database, so no Drive check is needed.
         assert_eq!(drive_check(&home, &old), Verdict::Move);
-        let outcome = data_home::migrate(&home, &items(&old));
+        let outcome = data_home::migrate(&home, &items(&home, &old));
         assert!(outcome.current, "{:?}", outcome.error);
         tidy_old_folder(&home, &old);
 
@@ -290,6 +294,10 @@ mod tests {
         assert_eq!(
             outcome.path("auto_update"),
             home.root.join("auto_update.json")
+        );
+        assert_eq!(
+            std::fs::read_to_string(outcome.path("auto_update")).unwrap(),
+            r#"{"enabled":true}"#
         );
         // The old copies went to the 30-day backup folder, and the empty old folder is gone.
         assert!(!old.exists());
@@ -304,16 +312,20 @@ mod tests {
         std::fs::create_dir_all(root.join("logs")).unwrap();
         drop(DbHandle::open(&root.join("state.db")).unwrap());
         std::fs::write(root.join("rclone.conf"), "[gdrive]\n").unwrap();
+        let toggle = root.join("auto_update.json");
+        let setting = r#"{"enabled":false}"#;
+        std::fs::write(&toggle, setting).unwrap();
 
-        let outcome = data_home::migrate(&home, &items(&root));
+        let outcome = data_home::migrate(&home, &items(&home, &root));
         assert!(outcome.current, "{:?}", outcome.error);
         tidy_old_folder(&home, &root);
         assert!(home.data().join("state.db").is_file());
         assert!(!root.join("state.db").exists());
         assert!(root.join("logs").is_dir());
         // A second start does nothing.
-        let again = data_home::migrate(&home, &items(&root));
+        let again = data_home::migrate(&home, &items(&home, &root));
         assert!(again.current && again.moved.is_empty());
+        assert_eq!(std::fs::read_to_string(toggle).unwrap(), setting);
     }
 
     #[test]

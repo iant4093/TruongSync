@@ -24,8 +24,21 @@ pub struct DbHandle {
     conn: Arc<Mutex<Connection>>,
 }
 
-fn backup_folder(path: &str) -> String {
-    path.trim().replace('\\', "/").trim_matches('/').to_owned()
+pub fn backup_folder(path: &str) -> String {
+    path.trim()
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn drive_folder(path: &str) -> String {
+    let folder = backup_folder(path);
+    if cfg!(windows) {
+        folder.to_lowercase()
+    } else {
+        folder
+    }
 }
 
 // Restore checks belong to the backup. A new local folder invalidates the
@@ -465,7 +478,8 @@ impl DbHandle {
             .as_ref()
             .is_some_and(|(lr, ..)| Path::new(lr) != Path::new(&p.local_root));
         let target_changed = existing_target.as_ref().is_some_and(|(_, rn, rp, _)| {
-            *rn != p.remote_name || backup_folder(rp) != backup_folder(&p.remote_path)
+            rn.trim().trim_end_matches(':') != p.remote_name.trim().trim_end_matches(':')
+                || backup_folder(rp) != backup_folder(&p.remote_path)
         });
         let direction_changed = existing_target
             .as_ref()
@@ -680,7 +694,7 @@ impl DbHandle {
         let target_changed = existing_target.is_some_and(|(_, vu, vl, rd)| {
             !vu.eq_ignore_ascii_case(&p.volume_uuid)
                 || (vu.is_empty() && !vl.eq_ignore_ascii_case(&p.volume_label))
-                || backup_folder(&rd) != backup_folder(&p.relative_dest_path)
+                || drive_folder(&rd) != drive_folder(&p.relative_dest_path)
         });
         let now = Utc::now().to_rfc3339();
         tx.execute(
@@ -872,6 +886,31 @@ impl DbHandle {
             "UPDATE sync_manifest SET rel_path = ?4
              WHERE profile_kind = ?1 AND profile_id = ?2 AND rel_path = ?3",
             params![old.profile_kind, old.profile_id, old.rel_path, new_path],
+        )?;
+        Ok(())
+    }
+
+    // A different backup of the same library may be the only one that saw a deletion.
+    pub fn deleted_sidecars(&self) -> Result<Vec<(String, String, String, String)>> {
+        let conn = self.conn.lock();
+        // Start with the small profile lists so SQLite uses the full manifest index.
+        let mut stmt = conn.prepare(
+            "SELECT p.kind, p.id, p.local_root, m.rel_path
+             FROM (SELECT 'cloud' AS kind, id, local_root FROM cloud_profiles
+                   UNION ALL SELECT 'external', id, local_root FROM external_profiles) p
+             CROSS JOIN sync_manifest m
+             WHERE m.profile_kind = p.kind AND m.profile_id = p.id
+               AND m.state = 'local_tombstone' AND m.rel_path LIKE '%.xmp'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_sidecar_returned(&self, kind: &str, id: &str, rel: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "UPDATE sync_manifest SET state = 'conflict'
+             WHERE profile_kind = ?1 AND profile_id = ?2 AND rel_path = ?3 AND state = 'local_tombstone'",
+            params![kind, id, rel],
         )?;
         Ok(())
     }
@@ -1093,6 +1132,27 @@ impl DbHandle {
     }
 
     // ── Jobs & History ───────────────────────────────────────────────────────
+
+    // A failed check must replace a stale success without advancing either
+    // successful timestamp or clearing the last known pending counts.
+    pub fn record_check_failure(
+        &self,
+        kind: &str,
+        id: &str,
+        name: &str,
+        error: &str,
+    ) -> Result<()> {
+        let statement = match kind {
+            "cloud" => "UPDATE cloud_profiles SET last_status='failed', last_error=?1, updated_at=?2 WHERE id=?3",
+            "external" => "UPDATE external_profiles SET last_status='failed', last_error=?1, updated_at=?2 WHERE id=?3",
+            _ => anyhow::bail!("Unknown backup type"),
+        };
+        self.conn
+            .lock()
+            .execute(statement, params![error, Utc::now().to_rfc3339(), id])?;
+        let job = self.create_job(&format!("{kind}_check"), &format!("Check {name}"), 0, 0)?;
+        self.finish_job(&job, "failed", 0, 0, 1, 0, None, Some(error))
+    }
 
     pub fn create_job(
         &self,

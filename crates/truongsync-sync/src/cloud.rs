@@ -762,50 +762,11 @@ pub fn connect_google_drive_oauth(
 
 fn remote_spec(profile: &CloudProfile) -> Result<String> {
     let rname = validate_rclone_remote_name(&profile.remote_name)?;
-    let rpath = profile
-        .remote_path
-        .replace('\\', "/")
-        .trim()
-        .trim_matches('/')
-        .to_string();
+    let rpath = truongsync_db::backup_folder(&profile.remote_path);
     Ok(format!("{rname}:{rpath}"))
 }
 
-/// Validates that no existing ancestor directory between `root` and `dst` (inclusive of `dst`'s parent)
-/// is a symlink/reparse point, preventing symlink-traversal escapes outside sync roots.
-pub(crate) fn ensure_no_symlink_ancestors(root: &Path, dst: &Path) -> Result<()> {
-    let Ok(rel) = dst.strip_prefix(root) else {
-        return Err(anyhow!(
-            "Refusing sync target outside root: {}",
-            dst.display()
-        ));
-    };
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        use std::path::Component;
-        match comp {
-            Component::Normal(seg) => {
-                cur.push(seg);
-                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return Err(anyhow!(
-                            "Refusing to traverse symlink inside sync root: {}",
-                            cur.display()
-                        ));
-                    }
-                }
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(anyhow!(
-                    "Invalid traversal component in sync path: {}",
-                    dst.display()
-                ));
-            }
-            Component::CurDir => {}
-        }
-    }
-    Ok(())
-}
+pub(crate) use truongsync_ingest::transfer::ensure_no_symlink_ancestors;
 
 fn join_remote_path(remote_root: &str, rel_raw: &str) -> String {
     let clean_rel = rel_raw.trim_start_matches('/');
@@ -1141,6 +1102,7 @@ struct CloudVerifyContext {
     local_map: HashMap<String, LocalFileMeta>,
     remote_map: HashMap<String, RemoteFileMeta>,
     manifest: HashMap<String, ManifestEntry>,
+    transfer_hashes: HashMap<String, String>,
     intentional_by_rel: HashMap<String, (Vec<String>, HashSet<String>, String)>,
 }
 
@@ -1229,7 +1191,7 @@ pub fn verify_cloud_profile_cancellable(
     deep_md5: bool,
     cancel: &CancellationToken,
 ) -> Result<CloudVerifyReport> {
-    Ok(verify_cloud_inner(
+    verify_cloud_inner(
         profile,
         db,
         rclone_override,
@@ -1237,8 +1199,13 @@ pub fn verify_cloud_profile_cancellable(
         deep_md5,
         false,
         cancel,
-    )?
-    .report)
+    )
+    .map(|ctx| ctx.report)
+    .inspect_err(|err| {
+        if !cancel.is_cancelled() {
+            let _ = db.record_check_failure("cloud", &profile.id, &profile.name, &err.to_string());
+        }
+    })
 }
 
 fn verify_cloud_inner(
@@ -1331,7 +1298,10 @@ fn verify_cloud_inner(
             .push(k.clone());
     }
 
-    crate::match_backup_case(db, &mut manifest, &remote_lower_groups)?;
+    crate::match_backup_case(db, &mut manifest, &remote_lower_groups, &local_lower_groups)?;
+    crate::protect_recovered_sidecars(db, local_root, &local_lower_groups, |key| {
+        &local_map[key].abs_path
+    })?;
     let mut needed = Vec::new();
     for (rel, r) in &remote_map {
         if r.md5.is_some() || dup_remote_set.contains(rel) {
@@ -1346,7 +1316,10 @@ fn verify_cloud_inner(
                 && manifest.get(rel).is_some_and(|m| {
                     m.size_bytes == r.size as i64
                         && m.md5_hash.is_some()
-                        && (deep_md5 || m.state == "conflict" || m.rel_path != *rel)
+                        && (deep_md5
+                            || crate::is_sidecar(rel)
+                            || m.state == "conflict"
+                            || m.rel_path != *rel)
                 })
             {
                 needed.push(r.raw_path.as_str());
@@ -1362,7 +1335,8 @@ fn verify_cloud_inner(
                 (crate::is_sidecar(rel) || !crate::unchanged_local(previous, l.size, l.mtime_unix))
                     && compute_file_md5(&l.abs_path).is_ok_and(|cur| !cur.eq_ignore_ascii_case(old))
             });
-        if ((deep_md5 || local_rel != rel) && l.size == r.size)
+        if (previous.is_none() && l.size != r.size)
+            || ((deep_md5 || local_rel != rel) && l.size == r.size)
             || intentional_by_rel.contains_key(rel)
             || changed
         {
@@ -1540,6 +1514,7 @@ fn verify_cloud_inner(
     let mut size_only_count = 0usize;
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
+    let mut transfer_hashes = HashMap::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
     let record_match =
         |rel: &str, l: &LocalFileMeta, r: &RemoteFileMeta, changes: &mut Vec<ManifestEntry>| {
@@ -1622,6 +1597,24 @@ fn verify_cloud_inner(
                 // This keeps the deletion history even if the local file goes away.
                 if remote_lower_groups.contains_key(&lower) {
                     continue;
+                }
+                if let Some(old) = manifest.get(rel) {
+                    match crate::verified_reupload(
+                        db,
+                        old,
+                        &l.abs_path,
+                        l.size,
+                        intentional_by_rel.get(rel),
+                        &mut manifest_changes,
+                    ) {
+                        Ok(hash) => {
+                            transfer_hashes.insert(rel.clone(), hash);
+                        }
+                        Err(conflict) => {
+                            conflicts.push(conflict);
+                            continue;
+                        }
+                    }
                 }
                 // Cross-path duplicate guard: if exact size + MD5 already exists elsewhere on Drive,
                 // skip uploading to prevent duplicating a shoot placed under a different folder path.
@@ -1858,6 +1851,8 @@ fn verify_cloud_inner(
                         "cloud",
                         &profile.id,
                         rel,
+                        r.size,
+                        r.md5.as_deref(),
                     );
                     conflicts.push(SyncDiffItem {
                         rel_path: rel.clone(),
@@ -1876,10 +1871,10 @@ fn verify_cloud_inner(
 
     db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
-        let _ = db.upsert_manifest_entries(&first_sync_tombstones);
+        db.upsert_manifest_entries(&first_sync_tombstones)?;
     }
     if !new_tombstones.is_empty() {
-        let _ = db.mark_local_tombstones("cloud", &profile.id, &new_tombstones);
+        db.mark_local_tombstones("cloud", &profile.id, &new_tombstones)?;
     }
     if !auto_applied_update_ids.is_empty() {
         let _ = db.mark_intentional_updates_applied(&auto_applied_update_ids, "cloud", &profile.id);
@@ -1936,6 +1931,7 @@ fn verify_cloud_inner(
         local_map,
         remote_map,
         manifest,
+        transfer_hashes,
         intentional_by_rel,
     })
 }
@@ -1991,41 +1987,6 @@ fn fetch_single_remote_md5(
         download_hashes(bin, managed_conf, remote, &[raw_path], cancel)?
             .remove(&normalize_rel_path(raw_path)),
     )
-}
-fn cleanup_cancelled_cloud_parts(local_root: &Path, paths: &[String]) {
-    // Rclone `--partial-suffix .truongsync.part` creates `<filename>.<rand8>.truongsync.part`,
-    // so scan each affected parent directory for matching partial files.
-    let mut by_parent: HashMap<PathBuf, Vec<String>> = HashMap::new();
-    for raw in paths {
-        let p = join_rel_path(local_root, raw);
-        let Some(leaf) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            continue;
-        };
-        let parent = p.parent().unwrap_or(local_root).to_path_buf();
-        by_parent.entry(parent).or_default().push(leaf);
-    }
-    for (parent, leaves) in by_parent {
-        let Ok(rd) = std::fs::read_dir(&parent) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".truongsync.part") {
-                continue;
-            }
-            let matches_any = leaves.iter().any(|leaf| {
-                name == format!("{leaf}.truongsync.part")
-                    || (name.starts_with(leaf.as_str())
-                        && name.as_bytes().get(leaf.len()) == Some(&b'.'))
-            });
-            if matches_any {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
 }
 
 /// Runs 2-way strictly-additive Google Drive sync (or Restore/Hydrate when `restore_mode` is true):
@@ -2354,18 +2315,13 @@ where
     let mut downloaded_count = 0usize;
     let mut download_failed = 0usize;
     if !download_list.is_empty() {
-        // A provider can change between listing and download. Keep restores
-        // out of the library until the downloaded bytes pass verification.
-        // Track incoming XMPs before other profiles can see them as local edits.
-        let staging = (restore_mode
-            || download_list.iter().any(|i| crate::is_sidecar(&i.rel_path)))
-        .then(|| {
-            tempfile::Builder::new()
-                .prefix(".truongsync-restore-")
-                .tempdir_in(local_root)
-        })
-        .transpose()?;
-        let download_root = staging.as_ref().map_or(local_root, |s| s.path());
+        // Verify every download outside the library, then publish it without
+        // overwriting files that appeared since the scan. The temp directory
+        // also owns any partial downloads on cancellation.
+        let staging = tempfile::Builder::new()
+            .prefix(".truongsync-restore-")
+            .tempdir_in(local_root)?;
+        let download_root = staging.path();
         let dl_total_files = download_list.len();
         let dl_total_bytes: u64 = download_list.iter().filter_map(|i| i.remote_bytes).sum();
         on_progress(CloudProgressUpdate {
@@ -2384,7 +2340,6 @@ where
         let mut batch_dl: Vec<(&SyncDiffItem, &str)> = Vec::new();
         let mut single_dl: Vec<(&SyncDiffItem, &str)> = Vec::new();
         let mut safe_dl_items: Vec<&SyncDiffItem> = Vec::new();
-        let mut all_dl_raws: Vec<String> = Vec::new();
         for item in &download_list {
             let raw = ctx
                 .remote_map
@@ -2398,7 +2353,6 @@ where
                 continue;
             }
             safe_dl_items.push(item);
-            all_dl_raws.push(raw.to_string());
             if raw.contains('\n') || raw.contains('\r') {
                 single_dl.push((item, raw));
             } else {
@@ -2450,7 +2404,7 @@ where
             cmd.arg("--").arg(&remote).arg(download_root);
             let dl_batch_total = batch_dl.len();
             let dl_batch_bytes: u64 = batch_dl.iter().filter_map(|(i, _)| i.remote_bytes).sum();
-            let out = match run_rclone_with_live_stats(cmd, cancel, |st| {
+            let out = run_rclone_with_live_stats(cmd, cancel, |st| {
                 let total_f = st.total_transfers.max(dl_batch_total);
                 let done_f = st.transfers.min(total_f);
                 let total_b = st.total_bytes.max(dl_batch_bytes);
@@ -2470,13 +2424,7 @@ where
                     bytes_total: total_b,
                     speed_bps: st.speed_bps,
                 });
-            }) {
-                Ok(o) => o,
-                Err(e) => {
-                    cleanup_cancelled_cloud_parts(download_root, &all_dl_raws);
-                    return Err(e);
-                }
-            };
+            })?;
             if !out.success {
                 dl_had_errors = true;
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -2486,7 +2434,6 @@ where
 
         for (item, raw) in single_dl {
             if cancel.is_cancelled() {
-                cleanup_cancelled_cloud_parts(download_root, &all_dl_raws);
                 return Err(anyhow!("Sync cancelled."));
             }
             let rfile = join_remote_path(&remote, raw);
@@ -2503,13 +2450,7 @@ where
                 cmd.args(["--bwlimit", bw]);
             }
             cmd.arg("--").arg(&rfile).arg(&lfile);
-            let out = match run_rclone_cancellable(cmd, cancel) {
-                Ok(o) => o,
-                Err(e) => {
-                    cleanup_cancelled_cloud_parts(download_root, &all_dl_raws);
-                    return Err(e);
-                }
-            };
+            let out = run_rclone_cancellable(cmd, cancel)?;
             if !out.success {
                 dl_had_errors = true;
                 notes.push(format!(
@@ -2520,8 +2461,7 @@ where
             }
         }
 
-        // Verify which downloaded files actually exist as regular files with expected size
-        // (and matching MD5 when rclone reported errors, so failed --immutable downloads never pass!).
+        // Keep the actual checksum even when the provider doesn't publish one.
         let mut dl_entries = Vec::new();
         for item in &safe_dl_items {
             let raw = ctx
@@ -2551,57 +2491,46 @@ where
                 Some((path, Ok(m)))
                     if m.is_file() && item.remote_bytes.is_none_or(|rb| m.len() == rb) =>
                 {
-                    if staging.is_some() || dl_had_errors {
-                        let actual = compute_file_md5(&path)?;
-                        if let Some(old) = ctx.manifest.get(&item.rel_path) {
-                            if let Some(conflict) = crate::check_backup_only(
-                                old,
-                                &item.rel_path,
-                                m.len(),
-                                Some(&actual),
-                                &mut dl_entries,
-                            ) {
-                                report.conflicts.push(conflict);
-                                continue;
-                            }
-                            if r_md5.is_none() {
-                                r_md5.clone_from(&old.md5_hash);
-                            }
-                        }
-                        if r_md5
-                            .as_deref()
-                            .map_or(dl_had_errors, |hash| !actual.eq_ignore_ascii_case(hash))
-                        {
-                            download_failed += 1;
-                            notes.push(format!(
-                                "Downloaded contents could not be verified for {}",
-                                item.rel_path
-                            ));
+                    let actual = compute_file_md5(&path)?;
+                    if let Some(old) = ctx.manifest.get(&item.rel_path) {
+                        if let Some(conflict) = crate::check_backup_only(
+                            old,
+                            &item.rel_path,
+                            m.len(),
+                            Some(&actual),
+                            &mut dl_entries,
+                        ) {
+                            report.conflicts.push(conflict);
                             continue;
                         }
-                        r_md5 = Some(actual);
+                        if r_md5.is_none() {
+                            r_md5.clone_from(&old.md5_hash);
+                        }
                     }
-                    if staging.is_some() {
-                        let dst = join_rel_path(local_root, raw);
-                        let placed = ensure_no_symlink_ancestors(local_root, &dst).and_then(|_| {
-                            std::fs::create_dir_all(
-                                dst.parent().context("Missing restore folder")?,
-                            )?;
-                            crate::remember_restore(
-                                db,
-                                &dst,
-                                r_md5.as_deref().context("Missing download hash")?,
-                            )?;
-                            truongsync_ingest::transfer::atomic_place_no_overwrite(&path, &dst)
-                        });
-                        if !matches!(placed, Ok(true)) {
-                            download_failed += 1;
-                            notes.push(format!(
-                                "Could not restore {} without overwriting a file",
-                                item.rel_path
-                            ));
-                            continue;
-                        }
+                    if r_md5
+                        .as_deref()
+                        .map_or(dl_had_errors, |hash| !actual.eq_ignore_ascii_case(hash))
+                    {
+                        download_failed += 1;
+                        notes.push(format!(
+                            "Downloaded contents could not be verified for {}",
+                            item.rel_path
+                        ));
+                        continue;
+                    }
+                    let dst = join_rel_path(local_root, raw);
+                    let placed = ensure_no_symlink_ancestors(local_root, &dst).and_then(|_| {
+                        std::fs::create_dir_all(dst.parent().context("Missing restore folder")?)?;
+                        crate::remember_restore(db, &dst, &actual)?;
+                        truongsync_ingest::transfer::atomic_place_no_overwrite(&path, &dst)
+                    });
+                    if !matches!(placed, Ok(true)) {
+                        download_failed += 1;
+                        notes.push(format!(
+                            "Could not download {} without overwriting a file",
+                            item.rel_path
+                        ));
+                        continue;
                     }
                     downloaded_count += 1;
                     let mtime = crate::modified_ns(&m);
@@ -2610,7 +2539,7 @@ where
                         profile_id: profile.id.clone(),
                         rel_path: item.rel_path.clone(),
                         size_bytes: m.len() as i64,
-                        md5_hash: r_md5,
+                        md5_hash: Some(actual),
                         mtime_unix: mtime,
                         state: "synced".into(),
                     });
@@ -2676,7 +2605,11 @@ where
             }
             // Another client can edit an early file while the rest of the batch uploads.
             let hash = compute_file_md5(&local.abs_path)?;
-            let changed = remote_hash.is_some_and(|h| !h.eq_ignore_ascii_case(&hash));
+            let changed = remote_hash.is_some_and(|h| !h.eq_ignore_ascii_case(&hash))
+                || ctx
+                    .transfer_hashes
+                    .get(&item.rel_path)
+                    .is_some_and(|expected| expected != &hash);
             let mut entry = ManifestEntry {
                 profile_kind: "cloud".into(),
                 profile_id: profile.id.clone(),

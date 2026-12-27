@@ -72,25 +72,27 @@ fn unchanged_local(previous: Option<&ManifestEntry>, size: u64, mtime: i64) -> b
 }
 
 // A content mismatch invalidates the metadata shortcut even when an editor
-// preserves the timestamp. Keep the last verified baseline until the copies agree.
+// preserves the timestamp. On the first conflict, record what was on the
+// backup for a possible explicit Restore. A zero mtime disallows auto-edits.
 fn remember_conflict(
     changes: &mut Vec<ManifestEntry>,
     previous: Option<&ManifestEntry>,
     kind: &str,
     profile_id: &str,
     rel: &str,
+    backup_size: u64,
+    backup_hash: Option<&str>,
 ) {
     if previous.is_some_and(|m| m.state == "conflict") {
         return;
     }
-    let baseline = previous.filter(|m| matches!(m.state.as_str(), "synced" | "local_tombstone"));
     changes.push(ManifestEntry {
         profile_kind: kind.into(),
         profile_id: profile_id.into(),
         rel_path: rel.into(),
-        size_bytes: baseline.map_or(0, |m| m.size_bytes),
-        md5_hash: baseline.and_then(|m| m.md5_hash.clone()),
-        mtime_unix: baseline.map_or(0, |m| m.mtime_unix),
+        size_bytes: previous.map_or(backup_size as i64, |m| m.size_bytes),
+        md5_hash: previous.map_or_else(|| backup_hash.map(str::to_owned), |m| m.md5_hash.clone()),
+        mtime_unix: previous.map_or(0, |m| m.mtime_unix),
         state: "conflict".into(),
     });
 }
@@ -101,22 +103,48 @@ fn match_backup_case(
     db: &DbHandle,
     manifest: &mut HashMap<String, ManifestEntry>,
     groups: &HashMap<String, Vec<String>>,
+    local: &HashMap<String, Vec<String>>,
 ) -> anyhow::Result<()> {
     let mut renames = Vec::new();
     for old in manifest.keys() {
-        if let Some([name]) = groups.get(&old.to_lowercase()).map(Vec::as_slice) {
+        let key = old.to_lowercase();
+        if let Some([name]) = groups
+            .get(&key)
+            .or_else(|| local.get(&key))
+            .map(Vec::as_slice)
+        {
             if name != old && !manifest.contains_key(name) {
                 renames.push((old.clone(), name));
             }
         }
     }
     for (old, name) in renames {
-        if let Some(entry) = manifest.remove(&old) {
+        if let Some(mut entry) = manifest.remove(&old) {
             db.rename_manifest_path(&entry, name)?;
+            if !groups.contains_key(&name.to_lowercase()) {
+                entry.rel_path.clone_from(name);
+            }
             manifest.insert(name.clone(), entry);
         }
     }
     Ok(())
+}
+
+// A missing XMP might return from a manual restore. Keep the deletion
+// even if its backup was also missing or damaged at the time.
+fn remember_missing_local(previous: &ManifestEntry, rel: &str, changes: &mut Vec<ManifestEntry>) {
+    let state = if is_sidecar(rel) {
+        "local_tombstone"
+    } else {
+        "conflict"
+    };
+    if previous.state != state {
+        changes.push(ManifestEntry {
+            rel_path: rel.into(),
+            state: state.into(),
+            ..previous.clone()
+        });
+    }
 }
 
 // A file missing on both sides could return on a later scan. Keep its
@@ -135,13 +163,7 @@ fn missing_backups(
             && !backup.contains_key(&key)
             && !matches_exclude_patterns(rel, excluded)
         {
-            // Force a checksum check if the file reappears at the same size.
-            if previous.state != "conflict" {
-                changes.push(ManifestEntry {
-                    state: "conflict".into(),
-                    ..previous.clone()
-                });
-            }
+            remember_missing_local(previous, rel, changes);
             missing.push(cloud::SyncDiffItem {
                 rel_path: rel.clone(),
                 direction: "conflict".into(),
@@ -154,6 +176,59 @@ fn missing_backups(
     missing
 }
 
+// Older conflicts used zero as a placeholder when no original size was known.
+fn unverified_empty(entry: &ManifestEntry) -> bool {
+    entry.mtime_unix == 0 && entry.size_bytes == 0 && entry.state != "synced"
+}
+
+// Recreating a missing backup must not replace a verified photo with a
+// truncated or otherwise changed local copy. Check even unchanged timestamps.
+fn verified_reupload(
+    db: &DbHandle,
+    previous: &ManifestEntry,
+    local: &Path,
+    size: u64,
+    update: Option<&(Vec<String>, std::collections::HashSet<String>, String)>,
+    changes: &mut Vec<ManifestEntry>,
+) -> Result<String, cloud::SyncDiffItem> {
+    let saved = previous.md5_hash.as_deref();
+    if let Ok(hash) = truongsync_geo::exiftool::compute_file_md5(local) {
+        let same = !unverified_empty(previous)
+            && previous.size_bytes == size as i64
+            && saved.is_none_or(|old| old.eq_ignore_ascii_case(&hash));
+        let edited = saved.is_some_and(|old| {
+            update.is_some_and(|(_, before, after)| {
+                size > 0
+                    && before.contains(&old.to_ascii_lowercase())
+                    && hash.eq_ignore_ascii_case(after)
+            }) || can_update_sidecar(
+                db,
+                local,
+                &hash,
+                Some(previous),
+                previous.size_bytes as u64,
+                old,
+            )
+        });
+        if same || edited {
+            return Ok(hash);
+        }
+    }
+    if previous.state != "conflict" {
+        changes.push(ManifestEntry {
+            state: "conflict".into(),
+            ..previous.clone()
+        });
+    }
+    Err(cloud::SyncDiffItem {
+        rel_path: previous.rel_path.clone(),
+        direction: "conflict".into(),
+        local_bytes: Some(size),
+        remote_bytes: None,
+        note: Some("The backup is missing and the local file could not be verified against the saved copy. Check the original before backing it up again.".into()),
+    })
+}
+
 // A locally deleted file can still have a verified baseline. Never replace
 // that baseline with an unexpected version of the only remaining copy.
 fn check_backup_only(
@@ -163,7 +238,12 @@ fn check_backup_only(
     hash: Option<&str>,
     changes: &mut Vec<ManifestEntry>,
 ) -> Option<cloud::SyncDiffItem> {
-    if previous.size_bytes == bytes as i64
+    let size_matches = if unverified_empty(previous) {
+        bytes > 0 && previous.md5_hash.is_none()
+    } else {
+        previous.size_bytes == bytes as i64
+    };
+    if size_matches
         && previous
             .md5_hash
             .as_deref()
@@ -172,13 +252,7 @@ fn check_backup_only(
     {
         return None;
     }
-    remember_conflict(
-        changes,
-        Some(previous),
-        &previous.profile_kind,
-        &previous.profile_id,
-        rel,
-    );
+    remember_missing_local(previous, rel, changes);
     Some(cloud::SyncDiffItem {
         rel_path: rel.into(),
         direction: "conflict".into(),
@@ -192,6 +266,31 @@ fn check_backup_only(
 // A later local edit has a different hash and can sync normally.
 fn sidecar_key(path: &Path) -> String {
     normalize_rel_path(&canonical_or_norm(path).to_string_lossy()).to_lowercase()
+}
+
+// A manual recovery has the same risk as Restore, even when only another
+// backup saw the deletion. Remember the returning bytes once so subsequent
+// edits are still eligible to sync to both targets.
+fn protect_recovered_sidecars<'a>(
+    db: &DbHandle,
+    root: &Path,
+    local: &HashMap<String, Vec<String>>,
+    path_for: impl Fn(&str) -> &'a Path,
+) -> anyhow::Result<()> {
+    for (kind, id, base, rel) in db.deleted_sidecars()? {
+        let original = cloud::join_rel_path(Path::new(base.trim()), &rel);
+        let Some(name) = truongsync_db::models::relative_normalized(root, &original) else {
+            continue;
+        };
+        let Some([key]) = local.get(&name.to_lowercase()).map(Vec::as_slice) else {
+            continue;
+        };
+        let path = path_for(key);
+        let hash = truongsync_geo::exiftool::compute_file_md5(path)?;
+        db.remember_restored_sidecar(&sidecar_key(path), &hash)?;
+        db.mark_sidecar_returned(&kind, &id, &rel)?;
+    }
+    Ok(())
 }
 
 fn remember_restore(db: &DbHandle, dest: &Path, hash: &str) -> anyhow::Result<()> {
