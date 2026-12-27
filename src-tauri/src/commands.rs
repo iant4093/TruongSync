@@ -15,13 +15,14 @@ use truongsync_db::models::{
 };
 use truongsync_db::DbHandle;
 use truongsync_geo::exiftool::{
-    check_exiftool, write_geotags_batch_with_hook, GeotagExecutionResult, ToolAvailability,
+    check_exiftool, is_tagged_copy, write_geotags_batch_with_hook, GeotagExecutionResult,
+    ToolAvailability,
 };
 use truongsync_geo::gpx::{find_matching_gpx_files, load_gpx_files, WatchedGpxMatch};
 use truongsync_geo::matcher::{build_geotag_plan, GeotagPlan, PhotoGpsMatch};
 use truongsync_ingest::template::{list_or_init_year_categories, sanitize_segment};
 use truongsync_ingest::transfer::{
-    build_import_plan_with_options, execute_import_plan, run_preflight_checks, scan_media_source,
+    build_import_plan_with_options, execute_import_with_history, run_selected_preflight,
     scan_media_source_cancellable, CardScanResult, ImportExecutionResult, ImportPlanItem,
     PreflightReport, ShootAssignment,
 };
@@ -35,6 +36,7 @@ use truongsync_sync::external::{
     sync_external_profile, verify_external_profile_cancellable, ExternalSyncResult,
     ExternalVerifyReport,
 };
+use truongsync_sync::paths_overlap;
 
 use crate::main_window::show as show_main_window;
 use crate::power::{is_on_battery, SleepGuard};
@@ -201,6 +203,7 @@ pub struct AppState {
     /// The TruongSync folder (`data_home.rs`), where the update relaunch marker goes.
     home_root: PathBuf,
     pub initial_import_volume: Mutex<Option<String>>,
+    import_scan: Mutex<Option<Arc<CardScanResult>>>,
     bootstrapped: AtomicBool,
     shutting_down: AtomicBool,
     update_quiescing: Arc<AtomicBool>,
@@ -226,6 +229,7 @@ impl AppState {
             paths,
             home_root,
             initial_import_volume: Mutex::new(initial_import_volume),
+            import_scan: Mutex::new(None),
             bootstrapped: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             update_quiescing: Arc::new(AtomicBool::new(false)),
@@ -238,6 +242,15 @@ impl AppState {
             cloud_locks: Arc::new(Mutex::new(ProfileLockTable::default())),
             external_locks: Arc::new(Mutex::new(ProfileLockTable::default())),
         }
+    }
+
+    fn import_scan(&self, id: &str) -> Result<Arc<CardScanResult>, String> {
+        self.import_scan
+            .lock()
+            .as_ref()
+            .filter(|s| s.scan_id == id)
+            .cloned()
+            .ok_or_else(|| "The card scan expired. Scan the card again.".into())
     }
 
     pub fn is_quiescing(&self) -> bool {
@@ -772,14 +785,14 @@ async fn run_locked_external_sync_background_inner(
                     if let Some(ref jid) = job_id {
                         let _ = db.finish_job(
                             jid,
-                            if s.failed_count > 0 {
+                            if s.failed_count > 0 || s.conflicts_count > 0 {
                                 "partial"
                             } else {
                                 "succeeded"
                             },
                             (s.pushed_count + s.pulled_count + s.backfill_replaced_count) as i64,
                             0,
-                            s.failed_count as i64,
+                            (s.failed_count + s.conflicts_count) as i64,
                             s.bytes_transferred as i64,
                             serde_json::to_string(&s).ok().as_deref(),
                             None,
@@ -905,6 +918,7 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImportPipelineRequest {
+    pub scan_id: String,
     pub source_root: String,
     pub dest_root: String,
     pub folder_template: String,
@@ -937,46 +951,6 @@ pub struct PipelineSummary {
     pub cancelled: bool,
     pub stage_errors: usize,
     pub notes: Vec<String>,
-}
-
-/// Resolves symlinks on the longest existing ancestor and re-appends any non-existent tail
-/// components so overlap checks catch not-yet-created subdirectories beneath symlinked roots.
-fn canonical_or_norm(p: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(p) {
-        return canon;
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = p.to_path_buf();
-    while !cur.exists() {
-        let Some(name) = cur.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        match cur.parent() {
-            Some(parent) if parent != cur && !parent.as_os_str().is_empty() => {
-                cur = parent.to_path_buf();
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
-    let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
-    for seg in tail.into_iter().rev() {
-        base.push(seg);
-    }
-    base
-}
-
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
-        return false;
-    }
-    let ca = canonical_or_norm(a);
-    let cb = canonical_or_norm(b);
-    if ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca) {
-        return true;
-    }
-    truongsync_db::models::relative_normalized(&ca, &cb).is_some()
-        || truongsync_db::models::relative_normalized(&cb, &ca).is_some()
 }
 
 fn same_volume_mount(source_root: &Path, dest_root: &Path) -> bool {
@@ -1248,43 +1222,87 @@ pub fn delete_import_preset(state: State<'_, AppState>, id: String) -> Result<()
     state.db.delete_import_preset(&id).map_err(map_err)
 }
 
+fn source_volume(source: &str) -> Option<String> {
+    let path = Path::new(source);
+    if path.parent().is_some_and(|p| p != Path::new("/Volumes")) {
+        return None;
+    }
+    list_mounted_volumes()
+        .into_iter()
+        .find(|v| Path::new(&v.mount_path) == path)
+        .map(|v| v.volume_uuid)
+}
+
 #[tauri::command]
 pub async fn scan_card(
     state: State<'_, AppState>,
     source_root: String,
+    for_import: Option<bool>,
 ) -> Result<CardScanResult, String> {
-    // Cancel any previous in-flight card scan before starting a new one.
-    state.cancel_by_prefix("card-scan#");
-    let Some(cancel_reg) = state.try_register_cancel("card-scan") else {
+    let for_import = for_import.unwrap_or(false);
+    let prefix = if for_import {
+        "card-scan"
+    } else {
+        "geotag-scan"
+    };
+    state.cancel_by_prefix(&format!("{prefix}#"));
+    let Some(cancel_reg) = state.try_register_cancel(prefix) else {
         return Err("TruongSync is updating or shutting down.".into());
     };
     let cancel = cancel_reg.token.clone();
     let settings = state.db.load_settings().map_err(map_err)?;
-    let res = tokio::task::spawn_blocking(move || {
-        scan_media_source_cancellable(Path::new(&source_root), &settings, &cancel)
+    let mut scan = tokio::task::spawn_blocking(move || {
+        let volume_uuid = if for_import {
+            source_volume(&source_root)
+        } else {
+            None
+        };
+        let mut scan = scan_media_source_cancellable(Path::new(&source_root), &settings, &cancel)?;
+        scan.volume_uuid = volume_uuid;
+        Ok::<_, anyhow::Error>(scan)
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(map_err);
-    drop(cancel_reg);
-    res
+    .map_err(map_err)?;
+    if for_import {
+        let mut cache = state.import_scan.lock();
+        if cancel_reg.token.is_cancelled() {
+            return Err("Card scan cancelled.".into());
+        }
+        scan.scan_id = cancel_reg.id.clone();
+        *cache = Some(Arc::new(scan.clone()));
+    }
+    Ok(scan)
 }
 
 #[tauri::command]
 pub async fn preflight_import(
-    scan: CardScanResult,
+    state: State<'_, AppState>,
+    scan_id: String,
     dest_root: String,
     is_move: bool,
+    dates: Option<HashSet<String>>,
+    convert_coolpix_raw_to_dng: bool,
 ) -> Result<PreflightReport, String> {
-    tokio::task::spawn_blocking(move || run_preflight_checks(&scan, Path::new(&dest_root), is_move))
-        .await
-        .map_err(|e| e.to_string())
+    let scan = state.import_scan(&scan_id)?;
+    tokio::task::spawn_blocking(move || {
+        run_selected_preflight(
+            &scan,
+            Path::new(&dest_root),
+            is_move,
+            dates.as_ref(),
+            convert_coolpix_raw_to_dng,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn preview_import_plan(
-    scan: CardScanResult,
+    state: State<'_, AppState>,
+    scan_id: String,
     dest_root: String,
     folder_template: String,
     date_format: String,
@@ -1294,6 +1312,7 @@ pub fn preview_import_plan(
     assignments: Vec<ShootAssignment>,
     convert_coolpix_raw_to_dng: Option<bool>,
 ) -> Result<Vec<ImportPlanItem>, String> {
+    let scan = state.import_scan(&scan_id)?;
     build_import_plan_with_options(
         &scan,
         Path::new(&dest_root),
@@ -1345,6 +1364,10 @@ pub async fn run_import_pipeline(
     }
     let settings = state.db.load_settings().map_err(map_err)?;
     let dest_target = PathBuf::from(req.dest_root.trim());
+    let scan = state.import_scan(&req.scan_id)?;
+    if scan.source_root != req.source_root {
+        return Err("The import source changed. Scan the card again.".into());
+    }
     let _write_roots_guard = state.register_write_roots(std::slice::from_ref(&dest_target));
     let (mut held_cloud_locks, mut held_ext_locks) =
         lock_overlapping_profiles(&state, &app, &[dest_target], "start SD card import")?;
@@ -1357,8 +1380,33 @@ pub async fn run_import_pipeline(
         let _write_roots_guard = Some(_write_roots_guard);
         let _sleep_guard = SleepGuard::acquire(settings.prevent_sleep_during_transfers);
 
-        let scan = scan_media_source(Path::new(&req.source_root), &settings)?;
-        let preflight = run_preflight_checks(&scan, Path::new(&req.dest_root), req.is_move);
+        if scan.volume_uuid != source_volume(&req.source_root) {
+            anyhow::bail!("The card changed or was removed. Scan the card again.");
+        }
+        // Validate and pin the selected profiles before moving any originals.
+        let dest = truongsync_sync::canonical_or_norm(Path::new(req.dest_root.trim()));
+        let check_profile = |name: &str, root: &str, locked: bool| -> anyhow::Result<()> {
+            let root = truongsync_sync::canonical_or_norm(Path::new(root.trim()));
+            if !locked || truongsync_db::models::relative_normalized(&root, &dest).is_none() {
+                anyhow::bail!("Backup profile '{name}' does not cover the import destination. Check the selected profiles.");
+            }
+            Ok(())
+        };
+        let mut cloud_targets = Vec::new();
+        for id in &req.cloud_profile_ids {
+            let p = db.get_cloud_profile(id)?.ok_or_else(|| anyhow::anyhow!("The selected cloud profile no longer exists."))?;
+            check_profile(&p.name, &p.local_root, held_cloud_locks.contains_key(id))?;
+            cloud_targets.push(p);
+        }
+        let mut drive_targets = Vec::new();
+        for id in &req.external_profile_ids {
+            let p = db.get_external_profile(id)?.ok_or_else(|| anyhow::anyhow!("The selected drive profile no longer exists."))?;
+            check_profile(&p.name, &p.local_root, held_ext_locks.contains_key(id))?;
+            drive_targets.push(p);
+        }
+        let dates = req.assignments.iter().all(|a| !a.dates.is_empty())
+            .then(|| req.assignments.iter().flat_map(|a| a.dates.iter().cloned()).collect());
+        let preflight = run_selected_preflight(&scan, Path::new(&req.dest_root), req.is_move, dates.as_ref(), req.convert_coolpix_raw_to_dng);
         if !preflight.blockers.is_empty() {
             anyhow::bail!("Pre-flight blocked: {}", preflight.blockers.join(" | "));
         }
@@ -1407,13 +1455,14 @@ pub async fn run_import_pipeline(
 
         let app_prog = app.clone();
         let jid_prog = job_id.clone();
-        let import_res = match execute_import_plan(
+        let import_res = match execute_import_with_history(
             &plan,
             req.is_move,
             settings.import_threads,
             // Move mode deletes the SD original, so always re-read and byte-check the copy first.
             req.is_move || settings.deep_verify_move,
             &cancel,
+            &|original, existing| is_tagged_copy(&db, original, existing),
             move |p| {
                 let _ = app_prog.emit(
                     "job-progress",
@@ -1511,14 +1560,8 @@ pub async fn run_import_pipeline(
                     speed_bps: 0,
                 },
             );
-            let dup_set: Arc<HashSet<String>> = Arc::new(
-                import_res
-                    .skipped_duplicate_photo_paths
-                    .iter()
-                    .cloned()
-                    .collect(),
-            );
-            let dup_set_md5 = Arc::clone(&dup_set);
+            let dup_set: HashSet<String> =
+                import_res.skipped_duplicate_photo_paths.iter().cloned().collect();
             let db_hook = db.clone();
             match load_gpx_files(&req.gpx_files).and_then(|gpx| {
                 let gt_plan = build_geotag_plan(
@@ -1536,7 +1579,7 @@ pub async fn run_import_pipeline(
                     settings.exiftool_path_override.as_deref(),
                     settings.bump_mtime_on_backfill,
                     &cancel,
-                    move |path| dup_set_md5.contains(path),
+                    |_| true,
                     move |done, total, name| {
                         let _ = app_g.emit(
                             "job-progress",
@@ -1554,6 +1597,9 @@ pub async fn run_import_pipeline(
                         );
                     },
                     move |rec| {
+                        if let Err(e) = rec.remember_copy(&db_hook) {
+                            tracing::warn!("Could not record tagged copy: {e}");
+                        }
                         // Persist backfill hashes immediately per file for already-existing duplicates
                         if dup_set.contains(&rec.path) {
                             let _ = db_hook.record_intentional_update(
@@ -1619,6 +1665,8 @@ pub async fn run_import_pipeline(
             && !same_mount
             && import_res.files_failed == 0
             && !cancel.is_cancelled()
+            && scan.volume_uuid.is_some()
+            && scan.volume_uuid == source_volume(&req.source_root)
         {
             match eject_volume(Path::new(&req.source_root)) {
                 Ok(()) => {
@@ -1629,35 +1677,15 @@ pub async fn run_import_pipeline(
             }
         }
 
-        // Stage 3: Google Drive Sync (reuses held overlapping lock or acquires per-profile RAII lock!)
+        // Stage 3: Sync the selected cloud profiles using the locks held since preflight.
         let mut cloud_synced = 0usize;
         if import_res.files_failed == 0 && !cancel.is_cancelled() {
-            if let Some(st) = app.try_state::<AppState>() {
-                for pid in &req.cloud_profile_ids {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    let lock = match held_cloud_locks.remove(pid) {
-                        Some(existing) => {
-                            existing.clear_pending_normal_sync();
-                            existing
-                        }
-                        None => match st.try_lock_cloud(
-                            pid,
-                            Some(app.clone()),
-                            FollowupSpec::from_sync(true, false),
-                        ) {
-                            Some(g) => g,
-                            None => {
-                                notes.push(
-                                    "Google Drive sync for profile already running; queued automatic follow-up pass."
-                                        .to_string(),
-                                );
-                                continue;
-                            }
-                        },
-                    };
-                    if let Ok(Some(profile)) = db.get_cloud_profile(pid) {
+            for profile in cloud_targets {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let Some(lock) = held_cloud_locks.remove(&profile.id) else { continue };
+                lock.clear_pending_normal_sync();
                         let _ = app.emit(
                             "job-progress",
                             JobProgressEvent {
@@ -1744,11 +1772,9 @@ pub async fn run_import_pipeline(
                                 }
                             }
                         }
-                    }
-                    if cancel.is_cancelled() {
-                        lock.suppress_followup_on_cancel();
-                        break;
-                    }
+                if cancel.is_cancelled() {
+                    lock.suppress_followup_on_cancel();
+                    break;
                 }
             }
         } else if import_res.files_failed > 0 && !req.cloud_profile_ids.is_empty() {
@@ -1758,36 +1784,18 @@ pub async fn run_import_pipeline(
             );
         }
 
-        // Stage 4: External Drive Sync (reuses held overlapping lock or acquires per-profile RAII external lock!)
+        // Stage 4: Sync the selected external drives.
         let mut external_synced = 0usize;
         if import_res.files_failed == 0 && !cancel.is_cancelled() {
-            if let Some(st) = app.try_state::<AppState>() {
-                for pid in &req.external_profile_ids {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    let lock = match held_ext_locks.remove(pid) {
-                        Some(existing) => {
-                            existing.clear_pending_normal_sync();
-                            existing
-                        }
-                        None => match st.try_lock_external(
-                            pid,
-                            Some(app.clone()),
-                            FollowupSpec::from_sync(true, false),
-                        ) {
-                            Some(g) => g,
-                            None => {
-                                notes.push(
-                                    "External drive sync already running; queued automatic follow-up pass."
-                                        .to_string(),
-                                );
-                                continue;
-                            }
-                        },
-                    };
-                    if let Ok(Some(profile)) = db.get_external_profile(pid) {
-                        if truongsync_sync::external::resolve_external_target(&profile).is_none() {
+            for profile in drive_targets {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let pid = &profile.id;
+                let Some(lock) = held_ext_locks.remove(pid) else { continue };
+                lock.clear_pending_normal_sync();
+                if truongsync_sync::external::resolve_external_target(&profile).is_none() {
+                    stage_errors += 1;
                             notes.push(format!(
                                 "External drive '{}' not connected; skipped.",
                                 profile.name
@@ -1836,20 +1844,21 @@ pub async fn run_import_pipeline(
                             Ok(e) => {
                                 external_synced += 1;
                                 if e.failed_count == 0 {
-                                    st.deferred_on_connect.lock().remove(pid);
-                                } else {
-                                    stage_errors += e.failed_count;
+                                    if let Some(st) = app.try_state::<AppState>() {
+                                        st.deferred_on_connect.lock().remove(pid);
+                                    }
+                                }
+                                stage_errors += e.failed_count + e.conflicts_count;
+                                let mut suffix = String::new();
+                                if e.failed_count > 0 {
+                                    suffix.push_str(&format!(", {} failed", e.failed_count));
+                                }
+                                if e.conflicts_count > 0 {
+                                    suffix.push_str(&format!(", {} conflict(s) skipped", e.conflicts_count));
                                 }
                                 notes.push(format!(
-                                    "External '{}': ↑{} copied, ↓{} pulled{}.",
-                                    profile.name,
-                                    e.pushed_count,
-                                    e.pulled_count,
-                                    if e.failed_count > 0 {
-                                        format!(", {} failed", e.failed_count)
-                                    } else {
-                                        String::new()
-                                    }
+                                    "External '{}': ↑{} copied, ↓{} pulled{suffix}.",
+                                    profile.name, e.pushed_count, e.pulled_count
                                 ));
                             }
                             Err(e) => {
@@ -1869,15 +1878,12 @@ pub async fn run_import_pipeline(
                                 }
                             }
                         }
-                    }
-                    if cancel.is_cancelled() {
-                        lock.suppress_followup_on_cancel();
-                        break;
-                    }
+                if cancel.is_cancelled() {
+                    lock.suppress_followup_on_cancel();
+                    break;
                 }
             }
         }
-
         if cancel.is_cancelled() {
             for g in held_cloud_locks.values() {
                 g.suppress_followup_on_cancel();
@@ -2052,7 +2058,7 @@ pub async fn run_geotag(
             settings.exiftool_path_override.as_deref(),
             settings.bump_mtime_on_backfill,
             &cancel,
-            move |_| record_backfill_updates,
+            |_| true,
             move |done, total, name| {
                 let _ = app_p.emit(
                     "job-progress",
@@ -2070,6 +2076,9 @@ pub async fn run_geotag(
                 );
             },
             move |rec| {
+                if let Err(e) = rec.remember_copy(&db_hook) {
+                    tracing::warn!("Could not record tagged copy: {e}");
+                }
                 // Persist each `intentional_updates` row immediately after ExifTool updates
                 // the photo on disk so crash/power-loss/cancel never loses backfill hashes.
                 if record_backfill_updates {
@@ -2202,6 +2211,10 @@ pub fn import_rclone_conf(
     state: State<'_, AppState>,
     source_path: String,
 ) -> Result<Vec<String>, String> {
+    let cloud_jobs = state.cloud_locks.lock();
+    if !cloud_jobs.active.is_empty() || state.is_quiescing() {
+        return Err("Wait for cloud operations to finish before importing accounts.".into());
+    }
     import_rclone_config(Path::new(&source_path), &state.paths.rclone_config_path).map_err(map_err)
 }
 
@@ -2221,6 +2234,9 @@ pub async fn connect_google_drive(
     let Some(cancel_reg) = state.try_register_cancel("oauth") else {
         return Err("TruongSync is updating or shutting down.".into());
     };
+    let _config_lock = state
+        .try_lock_cloud(":config", None, None)
+        .ok_or("Finish the current account connection first.")?;
     let settings = state.db.load_settings().map_err(map_err)?;
     let conf = state.paths.rclone_config_path.clone();
     let cancel = cancel_reg.token.clone();
@@ -2628,14 +2644,14 @@ pub async fn sync_external_cmd(
                 }
                 let _ = db.finish_job(
                     &job_id,
-                    if s.failed_count > 0 {
+                    if s.failed_count > 0 || s.conflicts_count > 0 {
                         "partial"
                     } else {
                         "succeeded"
                     },
                     (s.pushed_count + s.pulled_count + s.backfill_replaced_count) as i64,
                     0,
-                    s.failed_count as i64,
+                    (s.failed_count + s.conflicts_count) as i64,
                     s.bytes_transferred as i64,
                     serde_json::to_string(&s).ok().as_deref(),
                     None,

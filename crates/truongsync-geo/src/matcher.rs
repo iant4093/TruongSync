@@ -313,8 +313,15 @@ fn read_photo_exif_time_and_gps(
     };
     let exif: Exif = iter.into();
 
-    let mut has_gps =
-        exif.get(ExifTag::GPSLatitude).is_some() && exif.get(ExifTag::GPSLongitude).is_some();
+    // Indoor Coolpix shots have GPS fields but no fix (empty refs and 0/0 rationals).
+    // A genuine coordinate on the equator or prime meridian still counts.
+    let mut has_gps = exif.gps_info().is_some_and(|gps| {
+        gps.latitude_decimal()
+            .is_some_and(|v| (-90.0..=90.0).contains(&v))
+            && gps
+                .longitude_decimal()
+                .is_some_and(|v| (-180.0..=180.0).contains(&v))
+    });
     if !has_gps && is_cr3 {
         has_gps = cr3_has_gps_box(path);
     }

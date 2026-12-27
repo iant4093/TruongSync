@@ -1,5 +1,5 @@
-name: "TruongSync: Template copies"
-description: "Template copies check, run by the shared CI workflow (ci-prepare)."
+name: "TruongSync: Prepare desktop tests"
+description: "Check template copies and stage the same helpers used by the installers."
 runs:
   using: composite
   steps:
@@ -9,3 +9,11 @@ runs:
       if: runner.os == 'macOS'
       shell: bash
       run: node scripts/template-sync.mjs check --ci
+    - name: Stage bundled sidecars for integration tests and packaging
+      shell: bash
+      run: |
+        node scripts/fetch-sidecars.mjs
+        echo "$GITHUB_WORKSPACE/src-tauri/resources/rclone" >> "$GITHUB_PATH"
+        echo "$GITHUB_WORKSPACE/src-tauri/resources/exiftool" >> "$GITHUB_PATH"
+        src-tauri/resources/rclone/rclone version
+        src-tauri/resources/exiftool/exiftool -ver

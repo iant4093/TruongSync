@@ -1198,12 +1198,19 @@ pub fn convert_coolpix_raw_to_dng_writer<W: Write>(
     let (pixels, max_px) = unpack_pixels_u16(payload, &info)?;
 
     // Read companion JPEG bytes from the first existing candidate (or auto-discovered sibling)
-    let jpg_bytes: Option<Vec<u8>> = companion_jpg_candidates
+    let companion = companion_jpg_candidates
         .iter()
         .find(|p| p.is_file())
         .cloned()
-        .or_else(|| find_companion_jpg(raw_path))
-        .and_then(|p| std::fs::read(p).ok());
+        .or_else(|| companion_jpg_candidates.first().cloned())
+        .or_else(|| find_companion_jpg(raw_path));
+    // A known companion that disappeared or became unreadable must fail the conversion.
+    // Otherwise Move could discard the RAW after writing a DNG without its camera metadata.
+    let jpg_bytes = companion
+        .map(|p| {
+            std::fs::read(&p).with_context(|| format!("Failed to read companion {}", p.display()))
+        })
+        .transpose()?;
 
     let exif_meta = jpg_bytes
         .as_deref()
