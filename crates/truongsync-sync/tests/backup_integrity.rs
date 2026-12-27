@@ -678,6 +678,17 @@ fn no_native_md5_full_check_compares_bytes_and_verifies_same_size_gps_updates() 
     assert_eq!(lib.check(true).up_to_date_count, 3);
     assert_eq!(lib.cloud_sync().conflicts_count, 0);
 
+    // A size-only check after a timestamp change cannot discard a Full Check hash.
+    let saved = || {
+        lib.db.load_manifest_map("cloud", &lib.cloud.id).unwrap()["same.jpg"]
+            .md5_hash
+            .clone()
+    };
+    let verified = saved().unwrap();
+    stamp(&lib.local.join("same.jpg"), 1_800_000_000);
+    assert_eq!(lib.check(false).size_only_count, 3);
+    assert_eq!(saved(), Some(verified));
+
     // No provider checksum. Check the downloaded bytes against the last
     // verified version even after the original is no longer on the PC.
     let changed = lib.dir.path().join("changed.jpg");

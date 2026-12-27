@@ -1553,18 +1553,24 @@ fn verify_cloud_inner(
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
     let record_match =
         |rel: &str, l: &LocalFileMeta, r: &RemoteFileMeta, changes: &mut Vec<ManifestEntry>| {
-            if manifest.get(rel).is_none_or(|m| {
+            let previous = manifest.get(rel);
+            if previous.is_none_or(|m| {
                 m.state != "synced"
                     || m.size_bytes != l.size as i64
                     || m.mtime_unix != l.mtime_unix
                     || (r.md5.is_some() && m.md5_hash != r.md5)
             }) {
+                // On a size-only check, a new mtime must not erase the last
+                // verified checksum. A later restore still needs it.
+                let known = previous
+                    .filter(|m| m.size_bytes == l.size as i64)
+                    .and_then(|m| m.md5_hash.as_ref());
                 changes.push(ManifestEntry {
                     profile_kind: "cloud".into(),
                     profile_id: profile.id.clone(),
                     rel_path: rel.into(),
                     size_bytes: l.size as i64,
-                    md5_hash: r.md5.clone(),
+                    md5_hash: r.md5.as_ref().or(known).cloned(),
                     mtime_unix: l.mtime_unix,
                     state: "synced".into(),
                 });
