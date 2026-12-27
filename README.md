@@ -35,11 +35,12 @@ Plug in an SD card and TruongSync sorts RAW, JPEG and video into your folder lay
 
 ## Features
 
-- **Card import** finds camera cards (`DCIM`, Sony, Panasonic and Canon layouts) and checks space for the selected dates. Move verifies transfers with `BLAKE3` and rechecks the files before removing originals. Coolpix pairs share a filename suffix. A damaged companion JPEG stops conversion and keeps the pair on the card.
+- **Card import** finds camera cards (`DCIM`, Sony, Panasonic and Canon layouts) and checks space for the selected dates. Move requires a destination off the card and outside the source folder. It verifies transfers with `BLAKE3` and rechecks the files before removing originals. Coolpix pairs share a filename suffix. A damaged companion JPEG stops conversion and keeps the pair on the card.
 - **Partial imports** still run selected backups for successfully imported files. Move removes verified originals before backups finish. Choose Copy to keep the originals until you have checked your backups.
 - **Folder layouts:** templates with `{Year}`, `{Date}`, `{Category}`, `{ShootName}`, `{Type}`, `{Camera}` and more, plus one-click presets and one folder per shoot date.
 - **GPS tagging** matches photo times to `.gpx` tracks, shows the matches on a map and writes GPS with `ExifTool`. Run the preview again if a photo changes before saving.
 - **Cloud backup** supports Google Drive, OneDrive, Dropbox and imported `rclone.conf` accounts. Check identifies size-only matches. Full Check reads those files over the network to compare their contents, which can use significant bandwidth.
+- **Restore** keeps the backup's verified sizes and checksums when you change the local folder. A file missing from both locations is flagged for review. If a restored XMP differs from another backup, sync keeps both versions until you resolve the difference.
 - **External drives:** remembered by volume UUID, backed up when plugged in or on a schedule, with safe eject.
 - **Runs in the background:** tray / menu bar mini view, schedules, upload speed limit, no sleep during transfers, optional pause on battery, opens itself when a card is inserted (`launchd` / Windows AutoPlay).
 - **Updates:** signed updates from GitHub Releases, installed in place, optionally while you're away.

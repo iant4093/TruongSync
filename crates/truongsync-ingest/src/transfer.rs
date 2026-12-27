@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
-use truongsync_db::models::{is_mac_metadata_path, normalize_rel_path, AppSettings};
+use truongsync_db::models::{
+    is_mac_metadata_path, normalize_rel_path, relative_normalized, AppSettings,
+};
 use walkdir::WalkDir;
 
 use crate::coolpix_raw::{
@@ -19,7 +21,9 @@ use crate::coolpix_raw::{
     probe_coolpix_raw_file,
 };
 use crate::template::{resolve_destination_dir, resolve_shoot_root_dir, TemplateContext};
-use crate::volumes::{disk_free_bytes, is_filesystem_readonly};
+use crate::volumes::{
+    disk_free_bytes, has_dcim_dir, is_filesystem_readonly, same_physical_disk_or_volume,
+};
 
 static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -770,6 +774,24 @@ pub fn run_preflight_checks(
     run_selected_preflight(scan, dest_root, is_move, None, true)
 }
 
+fn move_stays_on_source(scan: &CardScanResult, dest: &Path) -> bool {
+    let source = Path::new(&scan.source_root);
+    if dest
+        .ancestors()
+        .find(|p| p.exists())
+        .is_some_and(|p| relative_normalized(source, p).is_some())
+    {
+        return true;
+    }
+    // Browsing into DCIM instead of selecting a detected card skips the volume ID.
+    let mount = source.ancestors().find(|p| {
+        p.parent()
+            .is_none_or(|parent| parent == Path::new("/Volumes"))
+    });
+    (scan.volume_uuid.is_some() || mount.is_some_and(has_dcim_dir))
+        && same_physical_disk_or_volume(source, dest)
+}
+
 pub fn run_selected_preflight(
     scan: &CardScanResult,
     dest_root: &Path,
@@ -822,6 +844,8 @@ pub fn run_selected_preflight(
     }
     if !dest_trimmed.is_empty() && !dest_path.is_absolute() {
         blockers.push("Destination library root folder must be an absolute path.".into());
+    } else if is_move && dest_path.is_absolute() && move_stays_on_source(scan, &dest_path) {
+        blockers.push("Move requires a library outside the source folder and off the card.".into());
     } else if !dest_trimmed.is_empty() && is_filesystem_readonly(&dest_path) == Some(true) {
         blockers.push(
             "Destination library drive is mounted read-only (for example, an NTFS drive on macOS). Choose a writable drive."
@@ -2187,6 +2211,35 @@ mod tests {
         assert_eq!(std::fs::read(occupied).unwrap(), b"old");
         assert!(numbered_dest(occupied, 1).exists());
         assert!(!numbered_dest(occupied, 2).exists());
+    }
+
+    #[test]
+    fn move_preflight_keeps_the_library_off_the_card() {
+        let card = tempdir().unwrap();
+        let library = tempdir().unwrap();
+        let dcim = card.path().join("DCIM/100NIKON");
+        std::fs::create_dir_all(&dcim).unwrap();
+        std::fs::write(dcim.join("DSCN0001.RAW"), make_test_coolpix_raw(32, 24, 72)).unwrap();
+        std::fs::write(dcim.join("DSCN0001.JPG"), COMPANION).unwrap();
+        let mut scan = scan_media_source(card.path(), &AppSettings::default()).unwrap();
+        let nested = card.path().join("Photos/Trip");
+        for dest in [card.path(), &nested] {
+            assert!(!run_preflight_checks(&scan, dest, true).blockers.is_empty());
+        }
+        assert!(!nested.exists());
+        // A normal folder import on the same computer is fine.
+        assert!(run_preflight_checks(&scan, library.path(), true)
+            .blockers
+            .is_empty());
+        // A detected card must not be moved to another path on its device.
+        scan.volume_uuid = Some("card".into());
+        assert!(!run_preflight_checks(&scan, library.path(), true)
+            .blockers
+            .is_empty());
+        assert!(run_preflight_checks(&scan, library.path(), false)
+            .blockers
+            .is_empty());
+        assert_eq!(std::fs::read_dir(dcim).unwrap().count(), 2);
     }
 
     #[test]

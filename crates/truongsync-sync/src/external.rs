@@ -302,7 +302,6 @@ fn verify_external_roots_inner(
     cancel: &CancellationToken,
 ) -> Result<ExternalVerifyContext> {
     check_roots(local_root, ext_root)?;
-    let ext_root_exists = ext_root.is_dir();
     let exclude_patterns = db
         .load_settings()
         .map(|s| s.backup_exclude_patterns)
@@ -367,22 +366,7 @@ fn verify_external_roots_inner(
             .push(k.clone());
     }
 
-    crate::match_backup_case(&mut manifest, &ext_lower_groups);
-    // Only prune stale manifest rows when ext_root actually exists (never wipe tombstones on renamed folder!)
-    if ext_root_exists {
-        let stale_manifest: Vec<String> = manifest
-            .keys()
-            .filter(|k| {
-                !local_map.contains_key(*k)
-                    && !ext_map.contains_key(*k)
-                    && !matches_exclude_patterns(k, &exclude_patterns)
-            })
-            .cloned()
-            .collect();
-        if !stale_manifest.is_empty() {
-            let _ = db.prune_manifest_entries("external", &profile.id, &stale_manifest);
-        }
-    }
+    crate::match_backup_case(db, &mut manifest, &ext_lower_groups)?;
 
     let mut keys: Vec<&String> = local_map
         .keys()
@@ -480,12 +464,18 @@ fn verify_external_roots_inner(
     let mut to_pull = Vec::new();
     let mut tombstoned_local = Vec::new();
     let mut backfill_updates = Vec::new();
-    let mut conflicts = Vec::new();
+    let mut manifest_changes = Vec::new();
+    let mut conflicts = crate::missing_backups(
+        &manifest,
+        &local_lower_groups,
+        &ext_lower_groups,
+        &exclude_patterns,
+        &mut manifest_changes,
+    );
     let mut up_to_date_count = 0usize;
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
     let mut restore_hashes = HashMap::new();
-    let mut manifest_changes = Vec::new();
     let mut auto_applied_update_ids: Vec<String> = Vec::new();
     let record_match =
         |rel: &str, l: &FileEntry, hash: String, changes: &mut Vec<ManifestEntry>| {
@@ -611,8 +601,8 @@ fn verify_external_roots_inner(
                         restore_hashes.insert(rel.clone(), hash);
                     }
                 }
-                if let Some(old) = previous.filter(|_| !restore_mode) {
-                    new_tombstones.push(old.rel_path.clone());
+                if previous.is_some() && !restore_mode {
+                    new_tombstones.push(rel.clone());
                     tombstoned_local.push(SyncDiffItem {
                         rel_path: rel.clone(),
                         direction: "tombstone_restore".into(),
@@ -704,6 +694,7 @@ fn verify_external_roots_inner(
                                 && !intentional_by_rel.contains_key(rel)
                                 && lm != em
                                 && crate::can_update_sidecar(
+                                    db,
                                     &l.abs_path,
                                     &lm,
                                     manifest.get(rel),
@@ -1108,15 +1099,17 @@ fn capture_mount_identity(mount_path: &Path, volume_label: &str) -> Result<Optio
 #[allow(clippy::too_many_arguments)]
 fn atomic_copy_preserve_mtime(
     dst_root: &Path,
-    src: &Path,
+    source: &FileEntry,
     dst: &Path,
-    allow_overwrite: bool,
+    restore_db: Option<&DbHandle>,
     expected_src_md5: Option<&str>,
     expected_dst_pre_md5s: Option<&HashSet<String>>,
     skip_parent_setup: bool,
     buf: &mut [u8],
     cancel: &CancellationToken,
 ) -> Result<(u64, i64, String)> {
+    let allow_overwrite = expected_dst_pre_md5s.is_some();
+    let src = &source.abs_path;
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     if !skip_parent_setup {
         crate::cloud::ensure_no_symlink_ancestors(dst_root, dst)?;
@@ -1143,7 +1136,10 @@ fn atomic_copy_preserve_mtime(
     }
 
     let meta = std::fs::metadata(src)?;
-    let expected = meta.len();
+    let expected = source.size;
+    if meta.len() != expected {
+        return Err(anyhow!("Source size changed since scan: {}", src.display()));
+    }
     let mtime = meta.modified().ok();
     let mtime_unix = crate::modified_ns(&meta);
     let seq = EXT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1204,6 +1200,9 @@ fn atomic_copy_preserve_mtime(
                 dst.display()
             ));
         }
+    }
+    if let Some(db) = restore_db {
+        crate::remember_restore(db, dst, &streamed)?;
     }
     commit_part_file(&part, dst, allow_overwrite)?;
     guard.disarm();
@@ -1518,17 +1517,13 @@ where
                     worker_cancel.cancel();
                     return;
                 }
-                let src = ext_map
-                    .get(rel)
-                    .map(|e| e.abs_path.clone())
-                    .unwrap_or_else(|| join_rel_path(ext_root, rel));
                 let dst = join_rel_path(local_root, rel);
                 let skip_parent = ensure_parent_cached(local_root, &dst, &validated_local_parents);
                 match atomic_copy_preserve_mtime(
                     local_root,
-                    &src,
+                    &ext_map[rel],
                     &dst,
-                    false,
+                    Some(db),
                     ctx.restore_hashes.get(rel).map(String::as_str),
                     None,
                     skip_parent,
@@ -1582,17 +1577,13 @@ where
                     worker_cancel.cancel();
                     return;
                 }
-                let src = local_map
-                    .get(rel)
-                    .map(|l| l.abs_path.clone())
-                    .unwrap_or_else(|| join_rel_path(local_root, rel));
                 let dst = join_rel_path(ext_root, rel);
                 let skip_parent = ensure_parent_cached(ext_root, &dst, &validated_ext_parents);
                 match atomic_copy_preserve_mtime(
                     ext_root,
-                    &src,
+                    &local_map[rel],
                     &dst,
-                    false,
+                    None,
                     None,
                     None,
                     skip_parent,
@@ -1646,10 +1637,6 @@ where
                     worker_cancel.cancel();
                     return;
                 }
-                let src = local_map
-                    .get(rel)
-                    .map(|l| l.abs_path.clone())
-                    .unwrap_or_else(|| join_rel_path(local_root, rel));
                 let dst = ext_map
                     .get(rel)
                     .map(|e| e.abs_path.clone())
@@ -1665,9 +1652,9 @@ where
                 // Stream-verify copied bytes == post_md5 AND re-verify dst == pre_set right before commit!
                 match atomic_copy_preserve_mtime(
                     ext_root,
-                    &src,
+                    &local_map[rel],
                     &dst,
-                    true,
+                    None,
                     Some(post_md5.as_str()),
                     Some(pre_set),
                     skip_parent,
@@ -1676,6 +1663,7 @@ where
                 ) {
                     Ok((n, mtime_unix, md5)) => {
                         backfilled.fetch_add(1, Ordering::Relaxed);
+                        crate::finish_sidecar_edit(db, &local_map[rel].abs_path, &md5);
                         record_success(rel, n, mtime_unix, md5);
                         applied_update_ids.lock().extend(ids.iter().cloned());
                         let b = bytes.fetch_add(n, Ordering::Relaxed) + n;

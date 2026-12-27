@@ -3,7 +3,8 @@ pub mod external;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use truongsync_db::models::ManifestEntry;
+use truongsync_db::models::{matches_exclude_patterns, normalize_rel_path, ManifestEntry};
+use truongsync_db::DbHandle;
 
 /// Resolves symlinks on the longest existing ancestor and re-appends any non-existent tail
 /// components so overlap checks catch not-yet-created subdirectories beneath symlinked roots.
@@ -54,8 +55,8 @@ fn modified_ns(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn is_sidecar(rel: &str) -> bool {
-    Path::new(rel)
+fn is_sidecar(path: impl AsRef<Path>) -> bool {
+    path.as_ref()
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
 }
@@ -94,12 +95,13 @@ fn remember_conflict(
     });
 }
 
-// Resolve case-only backup renames before pruning. Keep the original row's
-// spelling until a successful sync records the new path.
+// Rename the saved key in place so reverting the case can't revive a stale
+// checksum. Keep the old spelling in memory to trigger a recheck this scan.
 fn match_backup_case(
+    db: &DbHandle,
     manifest: &mut HashMap<String, ManifestEntry>,
     groups: &HashMap<String, Vec<String>>,
-) {
+) -> anyhow::Result<()> {
     let mut renames = Vec::new();
     for old in manifest.keys() {
         if let Some([name]) = groups.get(&old.to_lowercase()).map(Vec::as_slice) {
@@ -110,9 +112,46 @@ fn match_backup_case(
     }
     for (old, name) in renames {
         if let Some(entry) = manifest.remove(&old) {
+            db.rename_manifest_path(&entry, name)?;
             manifest.insert(name.clone(), entry);
         }
     }
+    Ok(())
+}
+
+// A file missing on both sides could return on a later scan. Keep its
+// checksum and deletion history, and don't call the backup up to date.
+fn missing_backups(
+    manifest: &HashMap<String, ManifestEntry>,
+    local: &HashMap<String, Vec<String>>,
+    backup: &HashMap<String, Vec<String>>,
+    excluded: &[String],
+    changes: &mut Vec<ManifestEntry>,
+) -> Vec<cloud::SyncDiffItem> {
+    let mut missing = Vec::new();
+    for (rel, previous) in manifest {
+        let key = rel.to_lowercase();
+        if !local.contains_key(&key)
+            && !backup.contains_key(&key)
+            && !matches_exclude_patterns(rel, excluded)
+        {
+            // Force a checksum check if the file reappears at the same size.
+            if previous.state != "conflict" {
+                changes.push(ManifestEntry {
+                    state: "conflict".into(),
+                    ..previous.clone()
+                });
+            }
+            missing.push(cloud::SyncDiffItem {
+                rel_path: rel.clone(),
+                direction: "conflict".into(),
+                local_bytes: None,
+                remote_bytes: None,
+                note: Some("Missing from both the library and backup. Check the backup folder or recover this file from another copy.".into()),
+            });
+        }
+    }
+    missing
 }
 
 // A locally deleted file can still have a verified baseline. Never replace
@@ -149,6 +188,27 @@ fn check_backup_only(
     })
 }
 
+// Remember the exact bytes being restored, across profiles and restarts.
+// A later local edit has a different hash and can sync normally.
+fn sidecar_key(path: &Path) -> String {
+    normalize_rel_path(&canonical_or_norm(path).to_string_lossy()).to_lowercase()
+}
+
+fn remember_restore(db: &DbHandle, dest: &Path, hash: &str) -> anyhow::Result<()> {
+    if is_sidecar(dest) {
+        anyhow::ensure!(!dest.try_exists()?, "An XMP appeared during restore");
+        db.remember_restored_sidecar(&sidecar_key(dest), hash)?;
+    }
+    Ok(())
+}
+
+// Once a different edit has synced, choosing the old rating again is legitimate.
+fn finish_sidecar_edit(db: &DbHandle, local: &Path, hash: &str) {
+    if is_sidecar(local) {
+        let _ = db.clear_previous_restore(&sidecar_key(local), hash);
+    }
+}
+
 // Validate the same bytes the transfer will require. Editors can leave a
 // nonempty, unfinished packet on disk while saving.
 fn complete_xmp(path: &Path, expected: &str) -> bool {
@@ -158,11 +218,15 @@ fn complete_xmp(path: &Path, expected: &str) -> bool {
     let Ok(data) = std::fs::read_to_string(path) else {
         return false;
     };
-    if hex::encode(md5::Md5::digest(data.as_bytes())) != expected || data.contains('\0') {
+    let xml_char = |c: char| {
+        matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}')
+    };
+    if hex::encode(md5::Md5::digest(data.as_bytes())) != expected || !data.chars().all(xml_char) {
         return false;
     }
     let mut reader = quick_xml::Reader::from_str(&data);
     reader.config_mut().expand_empty_elements = true;
+    reader.config_mut().check_comments = true;
     let mut depth = 0;
     let mut rdf = false;
     loop {
@@ -172,7 +236,14 @@ fn complete_xmp(path: &Path, expected: &str) -> bool {
                 if depth == 0 && (rdf || !matches!(name.as_ref(), "xmpmeta" | "xapmeta" | "RDF")) {
                     return false;
                 }
-                if tag.attributes().any(|a| a.is_err()) {
+                // The tokenizer alone accepts broken references in quoted values.
+                if !tag.attributes().all(|a| {
+                    a.is_ok_and(|a| {
+                        !a.value.contains('<')
+                            && a.normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                .is_ok_and(|v| v.chars().all(xml_char))
+                    })
+                }) {
                     return false;
                 }
                 rdf |= name.as_ref() == "RDF";
@@ -181,6 +252,15 @@ fn complete_xmp(path: &Path, expected: &str) -> bool {
             Ok(Event::End(_)) => depth -= 1,
             Ok(Event::Eof) => return depth == 0 && rdf,
             Ok(Event::Text(t)) if depth == 0 && !t.as_ref().trim().is_empty() => return false,
+            Ok(Event::GeneralRef(r)) => {
+                if depth == 0
+                    || (quick_xml::escape::resolve_xml_entity(&r).is_none()
+                        && !matches!(r.resolve_char_ref(), Ok(Some(c)) if xml_char(c)))
+                {
+                    return false;
+                }
+            }
+            Ok(Event::CData(_)) if depth == 0 => return false,
             Err(_) => return false,
             _ => {}
         }
@@ -188,21 +268,25 @@ fn complete_xmp(path: &Path, expected: &str) -> bool {
 }
 
 fn can_update_sidecar(
+    db: &DbHandle,
     local: &Path,
     local_md5: &str,
     previous: Option<&ManifestEntry>,
     backup_size: u64,
     backup_md5: &str,
 ) -> bool {
-    local
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
+    is_sidecar(local)
         && previous.is_some_and(|m| {
             matches!(m.state.as_str(), "synced" | "conflict")
+                && m.mtime_unix != 0
                 && m.size_bytes == backup_size as i64
                 && m.md5_hash
                     .as_deref()
                     .is_some_and(|hash| hash.eq_ignore_ascii_case(backup_md5))
         })
+        && matches!(
+            db.is_restored_sidecar(&sidecar_key(local), local_md5),
+            Ok(false)
+        )
         && complete_xmp(local, local_md5)
 }
