@@ -29,6 +29,21 @@ fn volume_key(v: &DetectedVolume) -> (String, String) {
     (v.mount_path.clone(), v.volume_uuid.clone())
 }
 
+fn remember_on_connect(
+    pending: &mut HashSet<String>,
+    id: &str,
+    battery_blocked: bool,
+    do_sync: bool,
+) {
+    // Only syncs have an automatic follow-up when an import holds the profile lock.
+    // Retain a check until it completes, is cancelled, or the drive leaves.
+    if battery_blocked || !do_sync {
+        pending.insert(id.to_owned());
+    } else {
+        pending.remove(id);
+    }
+}
+
 fn external_profile_matches_volume(
     p: &truongsync_db::models::ExternalProfile,
     vol: &DetectedVolume,
@@ -150,17 +165,18 @@ pub fn start_volume_watcher(app: AppHandle) {
                             {
                                 continue;
                             }
-                            if battery_blocked {
-                                if let Some(st) = app.try_state::<AppState>() {
-                                    st.deferred_on_connect.lock().insert(profile.id.clone());
-                                }
-                            } else {
-                                if let Some(st) = app.try_state::<AppState>() {
-                                    st.deferred_on_connect.lock().remove(&profile.id);
-                                }
+                            let do_sync = profile.schedule_action == "sync";
+                            if let Some(st) = app.try_state::<AppState>() {
+                                remember_on_connect(
+                                    &mut st.deferred_on_connect.lock(),
+                                    &profile.id,
+                                    battery_blocked,
+                                    do_sync,
+                                );
+                            }
+                            if !battery_blocked {
                                 let app_clone = app.clone();
                                 let pid = profile.id.clone();
-                                let do_sync = profile.schedule_action == "sync";
                                 tauri::async_runtime::spawn(async move {
                                     let _ = run_locked_external_sync_background(
                                         &app_clone, &pid, do_sync, false,
@@ -217,9 +233,15 @@ pub async fn trigger_all_enabled_cloud_syncs(app: AppHandle) {
 /// respects battery policy, and only marks daily/startup complete after success (with a 15-min
 /// cooldown on failures so transient offline errors retry cleanly).
 pub fn start_background_scheduler(app: AppHandle) {
+    // Take the snapshot before the initial delay. Saving a profile isn't an app launch.
+    let profiles = app
+        .state::<AppState>()
+        .db
+        .list_cloud_profiles()
+        .unwrap_or_default();
+    let startup_pending = Arc::new(Mutex::new(startup_ids(profiles)));
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        let startup_done: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let last_daily_key: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let last_failure: Arc<Mutex<HashMap<String, (Instant, u32)>>> =
@@ -276,7 +298,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                         );
                         let daily_mem = last_daily_key.lock().get(&key).cloned();
                         let due = match p.schedule_mode.as_str() {
-                            "startup" => !startup_done.lock().contains(&key),
+                            "startup" => startup_pending.lock().contains(&p.id),
                             "interval" => {
                                 let hours: i64 =
                                     p.schedule_value.trim().parse().unwrap_or(6).max(1);
@@ -296,7 +318,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                             let pid = p.id.clone();
                             let do_sync = p.schedule_action == "sync";
                             let mode = p.schedule_mode.clone();
-                            let s_done = Arc::clone(&startup_done);
+                            let pending = Arc::clone(&startup_pending);
                             let d_done = Arc::clone(&last_daily_key);
                             let fail_map = Arc::clone(&last_failure);
                             let today_c = today_str.clone();
@@ -307,7 +329,7 @@ pub fn start_background_scheduler(app: AppHandle) {
                                 if ok {
                                     fail_map.lock().remove(&key);
                                     if mode == "startup" {
-                                        s_done.lock().insert(key);
+                                        pending.lock().remove(&pid);
                                     } else if mode == "daily" {
                                         d_done.lock().insert(key, today_c);
                                     }
@@ -515,9 +537,63 @@ fn is_daily_due(
     true
 }
 
+fn startup_ids(profiles: Vec<truongsync_db::models::CloudProfile>) -> HashSet<String> {
+    profiles
+        .into_iter()
+        .filter(|p| p.enabled && p.schedule_mode == "startup")
+        .map(|p| p.id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_connect_checks_survive_a_busy_profile_without_queuing_a_sync() {
+        let mut pending = HashSet::new();
+        remember_on_connect(&mut pending, "check", false, false);
+        remember_on_connect(&mut pending, "sync", false, true);
+        remember_on_connect(&mut pending, "battery", true, true);
+        assert_eq!(
+            pending,
+            HashSet::from(["check".to_string(), "battery".to_string()])
+        );
+        assert!(crate::commands::FollowupSpec::from_sync(false, false).is_none());
+    }
+
+    #[test]
+    fn startup_includes_only_profiles_enabled_at_launch() {
+        let profile = |id: &str, enabled, mode: &str| truongsync_db::models::CloudProfile {
+            id: id.into(),
+            enabled,
+            schedule_mode: mode.into(),
+            name: "Library".into(),
+            local_root: "Photos".into(),
+            remote_name: "backup".into(),
+            remote_path: "photos".into(),
+            direction: "push_only".into(),
+            schedule_value: "".into(),
+            schedule_action: "sync".into(),
+            last_sync_at: None,
+            last_verify_at: None,
+            last_status: "never".into(),
+            last_error: None,
+            pending_upload_count: 0,
+            pending_download_count: 0,
+            pending_bytes: 0,
+            stale_after_days: 7,
+        };
+        let mut profiles = vec![
+            profile("launch", true, "startup"),
+            profile("off", false, "startup"),
+            profile("manual", true, "manual"),
+        ];
+        let pending = startup_ids(profiles.clone());
+        profiles.push(profile("new", true, "startup"));
+        assert_eq!(pending, HashSet::from(["launch".to_string()]));
+        assert!(startup_ids(profiles).contains("new"));
+    }
 
     #[test]
     fn repeated_scheduled_failures_back_off_to_six_hours() {

@@ -26,7 +26,7 @@ import type {
 } from '../../types/api';
 import { Dropdown } from '../Dropdown';
 import { QuickSetupCard } from '../QuickSetupCard';
-import { EjectIcon } from '../syncUi';
+import { backupVolume, EjectIcon } from '../syncUi';
 import { Badge, EmptyState, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
 
 function todayIso(): string {
@@ -205,17 +205,32 @@ export const ImportView: React.FC = () => {
     .filter(
       (p) =>
         coversDestination(p.local_root, destRoot) &&
-        (cloudChoice?.includes(p.id) ?? (preset?.auto_cloud_sync && p.enabled)),
+        (cloudChoice?.includes(p.id) ??
+          (preset?.auto_cloud_sync &&
+            p.enabled &&
+            p.schedule_mode !== 'manual' &&
+            p.schedule_action === 'sync')),
     )
     .map((p) => p.id);
   const selectedExternalIds = externalProfiles
     .filter(
       (p) =>
         coversDestination(p.local_root, destRoot) &&
-        (externalChoice?.includes(p.id) ?? (preset?.auto_external_sync && p.enabled)),
+        (externalChoice?.includes(p.id) ??
+          (preset?.auto_external_sync &&
+            p.enabled &&
+            p.schedule_mode !== 'manual' &&
+            p.schedule_action === 'sync')),
     )
     .map((p) => p.id);
 
+  const driveWarnings = externalProfiles
+    .filter((p) => selectedExternalIds.includes(p.id))
+    .flatMap((p) => {
+      const drive = backupVolume(p, volumes);
+      return drive?.writable ? [] : [`${p.name} is ${drive ? 'read-only' : 'disconnected'}.`];
+    });
+  const blockedMove = transferMode === 'move' && driveWarnings.length > 0;
   const [running, setRunning] = useState(false);
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
   const [lastSummary, setLastSummary] = useState<PipelineSummary | null>(null);
@@ -635,7 +650,7 @@ export const ImportView: React.FC = () => {
   };
 
   const handleRunPipeline = async () => {
-    if (!scan) return;
+    if (!scan || running || blockedMove) return;
     if (!destRoot.trim()) {
       notifyError('Choose a destination folder root first.');
       return;
@@ -704,7 +719,7 @@ export const ImportView: React.FC = () => {
         );
       } else {
         notifyError(
-          `Imported ${summary.import.files_moved} files, but ${stageErrs} post-import stage error(s) occurred. Review notes below.`,
+          `Imported ${summary.import.files_moved} files. ${stageErrs} post-import issue(s) need attention. See Activity for details.`,
         );
       }
       await refreshVolumes();
@@ -777,7 +792,7 @@ export const ImportView: React.FC = () => {
       />
 
       {/* First-Run Quick Setup */}
-      <QuickSetupCard onRootPicked={(dir) => setDestRoot(dir)} />
+      {!running && <QuickSetupCard onRootPicked={(dir) => setDestRoot(dir)} />}
 
       {/* Detected Cards / Drives */}
       <SectionTitle>Cards &amp; Drives</SectionTitle>
@@ -953,7 +968,7 @@ export const ImportView: React.FC = () => {
 
           {/* Destination & Naming */}
           <SectionTitle>Where to Save</SectionTitle>
-          <div className="card">
+          <fieldset className="card" disabled={running} inert={running}>
             <div className="card-body stack-md">
               <div className="grid-2">
                 <div className="settings-field" style={{ marginBottom: 0 }}>
@@ -1164,11 +1179,11 @@ export const ImportView: React.FC = () => {
                 ))}
               </div>
             </div>
-          </div>
+          </fieldset>
 
           {/* Pipeline Options */}
           <SectionTitle>Options</SectionTitle>
-          <div className="card">
+          <fieldset className="card" disabled={running} inert={running}>
             <div className="card-body stack-md">
               <div className="row-between">
                 <div style={{ fontWeight: 500 }}>Move or Copy</div>
@@ -1280,6 +1295,14 @@ export const ImportView: React.FC = () => {
                 </div>
               )}
 
+              {(cloudProfiles.length > 0 || externalProfiles.length > 0) && (
+                <div className="muted">
+                  Each selected profile syncs its entire folder, including earlier imports.
+                  {transferMode === 'move' &&
+                    (selectedCloudIds.length > 0 || selectedExternalIds.length > 0) &&
+                    ' Move removes verified originals before backups finish. Choose Copy to keep them.'}
+                </div>
+              )}
               {cloudProfiles.length > 0 && (
                 <div>
                   <div style={{ fontWeight: 500, marginBottom: 6 }}>Back up to cloud</div>
@@ -1289,6 +1312,7 @@ export const ImportView: React.FC = () => {
                       return (
                         <button
                           key={cp.id}
+                          aria-pressed={on}
                           type="button"
                           className={`chip-button ${on ? 'is-selected' : ''}`}
                           disabled={!coversDestination(cp.local_root, destRoot)}
@@ -1306,6 +1330,7 @@ export const ImportView: React.FC = () => {
                           }
                         >
                           {cp.name}
+                          {cp.remote_name && ` (${cp.remote_name}:${cp.remote_path})`}
                         </button>
                       );
                     })}
@@ -1322,6 +1347,7 @@ export const ImportView: React.FC = () => {
                       return (
                         <button
                           key={ep.id}
+                          aria-pressed={on}
                           type="button"
                           className={`chip-button ${on ? 'is-selected' : ''}`}
                           disabled={!coversDestination(ep.local_root, destRoot)}
@@ -1346,13 +1372,24 @@ export const ImportView: React.FC = () => {
                 </div>
               )}
 
+              {!running && driveWarnings.length > 0 && (
+                <div
+                  role="alert"
+                  className={`preflight-strip ${blockedMove ? 'has-blockers' : 'has-warnings'}`}
+                >
+                  {driveWarnings.join(' ')}{' '}
+                  {blockedMove
+                    ? 'Connect a writable drive, deselect this backup, or choose Copy.'
+                    : 'Copy can continue, but this backup may be skipped.'}
+                </div>
+              )}
               <ToggleRow
                 label="Eject card when done"
                 checked={ejectAfter}
                 onChange={setEjectAfter}
               />
             </div>
-          </div>
+          </fieldset>
 
           {/* Live Progress Bar */}
           {running &&
@@ -1433,7 +1470,7 @@ export const ImportView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
-              disabled={running || totalCount === 0 || hasBlockers}
+              disabled={running || totalCount === 0 || hasBlockers || blockedMove}
               onClick={() => void handleRunPipeline()}
             >
               <HardDriveDownload size={14} />

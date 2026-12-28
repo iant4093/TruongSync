@@ -457,7 +457,7 @@ export const SettingsView: React.FC = () => {
               />
             </div>
             <div className="settings-field">
-              <span>Backup Reminder (Days)</span>
+              <span>Default reminder for new backups (days)</span>
               <input
                 type="number"
                 className="text-input"

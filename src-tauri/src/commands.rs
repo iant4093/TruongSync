@@ -439,6 +439,9 @@ impl AppState {
     }
 
     pub fn cancel_by_id(&self, job_id: &str) -> bool {
+        if job_id == "card-scan" || job_id.starts_with("verify-cloud:") {
+            return self.cancel_by_prefix(&format!("{job_id}#"));
+        }
         let guard = self.active_cancels.lock();
         if let Some(tok) = guard.get(job_id) {
             tok.cancel();
@@ -523,6 +526,37 @@ impl AppState {
             suppress_followup: Arc::new(AtomicBool::new(false)),
         })
     }
+}
+
+fn log_failures(db: &DbHandle, id: &str, stage: &str, failures: &[(String, String)]) {
+    for (path, message) in failures {
+        let _ = db.add_job_item(id, stage, path, None, "failed", 0, Some(message));
+    }
+}
+
+fn log_conflicts(db: &DbHandle, id: &str, stage: &str, profile: &str, count: usize) {
+    if count > 0 {
+        let msg =
+            format!("{count} conflict(s) skipped. Run Check on this profile to review the files.");
+        let _ = db.add_job_item(id, stage, profile, None, "review", 0, Some(&msg));
+    }
+}
+
+fn log_cloud_issues(db: &DbHandle, id: &str, profile: &str, result: &CloudSyncResult) {
+    let status = if result.failed_count > 0 {
+        "failed"
+    } else {
+        "review"
+    };
+    for note in &result.notes {
+        let _ = db.add_job_item(id, "cloud", profile, None, status, 0, Some(note));
+    }
+    log_conflicts(db, id, "cloud", profile, result.conflicts_count);
+}
+
+fn log_external_issues(db: &DbHandle, id: &str, profile: &str, result: &ExternalSyncResult) {
+    log_failures(db, id, "external", &result.failures);
+    log_conflicts(db, id, "external", profile, result.conflicts_count);
 }
 
 /// Shared background Cloud sync/verify runner used by scheduler, tray, and follow-up queue.
@@ -618,9 +652,11 @@ async fn run_locked_cloud_sync_background_inner(
             let succeeded = match res {
                 Ok(s) => {
                     if let Some(ref jid) = job_id {
+                        log_cloud_issues(&db, jid, &profile.name, &s);
                         let _ = db.finish_job(
                             jid,
-                            if s.failed_count > 0 || s.conflicts_count > 0 {
+                            if s.failed_count > 0 || s.conflicts_count > 0 || s.unverified_count > 0
+                            {
                                 "partial"
                             } else {
                                 "succeeded"
@@ -684,9 +720,6 @@ async fn run_locked_cloud_sync_background_inner(
     .unwrap_or(false);
 
     let cancelled = cancel_reg.token.is_cancelled();
-    if (!restore_mode && ok) || cancelled {
-        state.deferred_on_connect.lock().remove(profile_id);
-    }
     if cancelled {
         lock_guard.suppress_followup_on_cancel();
     }
@@ -797,6 +830,7 @@ async fn run_locked_external_sync_background_inner(
             let succeeded = match res {
                 Ok(s) => {
                     if let Some(ref jid) = job_id {
+                        log_external_issues(&db, jid, &profile.name, &s);
                         let _ = db.finish_job(
                             jid,
                             if s.failed_count > 0 || s.conflicts_count > 0 {
@@ -997,7 +1031,7 @@ fn lock_overlapping_profiles(
         if !p.local_root.trim().is_empty() && targets.iter().any(|t| paths_overlap(p_root, t)) {
             let Some(g) = state.try_lock_cloud(&p.id, Some(app.clone()), None) else {
                 return Err(format!(
-                    "Cannot {action_label} while Google Drive profile '{}' is actively syncing or verifying this folder.",
+                    "Cannot {action_label} while cloud profile '{}' is actively syncing or verifying this folder.",
                     p.name
                 ));
             };
@@ -1347,9 +1381,6 @@ pub fn cancel_active_job(state: State<'_, AppState>, job_id: Option<String>) -> 
     // When a specific `job_id` is targeted, ONLY cancel that exact job (never fall through to
     // `cancel_all_active()`, which could abort unrelated concurrent jobs if `job_id` just finished).
     if let Some(id) = job_id.filter(|s| !s.trim().is_empty()) {
-        if id == "card-scan" {
-            return state.cancel_by_prefix("card-scan#");
-        }
         return state.cancel_by_id(&id);
     }
     state.cancel_all_active()
@@ -1358,6 +1389,15 @@ pub fn cancel_active_job(state: State<'_, AppState>, job_id: Option<String>) -> 
 #[tauri::command]
 pub fn cancel_oauth(state: State<'_, AppState>) -> bool {
     state.cancel_by_prefix("oauth#")
+}
+
+fn require_move_backup(name: &str, writable: Option<bool>) -> anyhow::Result<()> {
+    let issue = match writable {
+        Some(true) => return Ok(()),
+        Some(false) => "read-only",
+        None => "disconnected",
+    };
+    anyhow::bail!("Backup drive '{name}' is {issue}. Connect a writable drive, deselect this backup, or choose Copy before moving files.");
 }
 
 #[tauri::command]
@@ -1417,6 +1457,10 @@ pub async fn run_import_pipeline(
         for id in &req.external_profile_ids {
             let p = db.get_external_profile(id)?.ok_or_else(|| anyhow::anyhow!("The selected drive profile no longer exists."))?;
             check_profile(&p.name, &p.local_root, held_ext_locks.contains_key(id))?;
+            if req.is_move {
+                let target = truongsync_sync::external::resolve_external_target(&p);
+                require_move_backup(&p.name, target.map(|(vol, _)| vol.writable))?;
+            }
             drive_targets.push(p);
         }
         let dates = req.assignments.iter().all(|a| !a.dates.is_empty())
@@ -1516,9 +1560,7 @@ pub async fn run_import_pipeline(
             }
         };
 
-        for (src, msg) in &import_res.failures {
-            let _ = db.add_job_item(&job_id, "import", src, None, "failed", 0, Some(msg));
-        }
+        log_failures(&db, &job_id, "import", &import_res.failures);
 
         // Notify the UI immediately once SD card transfer finishes if post-import stages will run,
         // so the user knows the SD card transfer is complete before Cloud/External sync starts.
@@ -1552,6 +1594,9 @@ pub async fn run_import_pipeline(
         }
 
         let mut notes = Vec::new();
+        if plan.iter().any(|item| item.convert_coolpix_to_dng && item.companion_source_path.is_none()) {
+            notes.push("COOLPIX RAWs without a companion JPEG were kept at the source. Their DNGs use estimated white balance and lack capture time for GPS.".into());
+        }
         let mut stage_errors = 0usize;
         let mut geotag_res: Option<GeotagExecutionResult> = None;
 
@@ -1618,6 +1663,7 @@ pub async fn run_import_pipeline(
                 )
             }) {
                 Ok(g) => {
+                    log_failures(&db, &job_id, "geotag", &g.failures);
                     if g.failed_count > 0 {
                         stage_errors += g.failed_count;
                     }
@@ -1629,6 +1675,7 @@ pub async fn run_import_pipeline(
                 }
                 Err(e) => {
                     stage_errors += 1;
+                    let _ = db.add_job_item(&job_id, "geotag", &req.dest_root, None, "failed", 0, Some(&e.to_string()));
                     notes.push(format!("Geotag stage failed: {e}"));
                 }
             }
@@ -1706,7 +1753,7 @@ pub async fn run_import_pipeline(
                                 job_id: job_id.clone(),
                                 job_kind: "pipeline".into(),
                                 stage: "cloud".into(),
-                                message: format!("Syncing Google Drive '{}'…", profile.name),
+                                message: format!("Syncing cloud profile '{}'…", profile.name),
                                 files_done: 0,
                                 files_total: 0,
                                 bytes_done: 0,
@@ -1742,10 +1789,12 @@ pub async fn run_import_pipeline(
                         ) {
                             Ok(c) => {
                                 cloud_synced += 1;
-                                if c.failed_count > 0 || c.conflicts_count > 0 {
-                                    stage_errors += c.failed_count + c.conflicts_count;
-                                }
+                        log_cloud_issues(&db, &job_id, &profile.name, &c);
+                        stage_errors += c.failed_count + c.conflicts_count + usize::from(c.unverified_count > 0);
                                 let mut suffix = String::new();
+                        if c.unverified_count > 0 {
+                            suffix.push_str(&format!(", {} unverified. Run Full Check", c.unverified_count));
+                        }
                                 if c.failed_count > 0 {
                                     suffix.push_str(&format!(", {} failed", c.failed_count));
                                 }
@@ -1757,12 +1806,12 @@ pub async fn run_import_pipeline(
                                 }
                                 if c.skipped_duplicates > 0 {
                                     suffix.push_str(&format!(
-                                        ", {} duplicate(s) already on Drive skipped",
+                                        ", {} duplicate(s) already backed up",
                                         c.skipped_duplicates
                                     ));
                                 }
                                 notes.push(format!(
-                                    "Google Drive '{}': ↑{} uploaded, ↓{} downloaded{suffix}.",
+                                    "Cloud '{}': ↑{} uploaded, ↓{} downloaded{suffix}.",
                                     profile.name, c.uploaded_count, c.downloaded_count
                                 ));
                             }
@@ -1779,10 +1828,8 @@ pub async fn run_import_pipeline(
                                         profile.pending_bytes,
                                     );
                                     stage_errors += 1;
-                                    notes.push(format!(
-                                        "Google Drive '{}' error: {e}",
-                                        profile.name
-                                    ));
+                            let _ = db.add_job_item(&job_id, "cloud", &profile.name, None, "failed", 0, Some(&e.to_string()));
+                            notes.push(format!("Cloud '{}' error: {e}", profile.name));
                                 }
                             }
                         }
@@ -1805,10 +1852,11 @@ pub async fn run_import_pipeline(
                 lock.clear_pending_normal_sync();
                 if truongsync_sync::external::resolve_external_target(&profile).is_none() {
                     stage_errors += 1;
-                            notes.push(format!(
-                                "External drive '{}' not connected; skipped.",
-                                profile.name
-                            ));
+                    let msg = "Drive disconnected. Backup skipped.";
+                    let _ = db.update_external_freshness(pid, false, false, "failed", Some(msg),
+                        profile.pending_push_count, profile.pending_pull_count, profile.pending_bytes);
+                    let _ = db.add_job_item(&job_id, "external", &profile.name, None, "failed", 0, Some(msg));
+                    notes.push(format!("External '{}': {msg}", profile.name));
                             continue;
                         }
                         let _ = app.emit(
@@ -1852,6 +1900,7 @@ pub async fn run_import_pipeline(
                         ) {
                             Ok(e) => {
                                 external_synced += 1;
+                        log_external_issues(&db, &job_id, &profile.name, &e);
                                 if e.failed_count == 0 {
                                     if let Some(st) = app.try_state::<AppState>() {
                                         st.deferred_on_connect.lock().remove(pid);
@@ -1883,7 +1932,8 @@ pub async fn run_import_pipeline(
                                         profile.pending_bytes,
                                     );
                                     stage_errors += 1;
-                                    notes.push(format!("External '{}' error: {e}", profile.name));
+                            let _ = db.add_job_item(&job_id, "external", &profile.name, None, "failed", 0, Some(&e.to_string()));
+                            notes.push(format!("External '{}' error: {e}", profile.name));
                                 }
                             }
                         }
@@ -2103,9 +2153,7 @@ pub async fn run_geotag(
             }
         };
 
-        for (p, msg) in &res.failures {
-            let _ = db.add_job_item(&job_id, "geotag", p, None, "failed", 0, Some(msg));
-        }
+        log_failures(&db, &job_id, "geotag", &res.failures);
         let status = if res.cancelled || cancel.is_cancelled() {
             "cancelled"
         } else if res.failed_count > 0 {
@@ -2162,8 +2210,7 @@ pub fn save_cloud_profile(
     let edit_lock = if !profile.id.trim().is_empty() {
         let Some(g) = state.try_lock_cloud(&profile.id, Some(app), None) else {
             return Err(
-                "Cannot edit a Google Drive profile while it is actively syncing or verifying."
-                    .into(),
+                "Cannot edit a cloud profile while it is actively syncing or verifying.".into(),
             );
         };
         Some(g)
@@ -2203,8 +2250,7 @@ pub fn save_cloud_profile(
 pub fn delete_cloud_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let Some(_del_lock) = state.try_lock_cloud(&id, None, None) else {
         return Err(
-            "Cannot delete a Google Drive profile while it is actively syncing or verifying."
-                .into(),
+            "Cannot delete a cloud profile while it is actively syncing or verifying.".into(),
         );
     };
     state.db.delete_cloud_profile(&id).map_err(map_err)
@@ -2274,7 +2320,7 @@ pub async fn verify_cloud_cmd(
     // Acquire lock WITH app handle so any sync queued during Verify runs automatically on drop,
     // UNLESS the user cancels (or app exits/updates).
     let Some(lock_guard) = state.try_lock_cloud(&profile_id, Some(app.clone()), None) else {
-        return Err("A Google Drive sync or verify is already running for this profile.".into());
+        return Err("A cloud sync or verify is already running for this profile.".into());
     };
     let settings = state.db.load_settings().map_err(map_err)?;
     let profile = state
@@ -2284,7 +2330,7 @@ pub async fn verify_cloud_cmd(
         .ok_or_else(|| "Cloud profile not found".to_string())?;
     if state.overlaps_active_write_root(Path::new(profile.local_root.trim())) {
         return Err(
-            "Cannot verify this Google Drive profile while an active Import or Geotag job is modifying its folder."
+            "Cannot verify this cloud profile while an active Import or Geotag job is modifying its folder."
                 .into(),
         );
     }
@@ -2331,7 +2377,7 @@ pub async fn sync_cloud_cmd(
         FollowupSpec::from_sync(true, restore_mode),
     ) else {
         return Err(
-            "A Google Drive sync is already running for this profile. A follow-up pass has been queued."
+            "A cloud sync is already running for this profile. A follow-up pass has been queued."
                 .into(),
         );
     };
@@ -2344,7 +2390,7 @@ pub async fn sync_cloud_cmd(
         .ok_or_else(|| "Cloud profile not found".to_string())?;
     if state.overlaps_active_write_root(Path::new(profile.local_root.trim())) {
         return Err(
-            "Cannot sync this Google Drive profile while an active Import or Geotag job is modifying its folder."
+            "Cannot sync this cloud profile while an active Import or Geotag job is modifying its folder."
                 .into(),
         );
     }
@@ -2362,7 +2408,7 @@ pub async fn sync_cloud_cmd(
         let title = if restore_mode {
             format!("Restore from Drive: {}", profile.name)
         } else {
-            format!("Google Drive Sync: {}", profile.name)
+            format!("Cloud Sync: {}", profile.name)
         };
         let job_id = db.create_job(kind, &title, 0, 0)?;
         let _exact_cancel = app
@@ -2397,9 +2443,10 @@ pub async fn sync_cloud_cmd(
         );
         match out {
             Ok(s) => {
+                log_cloud_issues(&db, &job_id, &profile.name, &s);
                 let _ = db.finish_job(
                     &job_id,
-                    if s.failed_count > 0 || s.conflicts_count > 0 {
+                    if s.failed_count > 0 || s.conflicts_count > 0 || s.unverified_count > 0 {
                         "partial"
                     } else {
                         "succeeded"
@@ -2647,9 +2694,7 @@ pub async fn sync_external_cmd(
         );
         match out {
             Ok(s) => {
-                for (rel, msg) in &s.failures {
-                    let _ = db.add_job_item(&job_id, "external", rel, None, "failed", 0, Some(msg));
-                }
+                log_external_issues(&db, &job_id, &profile.name, &s);
                 let _ = db.finish_job(
                     &job_id,
                     if s.failed_count > 0 || s.conflicts_count > 0 {
@@ -2807,17 +2852,77 @@ impl crate::updater::UpdaterAppState for AppState {
 }
 
 #[cfg(test)]
-mod update_tests {
+mod tests {
     use super::*;
     use crate::updater::UpdaterAppState;
+
+    fn test_state(dir: &Path) -> AppState {
+        let paths = StoragePaths::from_data_dir(dir.join("data"));
+        paths.ensure_dirs().unwrap();
+        let db = DbHandle::open(&paths.db_path).unwrap();
+        AppState::new(db, paths, dir.to_path_buf(), None)
+    }
+
+    #[test]
+    fn move_requires_a_connected_writable_backup_when_selected() {
+        for writable in [None, Some(false)] {
+            let err = require_move_backup("Archive", writable)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Archive") && err.contains("Copy"));
+        }
+        require_move_backup("Archive", Some(true)).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_cloud_check_only_stops_that_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let check = state.try_register_cancel("verify-cloud:1").unwrap();
+        let other = state.try_register_cancel("verify-cloud:10").unwrap();
+        let import = state.try_register_cancel("import-pipeline").unwrap();
+        assert!(state.cancel_by_id("verify-cloud:1"));
+        assert!(check.token.is_cancelled());
+        drop(check);
+        assert!(!state.cancel_by_id("verify-cloud:1"));
+        assert!(!other.token.is_cancelled() && !import.token.is_cancelled());
+    }
+
+    #[test]
+    fn activity_keeps_the_stage_file_and_reason_after_a_partial_import() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = test_state(tmp.path()).db;
+        let id = db.create_job("pipeline", "Photos", 1, 0).unwrap();
+        log_failures(
+            &db,
+            &id,
+            "geotag",
+            &[("DSCN0020.DNG".into(), "Read-only".into())],
+        );
+        log_failures(
+            &db,
+            &id,
+            "external",
+            &[("Trip/a.xmp".into(), "Drive full".into())],
+        );
+        log_conflicts(&db, &id, "cloud", "Backup", 2);
+        db.finish_job(&id, "partial", 1, 0, 2, 0, None, None)
+            .unwrap();
+        let items = db.list_job_items(&id, 300).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].stage, "geotag");
+        assert_eq!(items[0].source_path, "DSCN0020.DNG");
+        assert_eq!(items[0].message.as_deref(), Some("Read-only"));
+        assert_eq!(items[1].stage, "external");
+        assert_eq!(items[1].source_path, "Trip/a.xmp");
+        assert_eq!(items[1].message.as_deref(), Some("Drive full"));
+        assert_eq!(items[2].status, "review");
+    }
 
     #[test]
     fn update_defers_when_an_import_starts_during_download() {
         let tmp = tempfile::tempdir().unwrap();
-        let paths = StoragePaths::from_data_dir(tmp.path().join("data"));
-        paths.ensure_dirs().unwrap();
-        let db = DbHandle::open(&paths.db_path).unwrap();
-        let state = AppState::new(db, paths, tmp.path().to_path_buf(), None);
+        let state = test_state(tmp.path());
         for auto in [false, true] {
             state.check_update_idle(auto).unwrap();
             let _download = state.try_lock_update().unwrap();

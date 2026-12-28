@@ -1,7 +1,7 @@
 pub mod cloud;
 pub mod external;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use truongsync_db::models::{matches_exclude_patterns, normalize_rel_path, ManifestEntry};
 use truongsync_db::DbHandle;
@@ -59,6 +59,69 @@ fn is_sidecar(path: impl AsRef<Path>) -> bool {
     path.as_ref()
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
+}
+
+// A replacement XMP belongs with its photo. Wait for the whole scan, since
+// either "shot.xmp" or "shot.dng.xmp" can sort before the conflicting file.
+fn hold_conflicted_sidecars(
+    updates: &mut Vec<cloud::SyncDiffItem>,
+    conflicts: &mut Vec<cloud::SyncDiffItem>,
+    pending_bytes: &mut u64,
+) {
+    if conflicts.is_empty() || updates.is_empty() {
+        return;
+    }
+    let mut blocked = HashSet::new();
+    let settings = truongsync_db::models::AppSettings::default();
+    for conflict in conflicts.iter() {
+        let name = conflict.rel_path.to_lowercase();
+        let path = Path::new(&name);
+        if name.ends_with(".raw")
+            || truongsync_ingest::transfer::classify_extension(path, &settings).is_some()
+        {
+            blocked.insert(path.with_extension("xmp"));
+            blocked.insert(PathBuf::from(format!("{name}.xmp")));
+        }
+    }
+    updates.retain(|item| {
+        if !is_sidecar(&item.rel_path)
+            || !blocked.contains(Path::new(&item.rel_path.to_lowercase()))
+        {
+            return true;
+        }
+        *pending_bytes = pending_bytes.saturating_sub(item.local_bytes.unwrap_or(0));
+        conflicts.push(cloud::SyncDiffItem {
+            direction: "conflict".into(),
+            note: Some(
+                "The matching photo has a conflict. Both sets of XMP edits were kept.".into(),
+            ),
+            ..item.clone()
+        });
+        false
+    });
+}
+
+// A new upload may already include the GPS edit. Only settle a target after
+// confirming that its saved bytes match the final edit.
+fn confirm_gps_updates(
+    db: &DbHandle,
+    kind: &str,
+    id: &str,
+    entries: &[ManifestEntry],
+    updates: &HashMap<String, (Vec<String>, HashSet<String>, String)>,
+) -> anyhow::Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut applied = Vec::new();
+    for entry in entries {
+        if let Some((ids, _, after)) = updates.get(&entry.rel_path) {
+            if entry.state == "synced" && entry.md5_hash.as_ref() == Some(after) {
+                applied.extend_from_slice(ids);
+            }
+        }
+    }
+    db.mark_intentional_updates_applied(&applied, kind, id)
 }
 
 fn unchanged_local(previous: Option<&ManifestEntry>, size: u64, mtime: i64) -> bool {
@@ -259,6 +322,15 @@ fn check_backup_only(
             .zip(hash)
             .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
     {
+        if previous.md5_hash.is_none() && !unverified_empty(previous) {
+            if let Some(hash) = hash {
+                changes.push(ManifestEntry {
+                    rel_path: rel.into(),
+                    md5_hash: Some(hash.into()),
+                    ..previous.clone()
+                });
+            }
+        }
         return None;
     }
     remember_missing_local(previous, rel, changes);

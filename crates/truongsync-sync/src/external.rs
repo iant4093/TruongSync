@@ -617,12 +617,12 @@ fn verify_external_roots_inner(
                 let previous = manifest.get(rel);
                 if let Some(old) = previous {
                     let hash = if old.size_bytes == e.size as i64
-                        && old.md5_hash.is_some()
                         && (deep_md5
-                            || restore_mode
-                            || old.state == "conflict"
-                            || crate::is_sidecar(rel)
-                            || old.rel_path != *rel)
+                            || (old.md5_hash.is_some()
+                                && (restore_mode
+                                    || old.state == "conflict"
+                                    || crate::is_sidecar(rel)
+                                    || old.rel_path != *rel)))
                     {
                         Some(
                             lookup_md5(&e.abs_path)
@@ -657,7 +657,7 @@ fn verify_external_roots_inner(
                                 .into(),
                         ),
                     });
-                } else if first_two_way_sync && !restore_mode {
+                } else if !restore_mode && (first_two_way_sync || (!two_way && deep_md5)) {
                     // No sync history yet, so we can't tell "new on the drive" from "deleted on
                     // this PC before TruongSync tracked it". Keep it on the drive only.
                     first_sync_tombstones.push(ManifestEntry {
@@ -665,7 +665,14 @@ fn verify_external_roots_inner(
                         profile_id: profile.id.clone(),
                         rel_path: rel.clone(),
                         size_bytes: e.size as i64,
-                        md5_hash: None,
+                        md5_hash: if deep_md5 {
+                            Some(
+                                lookup_md5(&e.abs_path)
+                                    .map_err(|err| anyhow!("Cannot verify {rel}: {err}"))?,
+                            )
+                        } else {
+                            None
+                        },
                         mtime_unix: e.mtime_unix,
                         state: "local_tombstone".into(),
                     });
@@ -793,6 +800,7 @@ fn verify_external_roots_inner(
         }
     }
 
+    crate::hold_conflicted_sidecars(&mut backfill_updates, &mut conflicts, &mut pending_bytes);
     db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
         db.upsert_manifest_entries(&first_sync_tombstones)?;
@@ -1493,7 +1501,6 @@ where
             state: "synced".into(),
         });
     };
-    let applied_update_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let last_mount_check_ms = AtomicU64::new(0);
     let last_progress_emit = Mutex::new(Instant::now() - std::time::Duration::from_secs(1));
     // Use a child cancellation token for drive-disconnect aborts so we stop in-flight copies
@@ -1693,7 +1700,7 @@ where
                     .get(rel)
                     .map(|e| e.abs_path.clone())
                     .unwrap_or_else(|| join_rel_path(ext_root, rel));
-                let Some((ids, pre_set, post_md5)) = grouped_updates.get(rel) else {
+                let Some((_, pre_set, post_md5)) = grouped_updates.get(rel) else {
                     push_failures.fetch_add(1, Ordering::Relaxed);
                     failures
                         .lock()
@@ -1717,7 +1724,6 @@ where
                         backfilled.fetch_add(1, Ordering::Relaxed);
                         crate::finish_sidecar_edit(db, &local_map[rel].abs_path, &md5);
                         record_success(rel, n, mtime_unix, md5);
-                        applied_update_ids.lock().extend(ids.iter().cloned());
                         let b = bytes.fetch_add(n, Ordering::Relaxed) + n;
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                         emit_progress(&format!("Updating {rel}"), d, b);
@@ -1749,10 +1755,7 @@ where
     if !pulls.is_empty() {
         crate::finish_restored_sidecars(db, local_root, &entries)?;
     }
-    let applied_ids = applied_update_ids.lock().clone();
-    if !applied_ids.is_empty() {
-        let _ = db.mark_intentional_updates_applied(&applied_ids, "external", &profile.id);
-    }
+    crate::confirm_gps_updates(db, "external", &profile.id, &entries, grouped_updates)?;
 
     if let Some(err_msg) = disconnect_err.lock().take() {
         return Err(anyhow!(err_msg));

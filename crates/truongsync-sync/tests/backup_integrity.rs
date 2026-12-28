@@ -225,17 +225,30 @@ fn exercise_edits(lib: &Library, sync: impl Fn() -> (usize, usize)) {
     lib.write("same.xmp", &rating(5), 1_700_000_000);
     fs::write(lib.backup.join("both.XMP"), rating(3)).unwrap();
     stamp(&lib.backup.join("both.XMP"), 1_700_000_000);
-    assert_eq!(sync(), (1, 5));
+    assert_eq!(sync(), (0, 6));
     lib.write("both.XMP", &rating(4), 1_700_000_002);
-    assert_eq!(sync(), (0, 5));
-    for name in ["empty.jpg", "truncated.dng", "same.raw", "empty.xmp"] {
+    assert_eq!(sync(), (0, 6));
+    for name in [
+        "empty.jpg",
+        "truncated.dng",
+        "same.raw",
+        "empty.xmp",
+        "same.xmp",
+    ] {
         lib.assert_backup(name, XMP);
     }
-    lib.assert_backup("same.xmp", &rating(5));
     lib.assert_backup("both.XMP", &rating(3));
     lib.write("empty.xmp", &rating(2), 1_700_000_003);
+    assert_eq!(sync(), (0, 6));
+    lib.assert_backup("empty.xmp", XMP);
+    // Each valid edit can resume only after its own photo is repaired.
+    lib.write("empty.jpg", XMP, 1_700_000_003);
     assert_eq!(sync(), (1, 4));
     lib.assert_backup("empty.xmp", &rating(2));
+    lib.assert_backup("same.xmp", XMP);
+    lib.write("same.raw", XMP, 1_700_000_003);
+    assert_eq!(sync(), (1, 2));
+    lib.assert_backup("same.xmp", &rating(5));
     for partial in [
         &XMP[..32],
         &XMP[..XMP.len() - 1],
@@ -248,12 +261,45 @@ fn exercise_edits(lib: &Library, sync: impl Fn() -> (usize, usize)) {
         "<RDF>&#x1;</RDF>",
     ] {
         lib.write("same.xmp", partial, 1_700_000_004);
-        assert_eq!(sync(), (0, 5));
+        assert_eq!(sync(), (0, 3));
         lib.assert_backup("same.xmp", &rating(5));
     }
     lib.write("same.xmp", &rating(3), 1_700_000_005);
-    assert_eq!(sync(), (1, 4));
+    assert_eq!(sync(), (1, 2));
     lib.assert_backup("same.xmp", &rating(3));
+}
+
+#[test]
+fn a_conflicted_photo_keeps_its_backup_edits_until_resolved() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let lib = Library::new();
+        let edited = XMP.replace("Rating=\"1\"", "Rating=\"5\"");
+        let photo = "DSCN0020.DNG";
+        let edits = ["dscn0020.XMP", "DSCN0020.DNG.xmp", "other/DSCN0020.xmp"];
+        fs::create_dir(lib.local.join("other")).unwrap();
+        lib.write(photo, "original", 1_700_000_000);
+        for name in edits {
+            lib.write(name, XMP, 1_700_000_000);
+        }
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        lib.write(photo, "new shot", 1_700_000_001);
+        for name in edits {
+            lib.write(name, &edited, 1_700_000_001);
+        }
+        assert_eq!(lib.full_conflicts(cloud), 3);
+        assert_eq!(lib.sync(cloud, false), (0, 3));
+        lib.assert_backup(photo, "original");
+        lib.assert_backup(edits[0], XMP);
+        lib.assert_backup(edits[1], XMP);
+        lib.assert_backup(edits[2], &edited);
+        lib.write(photo, "original", 1_700_000_002);
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        lib.assert_backup(edits[0], &edited);
+        lib.assert_backup(edits[1], &edited);
+    }
 }
 
 #[test]
@@ -277,7 +323,7 @@ fn cloud_never_replaces_originals_or_independently_edited_sidecars() {
         assert_eq!(res.failed_count, 0);
         (res.backfill_replaced_count, res.conflicts_count)
     });
-    assert_eq!(lib.check(true).conflicts.len(), 4);
+    assert_eq!(lib.check(true).conflicts.len(), 2);
 }
 
 #[test]
@@ -1170,6 +1216,17 @@ fn restore_rechecks_downloaded_bytes_and_never_overwrites_a_new_local_file() {
     }
     assert_eq!(lib.cloud_sync().uploaded_count, 3);
     let before = lib.db.load_manifest_map("cloud", &lib.cloud.id).unwrap();
+    // This older backup has a saved size but no checksum. Its provider now
+    // supplies a checksum at scan time, then returns different bytes.
+    let unknown = lib.backup.join("unverified.jpg");
+    fs::write(&unknown, "from server").unwrap();
+    let scanned_hash = compute_file_md5(&unknown).unwrap();
+    let mut entry = before["changed.jpg"].clone();
+    entry.rel_path = "unverified.jpg".into();
+    entry.md5_hash = None;
+    entry.size_bytes = 11;
+    entry.state = "local_tombstone".into();
+    lib.db.upsert_manifest_entries(&[entry]).unwrap();
     for name in names {
         fs::remove_file(lib.local.join(name)).unwrap();
     }
@@ -1183,6 +1240,7 @@ fn restore_rechecks_downloaded_bytes_and_never_overwrites_a_new_local_file() {
         |u| {
             if u.message.starts_with("Downloading") && !lib.local.join("reappeared.jpg").exists() {
                 fs::write(lib.backup.join("changed.jpg"), "CHANGED.JPG").unwrap();
+                fs::write(&unknown, "other bytes").unwrap();
                 lib.write("reappeared.jpg", "new local photo", 1_700_000_123);
             }
         },
@@ -1190,23 +1248,30 @@ fn restore_rechecks_downloaded_bytes_and_never_overwrites_a_new_local_file() {
     .unwrap();
     assert_eq!(
         (res.downloaded_count, res.conflicts_count, res.failed_count),
-        (1, 1, 1)
+        (1, 1, 2)
     );
     assert_eq!(
         fs::read_to_string(lib.local.join("valid.jpg")).unwrap(),
         "valid.jpg"
     );
     assert!(!lib.local.join("changed.jpg").exists());
+    assert!(!lib.local.join("unverified.jpg").exists());
     assert_eq!(
         fs::read_to_string(lib.local.join("reappeared.jpg")).unwrap(),
         "new local photo"
     );
     let after = lib.db.load_manifest_map("cloud", &lib.cloud.id).unwrap();
     assert_eq!(
+        after["unverified.jpg"].md5_hash.as_ref(),
+        Some(&scanned_hash)
+    );
+    assert_eq!(
         after["changed.jpg"].md5_hash,
         before["changed.jpg"].md5_hash
     );
     assert_eq!(fs::read_dir(&lib.local).unwrap().count(), 2);
+    assert_eq!(lib.run_cloud(true).downloaded_count, 0);
+    assert!(!lib.local.join("unverified.jpg").exists());
 }
 
 #[test]
@@ -1263,6 +1328,119 @@ fn replace_remote_photo(lib: &Library, bin: &Path, bytes: &str) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn full_check_pins_preexisting_backup_only_bytes_for_restore() {
+    for cloud in [false, true] {
+        let bin = resolve_rclone_binary(None);
+        if cloud && bin.is_none() {
+            continue;
+        }
+        for (quick_first, push_only) in [(true, false), (false, false), (false, true)] {
+            let mut lib = Library::new();
+            if push_only {
+                lib.drive.direction = "push_only".into();
+                lib.cloud.direction = "push_only".into();
+            }
+            lib.write("keep.jpg", "local", 1_700_000_000);
+            if cloud {
+                use_no_hash_backend(&lib, bin.as_ref().unwrap());
+            }
+            let replace = |bytes: &str| {
+                if cloud {
+                    replace_remote_photo(&lib, bin.as_ref().unwrap(), bytes);
+                } else {
+                    fs::write(lib.backup.join("photo.jpg"), bytes).unwrap();
+                }
+            };
+            replace("intact");
+            if push_only && cloud {
+                let check = lib.check(false);
+                assert_eq!(check.size_only_count, 0);
+                assert_eq!(check.full_check_download_count, 1);
+            }
+            if quick_first {
+                assert_eq!(lib.sync(cloud, false), (0, 0));
+            }
+            assert_eq!(lib.full_conflicts(cloud), 0);
+            assert!(!lib.local.join("photo.jpg").exists());
+            if cloud && !quick_first {
+                let check = lib.check(false);
+                assert_eq!(check.size_only_count, 0);
+                assert_eq!(check.full_check_download_count, 1);
+            }
+            replace("broken");
+            assert_eq!(lib.sync(cloud, true), (0, 1));
+            assert!(!lib.local.join("photo.jpg").exists());
+            replace("intact");
+            assert_eq!(lib.sync(cloud, true), (1, 0));
+        }
+    }
+}
+
+#[test]
+fn a_new_verified_upload_settles_gps_only_for_the_matching_target() {
+    let Some(bin) = resolve_rclone_binary(None) else {
+        return;
+    };
+    let lib = Library::new();
+    use_no_hash_backend(&lib, &bin);
+    let path = lib.local.join("photo.jpg");
+    lib.write("photo.jpg", "before", 1_700_000_000);
+    let pre = compute_file_md5(&path).unwrap();
+    lib.write("photo.jpg", "tagged", 1_700_000_001);
+    let post = compute_file_md5(&path).unwrap();
+    lib.db
+        .record_intentional_update(path.to_str().unwrap(), &pre, &post, "gps")
+        .unwrap();
+    let pending = |kind, id| {
+        lib.db
+            .list_pending_intentional_updates_for_target(kind, id)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(lib.cloud_sync().uploaded_count, 1);
+    assert_eq!(pending("cloud", &lib.cloud.id), 0);
+    assert_eq!(pending("external", &lib.drive.id), 1);
+    assert_eq!(lib.check(false).size_only_count, 1);
+    assert_eq!(lib.drive_sync().pushed_count, 1);
+    assert_eq!(pending("external", &lib.drive.id), 0);
+
+    // Another edit after geotagging must not acknowledge the earlier GPS bytes.
+    let second = lib.local.join("other.jpg");
+    lib.write("other.jpg", "newer!", 1_700_000_002);
+    lib.db
+        .record_intentional_update(second.to_str().unwrap(), &pre, &post, "gps")
+        .unwrap();
+    assert_eq!(lib.cloud_sync().uploaded_count, 1);
+    assert_eq!(lib.drive_sync().pushed_count, 1);
+    assert_eq!(pending("cloud", &lib.cloud.id), 1);
+    assert_eq!(pending("external", &lib.drive.id), 1);
+}
+
+#[test]
+fn an_interrupted_upload_without_a_checksum_stays_visible_until_full_check() {
+    let Some(bin) = resolve_rclone_binary(None) else {
+        return;
+    };
+    let lib = Library::new();
+    use_no_hash_backend(&lib, &bin);
+    lib.write("photo.jpg", "camera", 1_700_000_000);
+    // Bytes reached the remote but the app stopped before recording the verification.
+    replace_remote_photo(&lib, &bin, "camera");
+    let check = lib.check(false);
+    assert_eq!(check.size_only_count, 1);
+    assert_eq!(check.unverified_count, 1);
+    assert_eq!(check.full_check_download_count, 1);
+    assert_eq!(lib.cloud_sync().unverified_count, 1);
+    let profile = || lib.db.get_cloud_profile(&lib.cloud.id).unwrap().unwrap();
+    assert_ne!(profile().last_status, "up_to_date");
+    assert!(profile().last_error.unwrap().contains("1"));
+    assert_eq!(lib.check(true).up_to_date_count, 1);
+    assert_eq!(profile().last_status, "up_to_date");
+    assert_eq!(lib.cloud_sync().unverified_count, 0);
+    assert_eq!(profile().last_status, "up_to_date");
 }
 
 #[test]
@@ -1500,7 +1678,7 @@ fn coolpix_copy_geotag_repeat_and_move() {
     let first = copy();
     assert_eq!((first.files_moved, first.files_failed), (8, 0));
     let drive = dir.path().join("external");
-    let sync_drive = || {
+    let sync_drive = |restore| {
         sync_external_roots(
             &lib.drive,
             &lib.local,
@@ -1509,13 +1687,13 @@ fn coolpix_copy_geotag_repeat_and_move() {
             None,
             db,
             &settings,
-            false,
+            restore,
             &cancel,
             |_, _, _, _| {},
         )
         .unwrap()
     };
-    assert_eq!(sync_drive().pushed_count, 8);
+    assert_eq!(sync_drive(false).pushed_count, 8);
     assert_eq!(lib.cloud_sync().uploaded_count, 8);
 
     // Reimport a pair that only the backups still have. Inline geotagging
@@ -1572,7 +1750,7 @@ fn coolpix_copy_geotag_repeat_and_move() {
     for rec in tags.updated_records {
         rec.remember_edit(db, true).unwrap();
     }
-    assert_eq!(sync_drive().backfill_replaced_count, 8);
+    assert_eq!(sync_drive(false).backfill_replaced_count, 8);
     assert_eq!(lib.cloud_sync().backfill_replaced_count, 8);
     assert_eq!(lib.check(true).up_to_date_count, 8);
     for path in &first.dest_photo_paths {
@@ -1593,6 +1771,33 @@ fn coolpix_copy_geotag_repeat_and_move() {
         (0, 8, 0)
     );
     assert_eq!(fs::read_dir(&card).unwrap().count(), 8);
+
+    // A deleted, geotagged DNG/JPEG pair stays deleted until an explicit restore.
+    let pair: Vec<_> = first
+        .dest_photo_paths
+        .iter()
+        .filter(|p| p.contains("DSCN0020."))
+        .map(|p| (Path::new(p), compute_file_md5(Path::new(p)).unwrap()))
+        .collect();
+    assert_eq!(pair.len(), 2);
+    for cloud in [false, true] {
+        for (local, _) in &pair {
+            assert!(local.starts_with(&lib.local));
+            fs::remove_file(local).unwrap();
+        }
+        if cloud {
+            assert_eq!(lib.sync(true, false), (0, 0));
+            assert_eq!(lib.sync(true, true), (2, 0));
+        } else {
+            assert_eq!(sync_drive(false).pulled_count, 0);
+            assert_eq!(sync_drive(true).pulled_count, 2);
+        }
+        for (local, expected) in &pair {
+            assert_eq!(&compute_file_md5(local).unwrap(), expected);
+        }
+        assert_eq!(preview(&gpx).already_tagged_count, 8);
+    }
+
     let moved = execute_import_plan(&make_plan("moved"), true, 4, true, &cancel, |_| {}).unwrap();
     assert_eq!(
         (moved.files_moved, moved.files_failed),

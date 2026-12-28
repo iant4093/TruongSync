@@ -39,6 +39,10 @@ pub struct CloudVerifyReport {
     pub up_to_date_count: usize,
     #[serde(default)]
     pub size_only_count: usize,
+    #[serde(default)]
+    pub unverified_count: usize,
+    #[serde(default)]
+    pub full_check_download_count: usize,
     pub missing_on_remote: Vec<SyncDiffItem>,
     pub missing_on_local: Vec<SyncDiffItem>,
     pub tombstoned_local: Vec<SyncDiffItem>,
@@ -97,6 +101,8 @@ pub struct CloudProgressUpdate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudSyncResult {
     pub profile_id: String,
+    #[serde(default)]
+    pub unverified_count: usize,
     pub downloaded_count: usize,
     pub uploaded_count: usize,
     pub backfill_replaced_count: usize,
@@ -1202,12 +1208,12 @@ impl RemoteContentIndex {
 
 fn format_cross_path_duplicate_note(matches: &[String]) -> String {
     match matches {
-        [] => "Identical file already exists elsewhere on Drive; upload skipped".into(),
+        [] => "An identical file is already in the cloud. Upload skipped.".into(),
         [first] => format!(
-            "Already on Drive at '{first}' (identical size & MD5); upload skipped to prevent duplicate"
+            "Already in the cloud at '{first}' (identical size & MD5); upload skipped to prevent duplicate"
         ),
         [first, rest @ ..] => format!(
-            "Already on Drive at '{first}' (+{} more) (identical size & MD5); upload skipped to prevent duplicate",
+            "Already in the cloud at '{first}' (+{} more) (identical size & MD5); upload skipped to prevent duplicate",
             rest.len()
         ),
     }
@@ -1271,7 +1277,7 @@ fn verify_cloud_inner(
     })?;
     if !managed_conf.is_file() {
         return Err(anyhow!(
-            "Google Drive is not connected yet. Connect Google Drive or import rclone.conf first."
+            "Connect a cloud account or import rclone.conf first."
         ));
     }
 
@@ -1351,7 +1357,11 @@ fn verify_cloud_inner(
     crate::protect_recovered_sidecars(db, local_root, &local_lower_groups, |key| {
         &local_map[key].abs_path
     })?;
+    let two_way = profile.direction != "push_only";
+    // An existing library may already have intentional local deletions.
+    let first_two_way_sync = two_way && manifest.is_empty() && !local_map.is_empty();
     let mut needed = Vec::new();
+    let mut full_check_download_count = 0;
     for (rel, r) in &remote_map {
         if r.md5.is_some() || dup_remote_set.contains(rel) {
             continue;
@@ -1361,17 +1371,23 @@ fn verify_cloud_inner(
             .and_then(|g| g.first())
         else {
             // Restore will hash the staged download. Don't stream it twice.
+            let previous = manifest.get(rel);
             if !restore_mode
-                && manifest.get(rel).is_some_and(|m| {
+                && previous.map_or(first_two_way_sync || !two_way, |m| {
                     m.size_bytes == r.size as i64
-                        && m.md5_hash.is_some()
-                        && (deep_md5
-                            || crate::is_sidecar(rel)
-                            || m.state == "conflict"
-                            || m.rel_path != *rel)
                 })
             {
-                needed.push(r.raw_path.as_str());
+                full_check_download_count += 1;
+                if deep_md5
+                    || previous.is_some_and(|m| {
+                        m.md5_hash.is_some()
+                            && (crate::is_sidecar(rel)
+                                || m.state == "conflict"
+                                || m.rel_path != *rel)
+                    })
+                {
+                    needed.push(r.raw_path.as_str());
+                }
             }
             continue;
         };
@@ -1384,12 +1400,15 @@ fn verify_cloud_inner(
                 (crate::is_sidecar(rel) || !crate::unchanged_local(previous, l.size, l.mtime_unix))
                     && compute_file_md5(&l.abs_path).is_ok_and(|cur| !cur.eq_ignore_ascii_case(old))
             });
-        if (l.size != r.size
+        let needs_hash = (l.size != r.size
             && previous.is_none_or(|m| m.md5_hash.is_none() && m.size_bytes == r.size as i64))
-            || ((deep_md5 || local_rel != rel) && l.size == r.size)
+            || (local_rel != rel && l.size == r.size)
             || intentional_by_rel.contains_key(rel)
-            || changed
-        {
+            || changed;
+        if needs_hash || l.size == r.size {
+            full_check_download_count += 1;
+        }
+        if needs_hash || (deep_md5 && l.size == r.size) {
             needed.push(r.raw_path.as_str());
         }
     }
@@ -1542,10 +1561,6 @@ fn verify_cloud_inner(
         compute_file_md5(p).map_err(|e| e.to_string())
     };
 
-    let two_way = profile.direction != "push_only";
-    // First two-way sync of a folder that already has files: Drive-only files are not pulled
-    // down automatically (they may be photos deliberately deleted here before the switch).
-    let first_two_way_sync = two_way && manifest.is_empty() && !local_map.is_empty();
     let mut first_sync_tombstones: Vec<ManifestEntry> = Vec::new();
     let mut missing_on_remote = Vec::new();
     let mut missing_on_local = Vec::new();
@@ -1562,6 +1577,7 @@ fn verify_cloud_inner(
     let mut cross_path_duplicates = Vec::new();
     let mut up_to_date_count = 0usize;
     let mut size_only_count = 0usize;
+    let mut unverified_count = 0usize;
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
     let mut transfer_hashes = HashMap::new();
@@ -1613,8 +1629,7 @@ fn verify_cloud_inner(
                 local_bytes: loc.map(|l| l.size),
                 remote_bytes: rem.map(|r| r.size),
                 note: Some(if relevant_dup_remote {
-                    "Duplicate files share this exact path on Google Drive; quarantined for safety"
-                        .into()
+                    "Multiple cloud files share this path. Skipped for safety.".into()
                 } else {
                     "Multiple local files normalize to this path (NFC/NFD collision); quarantined"
                         .into()
@@ -1780,10 +1795,10 @@ fn verify_cloud_inner(
                         local_bytes: None,
                         remote_bytes: Some(r.size),
                         note: Some(
-                            "Deleted locally; preserved on Drive (use Restore to pull back)".into(),
+                            "Deleted locally. Use Restore to recover the cloud copy.".into(),
                         ),
                     });
-                } else if first_two_way_sync && !restore_mode {
+                } else if !restore_mode && (first_two_way_sync || (!two_way && deep_md5)) {
                     // No sync history yet, so we can't tell "new on Drive" from "deleted on this
                     // PC before TruongSync tracked it". Keep it on Drive only, like a deletion.
                     first_sync_tombstones.push(ManifestEntry {
@@ -1800,10 +1815,7 @@ fn verify_cloud_inner(
                         direction: "tombstone_restore".into(),
                         local_bytes: None,
                         remote_bytes: Some(r.size),
-                        note: Some(
-                            "Not on this PC at first sync; kept on Drive only (use Restore to pull back)"
-                                .into(),
-                        ),
+                        note: Some("Only in the cloud. Use Restore to recover this file.".into()),
                     });
                 } else if two_way || restore_mode {
                     pending_bytes = pending_bytes.saturating_add(r.size);
@@ -1901,6 +1913,11 @@ fn verify_cloud_inner(
                         up_to_date_count += 1;
                     } else {
                         size_only_count += 1;
+                        if previous
+                            .is_none_or(|m| m.md5_hash.is_none() || m.size_bytes != r.size as i64)
+                        {
+                            unverified_count += 1;
+                        }
                     }
                     record_match(rel, l, r, &mut manifest_changes);
                 } else {
@@ -1928,6 +1945,7 @@ fn verify_cloud_inner(
         }
     }
 
+    crate::hold_conflicted_sidecars(&mut backfill_updates, &mut conflicts, &mut pending_bytes);
     db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
         db.upsert_manifest_entries(&first_sync_tombstones)?;
@@ -1939,7 +1957,8 @@ fn verify_cloud_inner(
         let _ = db.mark_intentional_updates_applied(&auto_applied_update_ids, "cloud", &profile.id);
     }
 
-    let status = if !conflicts.is_empty()
+    let status = if unverified_count > 0
+        || !conflicts.is_empty()
         || !cross_path_duplicates.is_empty()
         || ((two_way || restore_mode) && !duplicate_remote_paths.is_empty())
     {
@@ -1959,7 +1978,7 @@ fn verify_cloud_inner(
             false,
             true,
             status,
-            None,
+            unverified_notice(unverified_count).as_deref(),
             (missing_on_remote.len() + backfill_updates.len()) as i64,
             missing_on_local.len() as i64,
             pending_bytes as i64,
@@ -1973,6 +1992,8 @@ fn verify_cloud_inner(
         remote_file_count: remote_map.len(),
         up_to_date_count,
         size_only_count,
+        unverified_count,
+        full_check_download_count,
         missing_on_remote,
         missing_on_local,
         tombstoned_local,
@@ -1993,6 +2014,10 @@ fn verify_cloud_inner(
         transfer_hashes,
         intentional_by_rel,
     })
+}
+
+fn unverified_notice(count: usize) -> Option<String> {
+    (count > 0).then(|| format!("{count} file(s) matched by size only and have no saved checksum. Run Full Check to verify them."))
 }
 
 fn ensure_local_root_for_sync(local_root: &Path, restore_mode: bool) -> Result<()> {
@@ -2245,7 +2270,7 @@ where
                 Ok(Some(_)) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "Skipped updating {}: remote Drive copy changed since scan",
+                        "Skipped updating {}: cloud copy changed since scan",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -2254,7 +2279,7 @@ where
                 Ok(None) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "Skipped updating {}: could not re-verify remote Drive MD5",
+                        "Skipped updating {}: could not re-verify cloud checksum",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -2294,7 +2319,7 @@ where
                 Err(e) => {
                     bf_fail.fetch_add(1, Ordering::Relaxed);
                     bf_notes.lock().push(format!(
-                        "Updating Drive copy failed for {}: {e}",
+                        "Updating cloud copy failed for {}: {e}",
                         item.rel_path
                     ));
                     report_bf_done();
@@ -2487,7 +2512,7 @@ where
             if !out.success {
                 dl_had_errors = true;
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                notes.push(format!("Drive-to-PC pass reported errors: {err}"));
+                notes.push(format!("Cloud download reported errors: {err}"));
             }
         }
 
@@ -2551,7 +2576,13 @@ where
                     if m.is_file() && item.remote_bytes.is_none_or(|rb| m.len() == rb) =>
                 {
                     let actual = compute_file_md5(&path)?;
-                    if let Some(old) = ctx.manifest.get(&item.rel_path) {
+                    // A staged download can be compared to an existing checksum.
+                    // It must never establish one before the provider check below.
+                    if let Some(old) = ctx
+                        .manifest
+                        .get(&item.rel_path)
+                        .filter(|m| m.md5_hash.is_some())
+                    {
                         if let Some(conflict) = crate::check_backup_only(
                             old,
                             &item.rel_path,
@@ -2761,7 +2792,7 @@ where
             if !out.success {
                 upload_failed += batch_ul.len();
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                notes.push(format!("PC-to-Drive pass failed safely: {err}"));
+                notes.push(format!("Cloud upload failed safely: {err}"));
             } else {
                 // --files-from-raw silently skips a source that disappears after the scan.
                 // Confirm only the requested paths, without walking the entire remote again.
@@ -2859,6 +2890,7 @@ where
             .filter(|entry| entry.state == "synced")
             .count();
         db.upsert_manifest_entries(&uploaded)?;
+        crate::confirm_gps_updates(db, "cloud", &profile.id, &uploaded, &ctx.intentional_by_rel)?;
     }
 
     if cancel.is_cancelled() {
@@ -2886,7 +2918,8 @@ where
 
     let final_status = if total_failures > 0 {
         "partial"
-    } else if !report.conflicts.is_empty()
+    } else if report.unverified_count > 0
+        || !report.conflicts.is_empty()
         || !report.cross_path_duplicates.is_empty()
         || ((two_way || restore_mode) && !report.duplicate_remote_paths.is_empty())
     {
@@ -2896,6 +2929,7 @@ where
     } else {
         "up_to_date"
     };
+    notes.extend(unverified_notice(report.unverified_count));
     let err_note = if notes.is_empty() {
         None
     } else {
@@ -2929,6 +2963,7 @@ where
 
     Ok(CloudSyncResult {
         profile_id: profile.id.clone(),
+        unverified_count: report.unverified_count,
         downloaded_count,
         uploaded_count,
         backfill_replaced_count: backfill_replaced,
@@ -2978,6 +3013,8 @@ mod tests {
             remote_file_count: 0,
             up_to_date_count: 0,
             size_only_count: 0,
+            unverified_count: 0,
+            full_check_download_count: 0,
             missing_on_remote: (0..300_000).map(item).collect(),
             missing_on_local: vec![item(1)],
             tombstoned_local: Vec::new(),
