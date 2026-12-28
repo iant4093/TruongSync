@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -166,6 +166,61 @@ fn exiftool_safe_path_string(canon_path: &Path) -> String {
     {
         s.into_owned()
     }
+}
+
+const XMP_GPS: &str = "defined $XMP:GPSLatitude and defined $XMP:GPSLongitude";
+
+/// nom-exif doesn't read embedded XMP. Ask ExifTool once for the whole
+/// preview, skipping videos, photos without times, and known EXIF fixes.
+pub(crate) fn mark_xmp_gps(items: &mut [PhotoGpsMatch], override_path: Option<&str>) -> Result<()> {
+    let Some(bin) = resolve_exiftool_binary(override_path) else {
+        return Ok(());
+    };
+    let mut paths = std::collections::HashMap::new();
+    let mut input = tempfile::tempfile()?;
+    for item in items {
+        if item.has_existing_gps || item.capture_time_utc.is_none() {
+            continue;
+        }
+        let path = exiftool_safe_path_string(&std::path::absolute(&item.path)?);
+        if !path.contains(['\n', '\r']) {
+            writeln!(input, "{path}")?;
+            paths.insert(PathBuf::from(path), item);
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    input.rewind()?;
+    let output = new_exiftool_cmd(&bin)
+        .args([
+            "-config",
+            "",
+            "-charset",
+            "filename=UTF8",
+            "-api",
+            "WindowsLongPath=1",
+            "-q",
+            "-q",
+            "-fast2",
+            "-if",
+            XMP_GPS,
+            "-p",
+            "$Directory/$FileName",
+            "-@",
+            "-",
+        ])
+        .stdin(Stdio::from(input))
+        .output()
+        .context("Could not check embedded XMP coordinates")?;
+    // ExifTool exits with 2 when no files match and can still list good
+    // photos alongside an unreadable one. The write condition checks again.
+    for path in std::str::from_utf8(&output.stdout)?.lines() {
+        if let Some(item) = paths.get_mut(Path::new(path)) {
+            item.has_existing_gps = true;
+        }
+    }
+    Ok(())
 }
 
 /// Strictly verifies a path is a photo (never a video, even through a symlink).
@@ -344,6 +399,20 @@ fn gps_copy_key(path: &Path) -> String {
 }
 
 impl GeotagWriteRecord {
+    /// Save the exact before/after pair as soon as ExifTool finishes each file.
+    pub fn remember_edit(&self, db: &truongsync_db::DbHandle, update_backups: bool) -> Result<()> {
+        let copy = self.remember_copy(db);
+        if update_backups {
+            db.record_intentional_update(
+                &self.path,
+                &self.pre_md5,
+                &self.post_md5,
+                "gps_backfill",
+            )?;
+        }
+        copy
+    }
+
     pub fn remember_copy(&self, db: &truongsync_db::DbHandle) -> Result<()> {
         db.remember_gps_copy(
             &gps_copy_key(Path::new(&self.path)),
@@ -615,12 +684,16 @@ where
         let lat_ref = if lat >= 0.0 { "N" } else { "S" };
         let lon_ref = if lon >= 0.0 { "E" } else { "W" };
 
+        let mut condition = "defined $MIMEType and $MIMEType =~ /^image\\//i".to_string();
+        if !item.has_existing_gps {
+            condition.push_str(&format!(" and not ({XMP_GPS})"));
+        }
         let mut args = vec![
             "-overwrite_original".to_string(),
             // Strict allowlist defense-in-depth: ExifTool only mutates true `image/*` containers
             // (refuses MP4/MOV/MKV/MXF/application/* even if renamed to .jpg).
             "-if".to_string(),
-            "defined $MIMEType and $MIMEType =~ /^image\\//i".to_string(),
+            condition,
             "-GPSMapDatum=WGS-84".to_string(),
             // Pass signed coordinates + explicit Ref tags: ExifTool strips the sign automatically
             // for unsigned EXIF rationals while preserving W/S hemisphere for any existing XMP-exif tags.

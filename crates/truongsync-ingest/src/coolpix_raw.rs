@@ -281,6 +281,9 @@ pub struct CompanionExifMeta {
     pub iso: Option<u16>,
     pub date_time_original: Option<String>,
     pub date_time_digitized: Option<String>,
+    pub offset_time: Option<String>,
+    pub offset_time_original: Option<String>,
+    pub offset_time_digitized: Option<String>,
     pub exposure_bias: Option<(i32, i32)>,
     pub focal_length: Option<(u32, u32)>,
     pub focal_length_35mm: Option<u16>,
@@ -542,6 +545,9 @@ fn parse_tiff_exif_and_gps(tiff: &[u8]) -> CompanionExifMeta {
                 34855 if typ == 3 => meta.iso = reader.slice_u16(val),
                 36867 if typ == 2 => meta.date_time_original = TiffReader::slice_ascii(val),
                 36868 if typ == 2 => meta.date_time_digitized = TiffReader::slice_ascii(val),
+                36880 if typ == 2 => meta.offset_time = TiffReader::slice_ascii(val),
+                36881 if typ == 2 => meta.offset_time_original = TiffReader::slice_ascii(val),
+                36882 if typ == 2 => meta.offset_time_digitized = TiffReader::slice_ascii(val),
                 37380 if typ == 10 => meta.exposure_bias = reader.slice_srational(val),
                 37386 if typ == 5 => meta.focal_length = reader.slice_rational(val),
                 41989 if typ == 3 => meta.focal_length_35mm = reader.slice_u16(val),
@@ -884,11 +890,16 @@ fn build_exif_subifd_entries(exif: &CompanionExifMeta) -> Vec<(u16, u16, Vec<u8>
     if let Some(iso) = exif.iso {
         entries.push((34855, 3, iso.to_le_bytes().to_vec()));
     }
-    if let Some(ref s) = exif.date_time_original {
-        entries.push((36867, 2, ascii_nul(s)));
-    }
-    if let Some(ref s) = exif.date_time_digitized {
-        entries.push((36868, 2, ascii_nul(s)));
+    for (tag, value) in [
+        (36867, &exif.date_time_original),
+        (36868, &exif.date_time_digitized),
+        (36880, &exif.offset_time),
+        (36881, &exif.offset_time_original),
+        (36882, &exif.offset_time_digitized),
+    ] {
+        if let Some(s) = value {
+            entries.push((tag, 2, ascii_nul(s)));
+        }
     }
     if let Some((n, d)) = exif.exposure_bias {
         let mut b = Vec::with_capacity(8);
@@ -1392,6 +1403,9 @@ mod tests {
             date_time: Some("2025:07:04 14:30:00".into()),
             date_time_original: Some("2025:07:04 14:30:00".into()),
             date_time_digitized: Some("2025:07:04 14:30:00".into()),
+            offset_time: Some("+05:30".into()),
+            offset_time_original: Some("-07:00".into()),
+            offset_time_digitized: Some("+09:00".into()),
             exposure_time: Some((1, 250)),
             f_number: Some((35, 10)),
             iso: Some(200),
@@ -1419,6 +1433,12 @@ mod tests {
 
         // Parse back our own TIFF header with our parser AND with nom-exif!
         let parsed = parse_tiff_exif_and_gps(&dng_bytes);
+        assert_eq!(parsed.offset_time, exif_meta.offset_time);
+        assert_eq!(parsed.offset_time_original, exif_meta.offset_time_original);
+        assert_eq!(
+            parsed.offset_time_digitized,
+            exif_meta.offset_time_digitized
+        );
         let parsed_gps = parsed.gps.expect("valid GPS must roundtrip");
         assert_eq!(parsed_gps.lat_ref, 'N');
         assert_eq!(parsed_gps.lon_ref, 'W');
@@ -1436,14 +1456,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Verifies against local Coolpix RE real hardware samples when present"]
+    #[ignore = "Requires COOLPIX_SAMPLE_DIR with S9300 pairs and a sibling dng_out folder"]
     fn verify_against_real_coolpix_s9300_samples_and_reference_dngs() {
-        let samples_dir = Path::new(
-            r"c:\Users\ianth\OneDrive\Desktop\Antigravity Projects\Coolpix RE\work\raw_samples",
-        );
-        let ref_dir = Path::new(
-            r"c:\Users\ianth\OneDrive\Desktop\Antigravity Projects\Coolpix RE\work\dng_out",
-        );
+        let samples_dir = PathBuf::from(std::env::var_os("COOLPIX_SAMPLE_DIR").unwrap());
+        let ref_dir = samples_dir.parent().unwrap().join("dng_out");
         assert!(samples_dir.is_dir(), "Missing samples_dir");
         assert!(ref_dir.is_dir(), "Missing ref_dir");
 

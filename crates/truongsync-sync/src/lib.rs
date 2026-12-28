@@ -83,16 +83,25 @@ fn remember_conflict(
     backup_size: u64,
     backup_hash: Option<&str>,
 ) {
-    if previous.is_some_and(|m| m.state == "conflict") {
+    // A Quick Check may only know the size. Pin the first checksum seen for
+    // those bytes, without treating a conflict as a previously synced edit.
+    let size = previous.map_or(backup_size as i64, |m| m.size_bytes);
+    let verified = previous.filter(|m| m.md5_hash.is_some());
+    let observed = backup_hash.filter(|_| size == backup_size as i64);
+    if previous.is_some_and(|m| m.state == "conflict") && (verified.is_some() || observed.is_none())
+    {
         return;
     }
     changes.push(ManifestEntry {
         profile_kind: kind.into(),
         profile_id: profile_id.into(),
         rel_path: rel.into(),
-        size_bytes: previous.map_or(backup_size as i64, |m| m.size_bytes),
-        md5_hash: previous.map_or_else(|| backup_hash.map(str::to_owned), |m| m.md5_hash.clone()),
-        mtime_unix: previous.map_or(0, |m| m.mtime_unix),
+        size_bytes: size,
+        md5_hash: verified
+            .and_then(|m| m.md5_hash.as_deref())
+            .or(observed)
+            .map(str::to_owned),
+        mtime_unix: verified.map_or(0, |m| m.mtime_unix),
         state: "conflict".into(),
     });
 }
@@ -297,6 +306,31 @@ fn remember_restore(db: &DbHandle, dest: &Path, hash: &str) -> anyhow::Result<()
     if is_sidecar(dest) {
         anyhow::ensure!(!dest.try_exists()?, "An XMP appeared during restore");
         db.remember_restored_sidecar(&sidecar_key(dest), hash)?;
+    }
+    Ok(())
+}
+
+// An explicit restore already saved the exact bytes. Clear the same deletion
+// on other profiles now so their next scan cannot mistake a new edit for a restore.
+fn finish_restored_sidecars(
+    db: &DbHandle,
+    root: &Path,
+    entries: &[ManifestEntry],
+) -> anyhow::Result<()> {
+    let restored: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|m| m.state == "synced" && is_sidecar(&m.rel_path))
+        .map(|m| m.rel_path.to_lowercase())
+        .collect();
+    if !restored.is_empty() {
+        for (kind, id, base, rel) in db.deleted_sidecars()? {
+            let original = cloud::join_rel_path(Path::new(base.trim()), &rel);
+            if truongsync_db::models::relative_normalized(root, &original)
+                .is_some_and(|name| restored.contains(&name.to_lowercase()))
+            {
+                db.mark_sidecar_returned(&kind, &id, &rel)?;
+            }
+        }
     }
     Ok(())
 }

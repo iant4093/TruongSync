@@ -243,6 +243,86 @@ fn end_to_end_multiday_import_geotag_and_tombstone_db() {
 }
 
 #[test]
+fn embedded_xmp_gps_requires_explicit_replacement() {
+    use truongsync_geo::gpx::{TrackPoint, TrackSegment};
+
+    let Some(bin) = truongsync_geo::exiftool::resolve_exiftool_binary(None) else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let jpeg = dir.path().join("camera.JPG");
+    std::fs::write(&jpeg, TINY_JPEG).unwrap();
+    let out = std::process::Command::new(&bin)
+        .args([
+            "-config",
+            "",
+            "-overwrite_original",
+            "-DateTimeOriginal=2026:11:01 10:05:00",
+            "-OffsetTimeOriginal=+05:30",
+            "-XMP-exif:GPSLatitude=45",
+            "-XMP-exif:GPSLongitude=12",
+            "-XMP-exif:GPSAltitude=222",
+        ])
+        .arg(&jpeg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = dir.path().join("Đà Nẵng 01.JPG");
+    std::fs::rename(&jpeg, &path).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut gpx = load_gpx_files(&[]).unwrap();
+    gpx.segments.push(TrackSegment {
+        points: vec![TrackPoint {
+            time_utc: "2026-11-01T04:35:00Z".parse().unwrap(),
+            lat: 37.0,
+            lon: -122.0,
+            ele: None,
+        }],
+    });
+    let preview = |overwrite| {
+        build_geotag_plan(
+            &[path.to_string_lossy().into_owned()],
+            &gpx,
+            0,
+            60,
+            overwrite,
+            &AppSettings::default(),
+        )
+        .unwrap()
+    };
+    let safe = preview(false);
+    assert_eq!((safe.matched_count, safe.already_tagged_count), (0, 1));
+    assert_eq!(safe.items[0].lat, None);
+    let overwrite = preview(true);
+    assert_eq!(overwrite.matched_count, 1);
+    assert!(overwrite.items[0].has_existing_gps);
+
+    let cancel = CancellationToken::new();
+    let write =
+        |items: &[_]| write_geotags_batch(items, None, true, &cancel, |_, _, _| {}).unwrap();
+    // A stale preview must still be safe even with a matching file version.
+    let mut stale = overwrite.items.clone();
+    stale[0].has_existing_gps = false;
+    let blocked = write(&stale);
+    assert_eq!((blocked.tagged_count, blocked.skipped_count), (0, 1));
+    assert!(blocked.updated_records.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let replaced = write(&overwrite.items);
+    assert_eq!(replaced.tagged_count, 1);
+    // A standalone edit with backup updates disabled must stay local.
+    let db = DbHandle::open(&dir.path().join("state.db")).unwrap();
+    replaced.updated_records[0]
+        .remember_edit(&db, false)
+        .unwrap();
+    assert!(db.list_intentional_updates().unwrap().is_empty());
+    assert_ne!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
 fn geotag_refuses_video_and_writes_below_sea_level_altitude_ref() {
     let et = check_exiftool(None);
     if !et.available {

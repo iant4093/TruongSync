@@ -498,22 +498,6 @@ pub fn build_geotag_plan(
                     nearest_point_delta_secs: None,
                 };
             };
-            if has_existing && !overwrite_existing {
-                return PhotoGpsMatch {
-                    path: path_str,
-                    source_version: None,
-                    filename,
-                    media_kind,
-                    capture_time_utc: Some(adjusted.to_rfc3339()),
-                    has_existing_gps: true,
-                    status: MatchStatus::AlreadyTagged,
-                    lat: None,
-                    lon: None,
-                    ele: None,
-                    nearest_point_delta_secs: None,
-                };
-            }
-
             match interpolate_strict_in_range(gpx, adjusted, max_gap_secs) {
                 Some((lat, lon, ele, delta)) => PhotoGpsMatch {
                     path: path_str,
@@ -545,6 +529,19 @@ pub fn build_geotag_plan(
         })
         .collect();
 
+    crate::exiftool::mark_xmp_gps(&mut items, settings.exiftool_path_override.as_deref())?;
+    if !overwrite_existing {
+        for item in &mut items {
+            if item.has_existing_gps && item.capture_time_utc.is_some() {
+                item.status = MatchStatus::AlreadyTagged;
+                item.source_version = None;
+                item.lat = None;
+                item.lon = None;
+                item.ele = None;
+                item.nearest_point_delta_secs = None;
+            }
+        }
+    }
     items.sort_by(|a, b| a.filename.cmp(&b.filename).then(a.path.cmp(&b.path)));
 
     let matched_count = items

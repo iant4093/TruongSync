@@ -346,7 +346,7 @@ impl AppState {
         self.update_running.load(Ordering::SeqCst)
     }
 
-    /// What an automatic update must not cut short, in plain words, or `None` when idle.
+    /// Return the work an update must not cut short, or `None` when idle.
     pub fn busy_reason(&self) -> Option<String> {
         if self.is_import_running() {
             return Some("Photos are being imported".into());
@@ -364,6 +364,17 @@ impl AppState {
             return Some("A job is running".into());
         }
         None
+    }
+
+    fn check_update_idle(&self, auto: bool) -> Result<(), String> {
+        if let Some(reason) = self.busy_reason() {
+            return Err(if auto {
+                format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX)
+            } else {
+                format!("{reason}. Try again when it's done.")
+            });
+        }
+        Ok(())
     }
 
     pub fn is_cloud_locked(&self, profile_id: &str) -> bool {
@@ -1564,8 +1575,6 @@ pub async fn run_import_pipeline(
                     speed_bps: 0,
                 },
             );
-            let dup_set: HashSet<String> =
-                import_res.skipped_duplicate_photo_paths.iter().cloned().collect();
             let db_hook = db.clone();
             match load_gpx_files(&req.gpx_files).and_then(|gpx| {
                 let gt_plan = build_geotag_plan(
@@ -1601,17 +1610,9 @@ pub async fn run_import_pipeline(
                         );
                     },
                     move |rec| {
-                        if let Err(e) = rec.remember_copy(&db_hook) {
-                            tracing::warn!("Could not record tagged copy: {e}");
-                        }
-                        // Persist backfill hashes immediately per file for already-existing duplicates
-                        if dup_set.contains(&rec.path) {
-                            let _ = db_hook.record_intentional_update(
-                                &rec.path,
-                                &rec.pre_md5,
-                                &rec.post_md5,
-                                "gps_backfill",
-                            );
+                        // A freshly reimported photo can already exist on a backup.
+                        if let Err(e) = rec.remember_edit(&db_hook, true) {
+                            tracing::warn!("Could not record GPS edit: {e}");
                         }
                     },
                 )
@@ -2084,18 +2085,8 @@ pub async fn run_geotag(
                 );
             },
             move |rec| {
-                if let Err(e) = rec.remember_copy(&db_hook) {
-                    tracing::warn!("Could not record tagged copy: {e}");
-                }
-                // Persist each `intentional_updates` row immediately after ExifTool updates
-                // the photo on disk so crash/power-loss/cancel never loses backfill hashes.
-                if record_backfill_updates {
-                    let _ = db_hook.record_intentional_update(
-                        &rec.path,
-                        &rec.pre_md5,
-                        &rec.post_md5,
-                        "gps_backfill",
-                    );
+                if let Err(e) = rec.remember_edit(&db_hook, record_backfill_updates) {
+                    tracing::warn!("Could not record GPS edit: {e}");
                 }
             },
         ) {
@@ -2194,7 +2185,12 @@ pub fn save_cloud_profile(
     };
     validate_schedule(&profile.schedule_mode, &profile.schedule_value)?;
     profile.stale_after_days = profile.stale_after_days.max(1);
-    let saved = state.db.upsert_cloud_profile(&profile).map_err(map_err)?;
+    let saved = truongsync_sync::cloud::save_cloud_profile(
+        &state.db,
+        &mut profile,
+        &state.paths.rclone_config_path,
+    )
+    .map_err(map_err)?;
     if !profile.enabled {
         if let Some(ref g) = edit_lock {
             g.suppress_followup_on_cancel();
@@ -2782,16 +2778,7 @@ pub async fn install_native_update(app: AppHandle) -> Result<(), String> {
 /// Installs through the template's `updater.rs`, after checking that no import, sync or backup
 /// would be cut short.
 pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), String> {
-    let busy = app
-        .try_state::<AppState>()
-        .and_then(|state| state.busy_reason());
-    if let Some(reason) = busy {
-        return Err(if auto {
-            format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX)
-        } else {
-            format!("{reason}. Try again when it's done.")
-        });
-    }
+    app.state::<AppState>().check_update_idle(auto)?;
     crate::updater::install_update::<AppState>(app, auto).await
 }
 
@@ -2799,8 +2786,14 @@ impl crate::updater::UpdaterAppState for AppState {
     fn try_lock_update(&self) -> Option<crate::updater::UpdateLockGuard> {
         crate::updater::UpdateLockGuard::try_acquire(&self.update_running)
     }
-    fn enter_update_quiesce(&self) -> crate::updater::UpdateLockGuard {
-        crate::updater::UpdateLockGuard::set_scoped(&self.update_quiescing)
+    fn try_enter_update_quiesce(
+        &self,
+        auto: bool,
+    ) -> Result<crate::updater::UpdateLockGuard, String> {
+        // Block new registrations first, then recheck jobs that started during download.
+        let guard = crate::updater::UpdateLockGuard::set_scoped(&self.update_quiescing);
+        self.check_update_idle(auto)?;
+        Ok(guard)
     }
     fn begin_shutdown(&self) {
         AppState::begin_shutdown(self);
@@ -2810,5 +2803,38 @@ impl crate::updater::UpdaterAppState for AppState {
     }
     fn data_dir(&self) -> &Path {
         &self.home_root
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use crate::updater::UpdaterAppState;
+
+    #[test]
+    fn update_defers_when_an_import_starts_during_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::from_data_dir(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let db = DbHandle::open(&paths.db_path).unwrap();
+        let state = AppState::new(db, paths, tmp.path().to_path_buf(), None);
+        for auto in [false, true] {
+            state.check_update_idle(auto).unwrap();
+            let _download = state.try_lock_update().unwrap();
+            let job = state.try_register_cancel("import-pipeline").unwrap();
+            let import = state.try_lock_import().unwrap();
+            let err = state.try_enter_update_quiesce(auto).err().unwrap();
+            assert!(err.contains("imported"));
+            assert_eq!(err.starts_with(crate::auto_update::BUSY_ERROR_PREFIX), auto);
+            assert!(!job.token.is_cancelled());
+            assert!(!state.is_quiescing());
+            drop(import);
+            drop(job);
+
+            let install = state.try_enter_update_quiesce(auto).unwrap();
+            assert!(state.try_register_cancel("bg-cloud:test").is_none());
+            drop(install);
+            assert!(state.try_register_cancel("bg-cloud:test").is_some());
+        }
     }
 }
