@@ -318,6 +318,8 @@ export interface CloudVerifyReport {
   remote_file_count: number;
   up_to_date_count: number;
   size_only_count: number;
+  unverified_count: number;
+  full_check_download_count: number;
   missing_on_remote: SyncDiffItem[];
   missing_on_local: SyncDiffItem[];
   tombstoned_local: SyncDiffItem[];
@@ -333,6 +335,7 @@ export interface CloudVerifyReport {
 
 export interface CloudSyncResult {
   profile_id: string;
+  unverified_count: number;
   downloaded_count: number;
   uploaded_count: number;
   backfill_replaced_count: number;

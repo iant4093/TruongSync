@@ -150,6 +150,8 @@ export const GeotagView: React.FC = () => {
     }
     const seq = ++previewSeqRef.current;
     const sig = currentSignature;
+    setPlan(null);
+    setPreviewSignature(null);
     setLoading(true);
     setResult(null);
     try {

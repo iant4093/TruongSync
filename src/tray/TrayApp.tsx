@@ -35,24 +35,41 @@ export const TrayApp: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const unlistens = useRef<UnlistenFn[]>([]);
+  const runningIds = useRef(new Set<string>());
+  const jobRequest = useRef(0);
+
+  const refreshJobs = useCallback(async () => {
+    const request = ++jobRequest.current;
+    try {
+      const next = await api.listJobs(5);
+      if (request !== jobRequest.current) return;
+      const ids = new Set(next.filter((j) => j.status === 'running').map((j) => j.id));
+      runningIds.current = ids;
+      setJobs(next);
+      setProgress((current) => (current && ids.has(current.job_id) ? current : null));
+    } catch (err) {
+      if (request === jobRequest.current) {
+        runningIds.current.clear();
+        setError(message(err));
+      }
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!isTauri()) return;
+    void refreshJobs();
     try {
-      const [nextJobs, nextProfiles, nextVolumes] = await Promise.all([
-        api.listJobs(5),
+      const [nextProfiles, nextVolumes] = await Promise.all([
         api.listCloudProfiles(),
         api.listVolumes(),
       ]);
-      setJobs(nextJobs);
       setProfiles(nextProfiles);
       setCards(nextVolumes.filter((v) => v.is_removable && v.has_dcim));
-      if (!nextJobs.some((j) => j.status === 'running')) setProgress(null);
       setError(null);
     } catch (err) {
       setError(message(err));
     }
-  }, []);
+  }, [refreshJobs]);
 
   const visible = useRef(false);
   const stopListening = useCallback(() => {
@@ -67,12 +84,18 @@ export const TrayApp: React.FC = () => {
     if (!isTauri() || visible.current) return;
     visible.current = true;
     const pending = [
-      listen('jobs-updated', () => void refresh()),
+      listen('jobs-updated', () => void refreshJobs()),
       listen('profiles-updated', () => void refresh()),
       listen<DetectedVolume[]>('volumes-changed', (ev) =>
         setCards(ev.payload.filter((v) => v.is_removable && v.has_dcim)),
       ),
-      listen<JobProgressEvent>('job-progress', (ev) => setProgress(ev.payload)),
+      listen<JobProgressEvent>('job-progress', ({ payload }) => {
+        setProgress(payload);
+        if (!runningIds.current.has(payload.job_id)) {
+          runningIds.current.add(payload.job_id);
+          void refreshJobs();
+        }
+      }),
     ];
     void Promise.all(pending).then((fns) => {
       // Hidden again before the listeners were ready: drop them.
@@ -126,8 +149,12 @@ export const TrayApp: React.FC = () => {
             <button
               type="button"
               className="button"
-              disabled={busy || enabledProfiles.length === 0}
-              title={enabledProfiles.length === 0 ? 'No cloud sync is set up' : undefined}
+              disabled={busy || Boolean(running) || enabledProfiles.length === 0}
+              title={
+                enabledProfiles.length === 0
+                  ? 'No cloud sync is set up'
+                  : 'Sync all enabled cloud folders'
+              }
               onClick={() => void run(() => invoke('sync_all_cloud_now'))}
             >
               <CloudUpload size={13} />

@@ -138,7 +138,7 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
             next_stage: string;
           }>('import-stage-complete', (ev) => {
             const { files_transferred, is_move, next_stage } = ev.payload;
-            const verb = is_move ? 'moved' : 'copied';
+            const verb = is_move ? 'transferred' : 'copied';
             notifySuccess(
               `SD card import complete (${files_transferred} file${files_transferred === 1 ? '' : 's'} ${verb}). Starting ${next_stage}…`,
             );

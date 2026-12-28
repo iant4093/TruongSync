@@ -19,7 +19,8 @@
 .preflight-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--n-1e, #1e1e1e); font-size: 12px; }
 .preflight-strip.has-blockers { border-color: #654040; background: var(--danger-bg); }
 .preflight-strip.has-warnings { border-color: #5a5238; background: #2c291f; }
-.chip-button { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-input); color: var(--text-secondary); font-size: 12px; }
+fieldset.card { min-width: 0; padding: 0; margin: 0; }
+.chip-button { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-input); color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
 .chip-button:hover { border-color: var(--n-6a, #6a6a6a); color: var(--text-primary); }
 .chip-button.is-selected { border-color: var(--border-strong); background: rgba(255,255,255,.08); color: var(--text-primary); }
 

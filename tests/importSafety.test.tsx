@@ -42,8 +42,8 @@ const scan = {
   unreadable_files: [],
 };
 
-it('opens Import on card launch, preflights selected dates and drops the preview on a same-letter swap', async () => {
-  const calls = mockCommands({
+function mockImport(commands: Parameters<typeof mockCommands>[0] = {}) {
+  return mockCommands({
     get_bootstrap_info: () => ({ initial_import_volume: card.mount_path, on_battery: false }),
     get_settings: () => ({
       default_import_root: 'D:\\Photos',
@@ -69,10 +69,45 @@ it('opens Import on card launch, preflights selected dates and drops the preview
     ],
     list_cloud_profiles: () => [
       { id: 'other', name: 'Old library', local_root: 'D:\\Photo', enabled: true },
-      { id: 'valid', name: 'My library', local_root: 'D:\\Photos', enabled: true },
+      {
+        id: 'valid',
+        name: 'My library',
+        local_root: 'D:\\Photos',
+        enabled: true,
+        schedule_mode: 'startup',
+        schedule_action: 'sync',
+      },
+      {
+        id: 'manual',
+        name: 'Private',
+        local_root: 'D:\\Photos',
+        enabled: true,
+        schedule_mode: 'manual',
+        schedule_action: 'sync',
+        remote_name: 'onedrive',
+        remote_path: 'Photos',
+      },
+      {
+        id: 'check',
+        name: 'Check only',
+        local_root: 'D:\\Photos',
+        enabled: true,
+        schedule_mode: 'daily',
+        schedule_action: 'check',
+      },
     ],
     list_external_profiles: () => [
       { id: 'old', name: 'Old drive', local_root: 'C:\\Other', enabled: true },
+      {
+        id: 'drive',
+        name: 'Travel backup',
+        local_root: 'D:\\Photos',
+        enabled: true,
+        schedule_mode: 'on_connect',
+        schedule_action: 'check',
+        volume_uuid: 'archive',
+        volume_label: 'USB',
+      },
     ],
     list_jobs: () => [],
     check_tools: () => ({
@@ -92,7 +127,12 @@ it('opens Import on card launch, preflights selected dates and drops the preview
       dest_free_bytes: 9999999,
       required_bytes: convertCoolpixRawToDng ? 8192 : 2200,
     }),
+    ...commands,
   });
+}
+
+it('opens Import on card launch, preflights selected dates and drops the preview on a same-letter swap', async () => {
+  const calls = mockImport();
   useSyncStore.setState({ activeNav: 'cloud' });
   await useSyncStore.getState().init();
   expect(useSyncStore.getState().activeNav).toBe('import');
@@ -131,4 +171,75 @@ it('opens Import on card launch, preflights selected dates and drops the preview
   });
   expect(screen.queryByRole('button', { name: /Import & Move/ })).toBeNull();
   expect(screen.queryByDisplayValue('Trip')).toBeNull();
+});
+
+it('requires explicit backup choices for manual and check-only profiles and locks options during Move', async () => {
+  let finish!: (value: unknown) => void;
+  const calls = mockImport({
+    run_import_pipeline: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  });
+  const store = useSyncStore.getState();
+  await Promise.all([store.refreshSettings(), store.refreshProfiles()]);
+  useSyncStore.setState({ volumes: [card], pendingAutoImportPath: card.mount_path });
+  render(<ImportView />);
+  fireEvent.click(await screen.findByRole('checkbox', { name: '2012-12-07' }));
+  fireEvent.change(screen.getByPlaceholderText('Shoot name for this date'), {
+    target: { value: 'Trip' },
+  });
+  const start = screen.getByRole('button', { name: /Import & Move/ }) as HTMLButtonElement;
+  expect(screen.getByText(/entire folder.*before backups finish/)).toBeTruthy();
+  await waitFor(() => expect(start.disabled).toBe(false));
+  for (const name of [/Private.*onedrive.*Photos/, /Check only/, /Travel backup/]) {
+    expect(screen.getByRole('button', { name }).classList.contains('is-selected')).toBe(false);
+  }
+  fireEvent.click(screen.getByRole('button', { name: /Travel backup/ }));
+  expect(start.disabled).toBe(true);
+  expect(screen.getByText(/Travel backup.*disconnected/)).toBeTruthy();
+  const backup = {
+    ...card,
+    mount_path: 'X:\\',
+    volume_uuid: 'ARCHIVE',
+    label: 'USB',
+    has_dcim: false,
+  };
+  act(() => useSyncStore.setState({ volumes: [card, { ...backup, writable: false }] }));
+  expect(start.disabled).toBe(true);
+  expect(screen.getByText(/Travel backup.*read-only/)).toBeTruthy();
+  act(() => useSyncStore.setState({ volumes: [card, backup] }));
+  await waitFor(() => expect(start.disabled).toBe(false));
+  fireEvent.click(start);
+  expect(calls).toContainEqual([
+    'run_import_pipeline',
+    {
+      req: expect.objectContaining({
+        is_move: true,
+        cloud_profile_ids: ['valid'],
+        external_profile_ids: ['drive'],
+      }),
+    },
+  ]);
+  for (const input of [
+    screen.getByDisplayValue('Trip'),
+    screen.getByRole('checkbox', { name: /Convert Coolpix/ }),
+    screen.getByRole('button', { name: /Travel backup/ }),
+  ]) {
+    expect(input.matches(':disabled')).toBe(true);
+  }
+  await act(async () =>
+    finish({
+      ejected: true,
+      import: {
+        files_moved: 1,
+        files_skipped: 0,
+        files_failed: 0,
+        bytes_transferred: 8192,
+        duration_ms: 50,
+      },
+      notes: [],
+    }),
+  );
+  expect(await screen.findByText(/Import finished/)).toBeTruthy();
 });

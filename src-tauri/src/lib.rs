@@ -129,7 +129,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         app.handle(),
         &[
             tray::Item::new("import", "Import SD Card…"),
-            tray::Item::new("sync_cloud", "Sync Google Drive Now"),
+            tray::Item::new("sync_cloud", "Sync All Enabled Cloud Folders Now"),
         ],
         |app, id| match id {
             "import" => {

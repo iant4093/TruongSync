@@ -14,7 +14,7 @@ import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../sto
 import { useSyncStore } from '../../store/useSyncStore';
 import type { ExternalProfile, ExternalVerifyReport } from '../../types/api';
 import { Dropdown } from '../Dropdown';
-import { EjectIcon, FreshnessBadge } from '../syncUi';
+import { backupVolume, DifferenceTable, EjectIcon, FreshnessBadge } from '../syncUi';
 import { Badge, EmptyState, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 
 const BLANK_EXTERNAL: ExternalProfile = {
@@ -51,25 +51,9 @@ function externalVerifyStamp(p: ExternalProfile): string {
   ]);
 }
 
-function driveActionLabel(direction: string): string {
-  switch (direction) {
-    case 'push':
-      return 'Copy to Drive';
-    case 'pull':
-      return 'Copy from Drive';
-    case 'backfill_replace':
-      return 'Update';
-    case 'tombstone_restore':
-      return 'Restore';
-    case 'conflict':
-      return 'Conflict';
-    default:
-      return direction.replace(/_/g, ' ');
-  }
-}
-
 export const DriveBackupView: React.FC = () => {
   const externalProfiles = useSyncStore((s) => s.externalProfiles);
+  const reminderDays = useSyncStore((s) => s.settings?.stale_warning_days);
   const volumes = useSyncStore((s) => s.volumes);
   const refreshVolumes = useSyncStore((s) => s.refreshVolumes);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
@@ -91,13 +75,7 @@ export const DriveBackupView: React.FC = () => {
       for (const id of Object.keys(prev)) {
         if (busyMap[id] === 'verify') continue;
         const p = externalProfiles.find((e) => e.id === id);
-        const connected = p
-          ? volumes.some((v) =>
-              p.volume_uuid
-                ? v.volume_uuid.toLowerCase() === p.volume_uuid.toLowerCase()
-                : Boolean(p.volume_label) && v.label.toLowerCase() === p.volume_label.toLowerCase(),
-            )
-          : false;
+        const connected = p && backupVolume(p, volumes);
         if (!p || !connected || externalVerifyStamp(p) !== reportSyncStamps[id]) {
           delete next[id];
           changed = true;
@@ -116,6 +94,7 @@ export const DriveBackupView: React.FC = () => {
     const firstExt = volumes.find((v) => !v.has_dcim);
     openEditor({
       ...BLANK_EXTERNAL,
+      stale_after_days: reminderDays ?? BLANK_EXTERNAL.stale_after_days,
       volume_uuid: firstExt?.volume_uuid ?? '',
       volume_label: firstExt?.label ?? '',
     });
@@ -131,13 +110,6 @@ export const DriveBackupView: React.FC = () => {
       return { ...prev, [id]: kind };
     });
   };
-
-  const matchVolume = (p: ExternalProfile) =>
-    volumes.find((v) =>
-      p.volume_uuid
-        ? v.volume_uuid.toLowerCase() === p.volume_uuid.toLowerCase()
-        : Boolean(p.volume_label) && v.label.toLowerCase() === p.volume_label.toLowerCase(),
-    );
 
   const handleSave = async () => {
     if (!editing) return;
@@ -545,7 +517,7 @@ export const DriveBackupView: React.FC = () => {
       ) : (
         <div className="stack-md">
           {externalProfiles.map((p) => {
-            const vol = matchVolume(p);
+            const vol = backupVolume(p, volumes);
             const rep = reports[p.id];
             const busyKind = busyMap[p.id];
             const isBusy = Boolean(busyKind);
@@ -711,54 +683,7 @@ export const DriveBackupView: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                    {(listTotal(rep, 'to_push') > 0 ||
-                      listTotal(rep, 'to_pull') > 0 ||
-                      listTotal(rep, 'backfill_updates') > 0 ||
-                      listTotal(rep, 'conflicts') > 0) && (
-                      <div className="data-table-wrap">
-                        <table className="data-table">
-                          <thead>
-                            <tr>
-                              <th>Action</th>
-                              <th>Path</th>
-                              <th>Size</th>
-                              <th>Notes</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {[
-                              ...rep.backfill_updates,
-                              ...rep.to_pull,
-                              ...rep.to_push,
-                              ...rep.conflicts,
-                            ]
-                              .slice(0, 150)
-                              .map((d) => (
-                                <tr key={`${d.direction}:${d.rel_path}`}>
-                                  <td>
-                                    <Badge
-                                      tone={
-                                        d.direction === 'conflict'
-                                          ? 'danger'
-                                          : d.direction === 'backfill_replace'
-                                            ? 'ok'
-                                            : 'info'
-                                      }
-                                    >
-                                      {driveActionLabel(d.direction)}
-                                    </Badge>
-                                  </td>
-                                  <td className="mono">{d.rel_path}</td>
-                                  <td className="mono tabular">
-                                    {formatBytes(d.local_bytes ?? d.remote_bytes)}
-                                  </td>
-                                  <td className="muted">{d.note ?? '—'}</td>
-                                </tr>
-                              ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                    <DifferenceTable key={rep.checked_at} report={rep} />
                   </div>
                 )}
               </div>

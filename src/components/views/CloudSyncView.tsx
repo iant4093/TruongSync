@@ -19,7 +19,7 @@ import { useSyncStore } from '../../store/useSyncStore';
 import type { CloudProfile, CloudVerifyReport } from '../../types/api';
 import { Dropdown } from '../Dropdown';
 import { Badge, EmptyState, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
-import { FreshnessBadge } from '../syncUi';
+import { DifferenceTable, FreshnessBadge } from '../syncUi';
 
 type CloudProvider = 'drive' | 'onedrive' | 'dropbox';
 
@@ -33,7 +33,7 @@ const BLANK_PROFILE: CloudProfile = {
   id: '',
   name: 'Photo Library Backup',
   local_root: '',
-  remote_name: 'gdrive',
+  remote_name: '',
   remote_path: 'Photo Backups',
   direction: 'two_way_additive',
   enabled: true,
@@ -62,28 +62,11 @@ function cloudVerifyStamp(p: CloudProfile): string {
   ]);
 }
 
-function cloudActionLabel(direction: string): string {
-  switch (direction) {
-    case 'upload':
-      return 'Upload';
-    case 'download':
-      return 'Download';
-    case 'backfill_replace':
-      return 'Update';
-    case 'duplicate_elsewhere':
-      return 'Duplicate';
-    case 'tombstone_restore':
-      return 'Restore';
-    case 'conflict':
-      return 'Conflict';
-    default:
-      return direction.replace(/_/g, ' ');
-  }
-}
-
 export const CloudSyncView: React.FC = () => {
   const cloudProfiles = useSyncStore((s) => s.cloudProfiles);
+  const reminderDays = useSyncStore((s) => s.settings?.stale_warning_days);
   const tools = useSyncStore((s) => s.tools);
+  const accounts = tools?.rclone_remotes ?? [];
   const toolsReady = useSyncStore((s) => s.toolsChecked || s.tools !== null);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
   const refreshTools = useSyncStore((s) => s.refreshTools);
@@ -128,7 +111,8 @@ export const CloudSyncView: React.FC = () => {
   const openNewProfile = () =>
     openEditor({
       ...BLANK_PROFILE,
-      remote_name: tools?.rclone_remotes[0] ?? 'gdrive',
+      remote_name: accounts.length === 1 ? accounts[0] : '',
+      stale_after_days: reminderDays ?? BLANK_PROFILE.stale_after_days,
     });
 
   const setProfileBusy = (id: string, kind: 'verify' | 'sync' | null) => {
@@ -187,7 +171,7 @@ export const CloudSyncView: React.FC = () => {
   const handleSaveProfile = async () => {
     if (!editing) return;
     if (!editing.name.trim() || !editing.local_root.trim() || !editing.remote_name.trim()) {
-      notifyError('Name, local folder, and remote name are required.');
+      notifyError('Name, local folder, and cloud account are required.');
       return;
     }
     if (editing.schedule_mode === 'daily') {
@@ -231,14 +215,15 @@ export const CloudSyncView: React.FC = () => {
   };
 
   const handleVerify = async (profileId: string, deepMd5 = false) => {
-    const count = verifyReports[profileId]?.size_only_count ?? 0;
+    const previous = verifyReports[profileId];
+    const count = previous?.full_check_download_count ?? previous?.size_only_count ?? 0;
     if (
       deepMd5 &&
       count > 0 &&
       !(await confirmAction(
         `Download ${count.toLocaleString()} file(s) for comparison?`,
         'Full Check',
-        'This provider does not supply matching checksums. TruongSync will read these files over the network without saving extra copies. This can use a lot of data.',
+        'This provider does not supply matching checksums. Full Check reads files over the network, including files only in the backup. This can use a lot of data. No extra copies are saved.',
         'primary',
       ))
     )
@@ -267,7 +252,7 @@ export const CloudSyncView: React.FC = () => {
         const dupCount = listTotal(rep, 'cross_path_duplicates');
         const dupSuffix =
           dupCount > 0
-            ? `, ${dupCount} duplicate${dupCount === 1 ? '' : 's'} already on Drive (skipped)`
+            ? `, ${dupCount} duplicate${dupCount === 1 ? '' : 's'} already in the cloud (skipped)`
             : '';
         const summary = [
           `${rep.up_to_date_count.toLocaleString()} up to date`,
@@ -293,7 +278,8 @@ export const CloudSyncView: React.FC = () => {
         }
       }
     } catch (err) {
-      notifyError(err, 'Verify failed');
+      if (/cancelled/i.test(String(err))) notifyInfo('Cloud check cancelled.');
+      else notifyError(err, 'Verify failed');
     } finally {
       setProfileBusy(profileId, null);
     }
@@ -327,14 +313,18 @@ export const CloudSyncView: React.FC = () => {
             }`;
       const dupSkipped = res.skipped_duplicates ?? 0;
       const dupNote =
-        dupSkipped > 0 ? `, ${dupSkipped} already on Drive at another path (skipped)` : '';
+        dupSkipped > 0 ? `, ${dupSkipped} already in the cloud at another path (skipped)` : '';
       if (res.failed_count > 0 || res.conflicts_count > 0) {
         notifyError(
           `${summary} (${res.failed_count} failed, ${res.conflicts_count} conflict(s) skipped safely${dupNote}).`,
         );
+      } else if (res.unverified_count > 0) {
+        notifyInfo(
+          `${summary}. ${res.unverified_count} file(s) still need verification. Choose Check, then Full Check.`,
+        );
       } else if (dupSkipped > 0) {
         notifyInfo(
-          `${summary} (${dupSkipped} duplicate${dupSkipped === 1 ? '' : 's'} already on Drive at another path — skipped).`,
+          `${summary} (${dupSkipped} duplicate${dupSkipped === 1 ? '' : 's'} already in the cloud at another path — skipped).`,
         );
       } else {
         notifySuccess(`${summary}.`);
@@ -347,7 +337,7 @@ export const CloudSyncView: React.FC = () => {
       await refreshProfiles();
       await refreshJobs();
     } catch (err) {
-      notifyError(err, restoreMode ? 'Restore failed' : 'Google Drive sync failed');
+      notifyError(err, restoreMode ? 'Restore failed' : 'Cloud sync failed');
     } finally {
       setProfileBusy(profile.id, null);
     }
@@ -357,7 +347,7 @@ export const CloudSyncView: React.FC = () => {
     const ok = await confirmAction(
       `Remove cloud profile "${profile.name}"?`,
       'Remove Profile',
-      'Only removes the sync configuration from TruongSync. No local or Google Drive files are deleted.',
+      'Only removes the sync configuration from TruongSync. No local or cloud files are deleted.',
     );
     if (!ok) return;
     try {
@@ -582,15 +572,26 @@ export const CloudSyncView: React.FC = () => {
             </div>
             <div className="grid-3">
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Google Drive Account</span>
-                <input
-                  className="text-input mono"
-                  value={editing.remote_name}
-                  onChange={(e) => setEditing({ ...editing, remote_name: e.target.value })}
-                />
+                <span>Cloud account</span>
+                {accounts.length ? (
+                  <Dropdown
+                    label="Cloud account"
+                    value={editing.remote_name}
+                    placeholder={editing.remote_name || 'Choose account…'}
+                    options={accounts.map((name) => [name, name] as const)}
+                    onChange={(remote_name) => setEditing({ ...editing, remote_name })}
+                  />
+                ) : (
+                  <input
+                    className="text-input mono"
+                    value={editing.remote_name}
+                    placeholder="Account name"
+                    onChange={(e) => setEditing({ ...editing, remote_name: e.target.value })}
+                  />
+                )}
               </div>
               <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>Folder on Google Drive</span>
+                <span>Cloud folder</span>
                 <input
                   className="text-input mono"
                   value={editing.remote_path}
@@ -765,6 +766,19 @@ export const CloudSyncView: React.FC = () => {
                     >
                       <ShieldCheck size={14} /> {busyKind === 'verify' ? 'Checking…' : 'Check'}
                     </button>
+                    {busyKind === 'verify' && (
+                      <button
+                        type="button"
+                        className="button button-danger-quiet"
+                        onClick={() =>
+                          void api
+                            .cancelActiveJob('verify-cloud:' + p.id)
+                            .catch((err) => notifyError(err, 'Could not cancel check'))
+                        }
+                      >
+                        Cancel Check
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="button"
@@ -826,7 +840,7 @@ export const CloudSyncView: React.FC = () => {
                         )}
                         <Badge>↑ {listTotal(report, 'missing_on_remote')} to upload</Badge>
                         {!isPushOnly && (
-                          <Badge>↓ {listTotal(report, 'missing_on_local')} new on Drive</Badge>
+                          <Badge>↓ {listTotal(report, 'missing_on_local')} new in cloud</Badge>
                         )}
                         {listTotal(report, 'backfill_updates') > 0 && (
                           <Badge>{listTotal(report, 'backfill_updates')} updates</Badge>
@@ -845,7 +859,7 @@ export const CloudSyncView: React.FC = () => {
                         )}
                         {listTotal(report, 'duplicate_remote_paths') > 0 && (
                           <Badge tone="warn">
-                            {listTotal(report, 'duplicate_remote_paths')} duplicate Drive paths
+                            {listTotal(report, 'duplicate_remote_paths')} duplicate cloud paths
                           </Badge>
                         )}
                       </div>
@@ -872,56 +886,7 @@ export const CloudSyncView: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                    {(listTotal(report, 'missing_on_remote') > 0 ||
-                      listTotal(report, 'missing_on_local') > 0 ||
-                      listTotal(report, 'backfill_updates') > 0 ||
-                      listTotal(report, 'conflicts') > 0 ||
-                      listTotal(report, 'cross_path_duplicates') > 0) && (
-                      <div className="data-table-wrap">
-                        <table className="data-table">
-                          <thead>
-                            <tr>
-                              <th>Action</th>
-                              <th>Path</th>
-                              <th>Size</th>
-                              <th>Notes</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {[
-                              ...report.backfill_updates,
-                              ...report.missing_on_local,
-                              ...report.missing_on_remote,
-                              ...(report.cross_path_duplicates ?? []),
-                              ...report.conflicts,
-                            ]
-                              .slice(0, 150)
-                              .map((d) => (
-                                <tr key={`${d.direction}:${d.rel_path}`}>
-                                  <td>
-                                    <Badge
-                                      tone={
-                                        d.direction === 'conflict'
-                                          ? 'danger'
-                                          : d.direction === 'duplicate_elsewhere'
-                                            ? 'warn'
-                                            : 'muted'
-                                      }
-                                    >
-                                      {cloudActionLabel(d.direction)}
-                                    </Badge>
-                                  </td>
-                                  <td className="mono">{d.rel_path}</td>
-                                  <td className="mono tabular">
-                                    {formatBytes(d.local_bytes ?? d.remote_bytes)}
-                                  </td>
-                                  <td className="muted">{d.note ?? '—'}</td>
-                                </tr>
-                              ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                    <DifferenceTable key={report.checked_at} report={report} />
                   </div>
                 )}
               </div>

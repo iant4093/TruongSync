@@ -898,6 +898,15 @@ pub fn run_selected_preflight(
     {
         warnings.push("Incomplete Coolpix JPEG detected. Affected pairs will stay on the card. Check them before retrying.".into());
     }
+    if convert
+        && scan.files.iter().any(|f| {
+            f.is_coolpix_raw
+                && f.companion_jpg_path.is_none()
+                && dates.is_none_or(|selected| selected.contains(&f.captured_date))
+        })
+    {
+        warnings.push("A Coolpix companion JPEG is missing. Its DNG will have estimated white balance and no capture time for GPS. The original RAW will stay on the card.".into());
+    }
     if !scan.zero_byte_files.is_empty() {
         warnings.push(format!(
             "{} file(s) on the card are 0 bytes (possible interrupted write or card issue).",
@@ -1233,6 +1242,12 @@ where
         .thread_name(|i| format!("ts-ingest-{i}"))
         .build()
         .context("failed to build ingest thread pool")?;
+    // A duplicate is also a GPS target. Even a numbered copy or hard link must
+    // never point at one of this import's originals.
+    let original_ids: HashSet<_> = plan
+        .iter()
+        .filter_map(|p| p.source_stamp.map(|s| s.id))
+        .collect();
     // Pair both directions before any writes. A locked or replaced JPEG must
     // prevent RAW conversion, and a locked RAW must leave its JPEG on the card.
     let mut pairs = HashMap::new();
@@ -1312,6 +1327,15 @@ where
 
         let mut copies =
             reserve_destinations(&mut sources, &reserved, &numbered, cancel, buf, tagged_copy)?;
+        for copy in copies.iter_mut().filter(|c| c.duplicate) {
+            let stamp = FileStamp::read(&copy.dest)?;
+            if original_ids.contains(&stamp.id) {
+                return Err(anyhow!(
+                    "Destination is an original file. Choose another folder for the import."
+                ));
+            }
+            copy.stamp = Some(stamp);
+        }
         for (pos, copy) in copies.iter_mut().enumerate() {
             if cancel.is_cancelled() {
                 return Err(anyhow!("Cancelled"));
@@ -1329,7 +1353,7 @@ where
                     transfer_single_file(src, &copy.dest, verify, cancel, buf)?;
                 }
             }
-            if is_move {
+            if is_move && !copy.duplicate {
                 copy.stamp = Some(FileStamp::read(&copy.dest)?);
             }
             if !copy.duplicate {
@@ -1460,7 +1484,9 @@ where
                 }
             } else {
                 // Skipped duplicates stay on the card. Keep their companion too.
-                if is_move && !keep_pair {
+                let missing_jpeg =
+                    item.convert_coolpix_to_dng && item.companion_source_path.is_none();
+                if is_move && !keep_pair && !missing_jpeg {
                     let remove = copy.check_move(item, group.len() > 1).and_then(|()| {
                         std::fs::remove_file(&item.source_path)
                             .context("Could not remove the original")
@@ -2129,6 +2155,83 @@ mod tests {
         assert_eq!(scan.unreadable_files.len(), 1);
         assert!(scan.unreadable_files[0].contains("DSCN0020.RAW"));
         assert_eq!(scan.files.len(), 1);
+    }
+
+    #[test]
+    fn copy_never_passes_an_original_to_inline_gps() {
+        let library = tempdir().unwrap();
+        let src = library.path().join("Trip/JPEG");
+        std::fs::create_dir_all(&src).unwrap();
+        let photo = src.join("DSCN0020.JPG");
+        std::fs::write(&photo, COMPANION).unwrap();
+        let plan = test_plan(&src, library.path());
+        let result =
+            execute_import_plan(&plan, false, 2, false, &CancellationToken::new(), |_| {}).unwrap();
+        assert_eq!(result.files_failed, 1);
+        assert!(result.dest_photo_paths.is_empty());
+        assert_eq!(std::fs::read(&photo).unwrap(), COMPANION);
+
+        let other = tempdir().unwrap();
+        let destination = other.path().join("Trip/JPEG");
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("DSCN0020.JPG"), b"another shoot").unwrap();
+        std::fs::hard_link(&photo, destination.join("DSCN0020_1.JPG")).unwrap();
+        let result = execute_import_plan(
+            &test_plan(&src, other.path()),
+            false,
+            2,
+            false,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(result.files_failed, 1);
+        assert!(result.dest_photo_paths.is_empty());
+        assert_eq!(std::fs::read(&photo).unwrap(), COMPANION);
+    }
+
+    #[test]
+    fn coolpix_move_warns_and_keeps_an_unpaired_raw_until_the_jpeg_returns() {
+        let card = tempdir().unwrap();
+        let library = tempdir().unwrap();
+        let raw = card.path().join("DSCN0020.RAW");
+        let pixels = make_test_coolpix_raw(32, 24, 72);
+        std::fs::write(&raw, &pixels).unwrap();
+        let scan = scan_media_source(card.path(), &AppSettings::default()).unwrap();
+        let check = run_preflight_checks(&scan, library.path(), true);
+        assert!(check
+            .warnings
+            .iter()
+            .any(|w| w.contains("missing") && w.contains("JPEG")));
+        assert!(
+            run_selected_preflight(&scan, library.path(), true, None, false)
+                .warnings
+                .is_empty()
+        );
+        let run = || {
+            execute_import_plan(
+                &test_plan(card.path(), library.path()),
+                true,
+                2,
+                true,
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap()
+        };
+        let first = run();
+        assert_eq!((first.files_failed, first.files_moved), (0, 1));
+        assert!(Path::new(&first.dest_photo_paths[0]).is_file());
+        assert_eq!(std::fs::read(&raw).unwrap(), pixels);
+        assert_eq!(run().files_skipped, 1);
+        std::fs::write(card.path().join("DSCN0020.JPG"), COMPANION).unwrap();
+        let retry = run();
+        assert_eq!((retry.files_failed, retry.files_moved), (0, 2));
+        assert!(retry
+            .dest_photo_paths
+            .iter()
+            .all(|p| p.contains("DSCN0020_1.")));
+        assert!(!raw.exists());
     }
 
     #[test]

@@ -323,14 +323,27 @@ export const JobInspectorDrawer: React.FC = () => {
                 {items.map((it) => (
                   <div key={it.id} className="panel" style={{ padding: 8, fontSize: 11 }}>
                     <div className="row-between">
-                      <Badge tone={it.status === 'failed' ? 'danger' : 'ok'}>{it.status}</Badge>
+                      <Badge
+                        tone={
+                          it.status === 'failed' ? 'danger' : it.status === 'review' ? 'warn' : 'ok'
+                        }
+                      >
+                        {it.status}
+                      </Badge>
                       <span className="muted">{it.stage}</span>
                     </div>
                     <div className="mono" style={{ marginTop: 4, wordBreak: 'break-all' }}>
                       {it.source_path}
                     </div>
                     {it.message && (
-                      <div style={{ color: 'var(--danger-text)', marginTop: 3 }}>{it.message}</div>
+                      <div
+                        style={{
+                          color: it.status === 'review' ? 'var(--warn-text)' : 'var(--danger-text)',
+                          marginTop: 3,
+                        }}
+                      >
+                        {it.message}
+                      </div>
                     )}
                   </div>
                 ))}
