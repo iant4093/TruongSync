@@ -61,44 +61,88 @@ fn is_sidecar(path: impl AsRef<Path>) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
 }
 
-// A replacement XMP belongs with its photo. Wait for the whole scan, since
-// either "shot.xmp" or "shot.dng.xmp" can sort before the conflicting file.
-fn hold_conflicted_sidecars(
+// Wait for the whole scan. Either "shot.xmp" or "shot.dng.xmp" can sort
+// before its photo, and edits can be new on either side.
+fn hold_conflicted_sidecars<'a>(
+    backup_only: impl Iterator<Item = &'a String>,
+    unverified: &[&str],
+    uploads: &mut Vec<cloud::SyncDiffItem>,
+    downloads: &mut Vec<cloud::SyncDiffItem>,
     updates: &mut Vec<cloud::SyncDiffItem>,
     conflicts: &mut Vec<cloud::SyncDiffItem>,
     pending_bytes: &mut u64,
 ) {
-    if conflicts.is_empty() || updates.is_empty() {
+    if uploads.is_empty() && downloads.is_empty() && updates.is_empty() {
         return;
     }
+    // Moving only the local photo aside leaves its edits behind. Don't put
+    // those edits on the backup or restore a different photo next to them.
+    let sidecars: HashMap<_, _> = uploads
+        .iter()
+        .chain(downloads.iter())
+        .chain(updates.iter())
+        .chain(conflicts.iter())
+        .map(|item| (item.rel_path.as_str(), item.local_bytes.is_some()))
+        .chain(unverified.iter().map(|&path| (path, true)))
+        .filter(|(path, _)| is_sidecar(path))
+        .map(|(path, local)| (PathBuf::from(path.to_lowercase()), local))
+        .collect();
+    if sidecars.is_empty() {
+        return;
+    }
+
     let mut blocked = HashSet::new();
     let settings = truongsync_db::models::AppSettings::default();
-    for conflict in conflicts.iter() {
-        let name = conflict.rel_path.to_lowercase();
-        let path = Path::new(&name);
+    let mut check_photo = |name: &str, conflicted: bool| {
+        let path = Path::new(name);
         if name.ends_with(".raw")
             || truongsync_ingest::transfer::classify_extension(path, &settings).is_some()
         {
-            blocked.insert(path.with_extension("xmp"));
-            blocked.insert(PathBuf::from(format!("{name}.xmp")));
+            let edits = [
+                path.with_extension("xmp"),
+                PathBuf::from(format!("{name}.xmp")),
+            ];
+            if edits
+                .iter()
+                .any(|p| sidecars.get(p).is_some_and(|&local| conflicted || local))
+            {
+                blocked.extend(edits);
+                blocked.insert(path.to_owned());
+            }
+        }
+    };
+    // A size-only match cannot establish which shot these edits belong to.
+    for path in conflicts
+        .iter()
+        .map(|i| i.rel_path.as_str())
+        .chain(unverified.iter().copied())
+    {
+        check_photo(&path.to_lowercase(), true);
+    }
+    // Upload-only scans can omit backup-only photos from the transfer lists.
+    if sidecars.values().any(|&local| local) {
+        for name in backup_only {
+            check_photo(name, false);
         }
     }
-    updates.retain(|item| {
-        if !is_sidecar(&item.rel_path)
-            || !blocked.contains(Path::new(&item.rel_path.to_lowercase()))
-        {
-            return true;
-        }
-        *pending_bytes = pending_bytes.saturating_sub(item.local_bytes.unwrap_or(0));
-        conflicts.push(cloud::SyncDiffItem {
-            direction: "conflict".into(),
-            note: Some(
-                "The matching photo has a conflict. Both sets of XMP edits were kept.".into(),
-            ),
-            ..item.clone()
+    if blocked.is_empty() {
+        return;
+    }
+    for transfers in [uploads, downloads, updates] {
+        transfers.retain(|item| {
+            if !blocked.contains(Path::new(&item.rel_path.to_lowercase())) {
+                return true;
+            }
+            let bytes = item.local_bytes.or(item.remote_bytes).unwrap_or(0);
+            *pending_bytes = pending_bytes.saturating_sub(bytes);
+            conflicts.push(cloud::SyncDiffItem {
+                direction: "conflict".into(),
+                note: Some("Photo and XMP kept separate. Run Full Check for unverified files. To restore, move both local copies aside first.".into()),
+                ..item.clone()
+            });
+            false
         });
-        false
-    });
+    }
 }
 
 // A new upload may already include the GPS edit. Only settle a target after
