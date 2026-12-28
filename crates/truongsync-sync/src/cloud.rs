@@ -1577,7 +1577,7 @@ fn verify_cloud_inner(
     let mut cross_path_duplicates = Vec::new();
     let mut up_to_date_count = 0usize;
     let mut size_only_count = 0usize;
-    let mut unverified_count = 0usize;
+    let mut unverified = Vec::new();
     let mut pending_bytes = 0u64;
     let mut new_tombstones = Vec::new();
     let mut transfer_hashes = HashMap::new();
@@ -1916,7 +1916,7 @@ fn verify_cloud_inner(
                         if previous
                             .is_none_or(|m| m.md5_hash.is_none() || m.size_bytes != r.size as i64)
                         {
-                            unverified_count += 1;
+                            unverified.push(rel.as_str());
                         }
                     }
                     record_match(rel, l, r, &mut manifest_changes);
@@ -1945,7 +1945,18 @@ fn verify_cloud_inner(
         }
     }
 
-    crate::hold_conflicted_sidecars(&mut backfill_updates, &mut conflicts, &mut pending_bytes);
+    let unverified_count = unverified.len();
+    crate::hold_conflicted_sidecars(
+        remote_lower_groups
+            .keys()
+            .filter(|name| !local_lower_groups.contains_key(*name)),
+        &unverified,
+        &mut missing_on_remote,
+        &mut missing_on_local,
+        &mut backfill_updates,
+        &mut conflicts,
+        &mut pending_bytes,
+    );
     db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
         db.upsert_manifest_entries(&first_sync_tombstones)?;

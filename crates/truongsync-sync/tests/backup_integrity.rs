@@ -303,6 +303,128 @@ fn a_conflicted_photo_keeps_its_backup_edits_until_resolved() {
 }
 
 #[test]
+fn photo_conflicts_hold_new_xmp_uploads_downloads_and_restores() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let lib = Library::new();
+        let photo = "DSCN0020.DNG";
+        let local_edit = "dscn0020.XMP";
+        let backup_edit = "DSCN0020.DNG.xmp";
+        lib.write(photo, "shot A", 1_700_000_000);
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+
+        lib.write(photo, "shot B", 1_700_000_010);
+        lib.write(local_edit, XMP, 1_700_000_010);
+        fs::write(lib.backup.join(backup_edit), XMP).unwrap();
+        lib.write("other.jpg", "unrelated", 1_700_000_010);
+        assert_eq!(lib.sync(cloud, false), (0, 3));
+        lib.assert_backup("other.jpg", "unrelated");
+        assert_eq!(lib.sync(cloud, true), (0, 3));
+        assert!(!lib.backup.join(local_edit).exists());
+        assert!(!lib.local.join(backup_edit).exists());
+        lib.assert_backup(backup_edit, XMP);
+
+        lib.write(photo, "shot A", 1_700_000_020);
+        assert_eq!(lib.sync(cloud, false), (1, 0));
+        lib.assert_backup(local_edit, XMP);
+        assert_eq!(
+            fs::read_to_string(lib.local.join(backup_edit)).unwrap(),
+            XMP
+        );
+    }
+}
+
+#[test]
+fn upload_only_never_attaches_a_lone_xmp_to_an_existing_backup_photo() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let mut lib = Library::new();
+        lib.drive.direction = "push_only".into();
+        lib.cloud.direction = "push_only".into();
+        let photo = "DSCN0020.DNG";
+        let edit = "DSCN0020.DNG.xmp";
+        fs::write(lib.backup.join(photo), "shot A").unwrap();
+        lib.write(edit, XMP, 1_700_000_000);
+        lib.write("other.jpg", "safe", 1_700_000_000);
+
+        // The first quick scan has no saved history for the backup-only photo.
+        let (conflicts, pending) = if cloud {
+            let check = lib.check(false);
+            (check.conflicts, check.pending_bytes)
+        } else {
+            let check = verify_external_roots(
+                &lib.drive,
+                &lib.local,
+                &lib.backup,
+                &lib.db,
+                false,
+                false,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            (check.conflicts, check.pending_bytes)
+        };
+        assert_eq!(pending, 4);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].rel_path, edit);
+        assert_eq!(lib.sync(cloud, false), (0, 1));
+        lib.assert_backup("other.jpg", "safe");
+        assert!(!lib.backup.join(edit).exists());
+        assert_eq!(lib.sync(cloud, true), (0, 2));
+        assert!(!lib.local.join(photo).exists());
+    }
+}
+
+#[test]
+fn moving_a_conflicted_photo_aside_keeps_its_xmp_separate_until_recovery() {
+    for cloud in [false, true] {
+        if cloud && resolve_rclone_binary(None).is_none() {
+            continue;
+        }
+        let mut lib = Library::new();
+        let photo = "DSCN0020.DNG";
+        let edit = "DSCN0020.xmp";
+        let other = XMP.replace("Rating=\"1\"", "Rating=\"5\"");
+        lib.write(photo, "shot A", 1_700_000_000);
+        lib.write(edit, XMP, 1_700_000_000);
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        lib.write(photo, "shot B", 1_700_000_010);
+        lib.write(edit, &other, 1_700_000_010);
+        assert_eq!(lib.full_conflicts(cloud), 2);
+        fs::rename(lib.local.join(photo), lib.dir.path().join(photo)).unwrap();
+
+        // Neither a scheduled sync nor an immediate Restore should pair shot A with B's edits.
+        if !cloud {
+            assert_eq!(lib.sync(cloud, false), (0, 1));
+        }
+        lib.db = DbHandle::open(&lib.dir.path().join("state.db")).unwrap();
+        assert_eq!(lib.sync(cloud, true), (0, 2));
+        assert_eq!(lib.sync(cloud, false), (0, 1));
+        assert!(!lib.local.join(photo).exists());
+        lib.assert_backup(photo, "shot A");
+        lib.assert_backup(edit, XMP);
+        assert_eq!(fs::read_to_string(lib.local.join(edit)).unwrap(), other);
+
+        // Move the matching edits aside too. Restore can now bring back the intact pair.
+        fs::rename(lib.local.join(edit), lib.dir.path().join(edit)).unwrap();
+        assert_eq!(lib.sync(cloud, true), (2, 0));
+        assert_eq!(fs::read_to_string(lib.local.join(photo)).unwrap(), "shot A");
+        assert_eq!(fs::read_to_string(lib.local.join(edit)).unwrap(), XMP);
+        lib.write(edit, &other, 1_700_000_030);
+        assert_eq!(lib.sync(cloud, false), (0, 0));
+        lib.assert_backup(edit, &other);
+        // An unchanged sidecar is safe when just the photo needs recovery.
+        fs::remove_file(lib.local.join(photo)).unwrap();
+        assert_eq!(lib.sync(cloud, true), (1, 0));
+        assert_eq!(fs::read_to_string(lib.local.join(edit)).unwrap(), other);
+    }
+}
+
+#[test]
 fn drive_never_replaces_originals_or_independently_edited_sidecars() {
     let lib = Library::new();
     exercise_edits(&lib, || {
@@ -1328,6 +1450,30 @@ fn replace_remote_photo(lib: &Library, bin: &Path, bytes: &str) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn unverified_same_size_photos_wait_for_full_check_before_syncing_xmp() {
+    let Some(bin) = resolve_rclone_binary(None) else {
+        return;
+    };
+    let lib = Library::new();
+    use_no_hash_backend(&lib, &bin);
+    replace_remote_photo(&lib, &bin, "shot A");
+    lib.write("photo.jpg", "shot B", 1_700_000_010);
+    lib.write("photo.xmp", XMP, 1_700_000_010);
+
+    let sync = lib.cloud_sync();
+    assert_eq!(sync.unverified_count, 1);
+    assert_eq!(sync.uploaded_count, 0);
+    let checked = lib.check(true);
+    assert_eq!(checked.conflicts.len(), 2);
+    assert_eq!(checked.remote_file_count, 1);
+
+    lib.write("photo.jpg", "shot A", 1_700_000_020);
+    assert_eq!(lib.check(true).conflicts.len(), 0);
+    assert_eq!(lib.cloud_sync().uploaded_count, 1);
+    assert_eq!(lib.check(true).up_to_date_count, 2);
 }
 
 #[test]

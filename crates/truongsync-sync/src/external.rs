@@ -800,7 +800,17 @@ fn verify_external_roots_inner(
         }
     }
 
-    crate::hold_conflicted_sidecars(&mut backfill_updates, &mut conflicts, &mut pending_bytes);
+    crate::hold_conflicted_sidecars(
+        ext_lower_groups
+            .keys()
+            .filter(|name| !local_lower_groups.contains_key(*name)),
+        &[],
+        &mut to_push,
+        &mut to_pull,
+        &mut backfill_updates,
+        &mut conflicts,
+        &mut pending_bytes,
+    );
     db.upsert_manifest_entries(&manifest_changes)?;
     if !first_sync_tombstones.is_empty() {
         db.upsert_manifest_entries(&first_sync_tombstones)?;
