@@ -212,6 +212,8 @@ pub fn run() {
             commands::save_import_preset,
             commands::delete_import_preset,
             commands::scan_card,
+            commands::pin_import_scan,
+            commands::release_import_scan,
             commands::preflight_import,
             commands::preview_import_plan,
             commands::run_import_pipeline,

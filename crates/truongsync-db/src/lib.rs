@@ -602,6 +602,17 @@ impl DbHandle {
         Ok(())
     }
 
+    /// The last cloud scan didn't include newly imported files. Preserve any
+    /// existing error or review state until a fresh pass can verify the folder.
+    pub fn mark_cloud_changes_pending(&self, id: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "UPDATE cloud_profiles SET last_status='behind', updated_at=?1
+             WHERE id=?2 AND last_status='up_to_date'",
+            params![Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_cloud_profile(&self, id: &str) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1393,6 +1404,19 @@ mod tests {
                 .direction,
             "push_only"
         );
+        for (status, expected) in [
+            ("up_to_date", "behind"),
+            ("needs_review", "needs_review"),
+            ("failed", "failed"),
+        ] {
+            db.update_cloud_freshness(&cp.id, true, true, status, None, 0, 0, 0)
+                .unwrap();
+            db.mark_cloud_changes_pending(&cp.id).unwrap();
+            assert_eq!(
+                db.get_cloud_profile(&cp.id).unwrap().unwrap().last_status,
+                expected
+            );
+        }
         db.update_cloud_freshness("cloud-laptop", true, true, "behind", None, 2, 5, 1024)
             .unwrap();
         cp.direction = "two_way_additive".into();

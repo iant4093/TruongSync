@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-release-import-scan"
+description = "Enables the release_import_scan command without any pre-configured scope."
+commands.allow = ["release_import_scan"]
+
+[[permission]]
+identifier = "deny-release-import-scan"
+description = "Denies the release_import_scan command without any pre-configured scope."
+commands.deny = ["release_import_scan"]

@@ -15,6 +15,8 @@ import { formatBytes, formatDuration } from '../../lib/format';
 import { api, pickDirectory, pickFiles } from '../../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useSyncStore } from '../../store/useSyncStore';
+import { useImportQueue } from '../../store/useImportQueue';
+import { ImportQueue } from '../ImportQueue';
 import type {
   CardScanResult,
   ImportPlanItem,
@@ -120,28 +122,51 @@ function coversDestination(root: string, destination: string): boolean {
   return normalize(destination).startsWith(normalize(root));
 }
 
+function BackgroundBackups({ importing }: { importing: boolean }) {
+  const activeJobs = useSyncStore((s) => s.activeJobs);
+  const setActiveNav = useSyncStore((s) => s.setActiveNav);
+  const backups = Object.values(activeJobs).filter(
+    (job) => job.stage === 'cloud' || (job.job_kind === 'pipeline' && job.stage === 'external'),
+  );
+  if (!backups.length) return null;
+  return (
+    <div className="card">
+      <div className="card-body row-between">
+        <div className="stack" style={{ gap: 4 }}>
+          <strong>
+            {backups.length === 1 ? backups[0].message : `${backups.length} backups in progress`}
+          </strong>
+          {!importing && backups.some((job) => job.stage === 'cloud') && (
+            <span className="muted">
+              You can import during an upload. Select the same profile to back up this card next.
+            </span>
+          )}
+        </div>
+        <button className="button" type="button" onClick={() => setActiveNav('activity')}>
+          View Activity
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export const ImportView: React.FC = () => {
   const volumes = useSyncStore((s) => s.volumes);
   const presets = useSyncStore((s) => s.presets);
   const settings = useSyncStore((s) => s.settings);
   const cloudProfiles = useSyncStore((s) => s.cloudProfiles);
   const externalProfiles = useSyncStore((s) => s.externalProfiles);
-  const importProgress = useSyncStore(
-    (s) =>
-      Object.values(s.activeJobs).find(
-        (j) => j.job_kind === 'pipeline' || (!j.job_kind && j.stage === 'import'),
-      ) ?? null,
-  );
+  const queue = useImportQueue();
   const pendingAutoImportPath = useSyncStore((s) => s.pendingAutoImportPath);
   const setPendingAutoImportPath = useSyncStore((s) => s.setPendingAutoImportPath);
   const refreshVolumes = useSyncStore((s) => s.refreshVolumes);
   const refreshProfiles = useSyncStore((s) => s.refreshProfiles);
-  const refreshJobs = useSyncStore((s) => s.refreshJobs);
   const refreshSettings = useSyncStore((s) => s.refreshSettings);
 
   const hydratedPresetIdRef = useRef<string | null>(null);
   const prevPresetRef = useRef<ImportPreset | null>(null);
   const scanSeqRef = useRef(0);
+  const runSeqRef = useRef(0);
   const planPreviewSeqRef = useRef(0);
 
   const defaultPreset = presets[0];
@@ -231,7 +256,16 @@ export const ImportView: React.FC = () => {
       return drive?.writable ? [] : [`${p.name} is ${drive ? 'read-only' : 'disconnected'}.`];
     });
   const blockedMove = transferMode === 'move' && driveWarnings.length > 0;
-  const [running, setRunning] = useState(false);
+  const submitted = queue.items.find((item) => item.request.scan_id === scan?.scan_id);
+  const formLocked = queue.pinning || Boolean(submitted);
+  const reservedCard = (path: string) => {
+    const volume = volumes.find((v) => v.mount_path === path);
+    return queue.items.find(
+      (item) =>
+        item.request.source_root === path &&
+        (!item.volumeUuid || !volume || volume.volume_uuid === item.volumeUuid),
+    );
+  };
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
   const [lastSummary, setLastSummary] = useState<PipelineSummary | null>(null);
 
@@ -259,7 +293,7 @@ export const ImportView: React.FC = () => {
       setEjectAfter(p.eject_after);
       setCloudChoice(null);
       setExternalChoice(null);
-    } else if (prev && !running) {
+    } else if (prev && !formLocked) {
       prevPresetRef.current = p;
       if (prev.root_path !== p.root_path) {
         setDestRoot((cur) => (!cur || cur === prev.root_path ? p.root_path : cur));
@@ -275,11 +309,11 @@ export const ImportView: React.FC = () => {
       if (prev.auto_geotag !== p.auto_geotag) setGeotagEnabled(p.auto_geotag);
       if (prev.eject_after !== p.eject_after) setEjectAfter(p.eject_after);
     }
-  }, [presets, selectedPresetId, settings?.default_import_root, running]);
+  }, [presets, selectedPresetId, settings?.default_import_root, formLocked]);
 
   // Discard a stale preview, even if the new drive took the same mount path.
   useEffect(() => {
-    if (running || !scan?.volume_uuid) return;
+    if (formLocked || !scan?.volume_uuid) return;
     if (
       volumes.some((v) => v.mount_path === scan.source_root && v.volume_uuid === scan.volume_uuid)
     )
@@ -292,15 +326,18 @@ export const ImportView: React.FC = () => {
     setPlanPreview(null);
     setGpxFiles([]);
     setGpxSuggestions([]);
-  }, [volumes, scan, running]);
+  }, [volumes, scan, formLocked]);
 
-  // Handle auto-open from SD card arrival (defer while an import pipeline is actively running)
+  // Preparing a different card doesn't affect the transfer already in progress.
+  const scanInsertedCard = React.useEffectEvent((path: string) => {
+    void handleScanSource(path);
+  });
   useEffect(() => {
-    if (!pendingAutoImportPath || running) return;
+    if (!pendingAutoImportPath || queue.pinning) return;
     const path = pendingAutoImportPath;
     setPendingAutoImportPath(null);
-    void handleScanSource(path);
-  }, [pendingAutoImportPath, running]);
+    scanInsertedCard(path);
+  }, [pendingAutoImportPath, queue.pinning, setPendingAutoImportPath]);
 
   // Load dynamic year categories whenever destRoot, folderDate, or default_categories changes
   useEffect(() => {
@@ -414,13 +451,9 @@ export const ImportView: React.FC = () => {
     path: string,
     opts?: { preserveSummary?: boolean; force?: boolean; silentIfMissing?: boolean },
   ) => {
-    if (running && !opts?.force) return;
+    if (!opts?.force && (queue.pinning || reservedCard(path))) return;
     const seq = ++scanSeqRef.current;
     planPreviewSeqRef.current += 1;
-    if (path !== sourceRoot) {
-      setGpxFiles([]);
-      setGpxSuggestions([]);
-    }
     setSourceRoot(path);
     setScan(null);
     setScanning(true);
@@ -443,6 +476,12 @@ export const ImportView: React.FC = () => {
         await useSyncStore.getState().refreshVolumes();
         if (scanSeqRef.current !== seq) return;
       }
+      const newCard = path !== sourceRoot || res.volume_uuid !== scan?.volume_uuid;
+      if (newCard) {
+        setShootName('');
+        setGpxFiles([]);
+        setGpxSuggestions([]);
+      }
       setScan(res);
       if (res.date_groups.length > 0) {
         const firstDate = res.date_groups[0].date;
@@ -450,7 +489,7 @@ export const ImportView: React.FC = () => {
         const initSplit: typeof dateAssignments = {};
         for (const g of res.date_groups) {
           initSplit[g.date] = {
-            shoot_name: shootName || '',
+            shoot_name: newCard ? '' : shootName,
             category,
             folder_date: g.date,
             included: true,
@@ -500,7 +539,7 @@ export const ImportView: React.FC = () => {
   };
 
   const handleEjectVolume = async (mountPath: string, label: string) => {
-    if (running || ejectingPath) return;
+    if (reservedCard(mountPath) || queue.pinning || ejectingPath) return;
     setEjectingPath(mountPath);
     try {
       if (scanning && sourceRoot === mountPath) {
@@ -650,7 +689,7 @@ export const ImportView: React.FC = () => {
   };
 
   const handleRunPipeline = async () => {
-    if (!scan || running || blockedMove) return;
+    if (!scan || formLocked || reservedCard(sourceRoot) || blockedMove) return;
     if (!destRoot.trim()) {
       notifyError('Choose a destination folder root first.');
       return;
@@ -679,10 +718,40 @@ export const ImportView: React.FC = () => {
       notifyError('Camera clock offset must be a whole number between -86400 and 86400 seconds.');
       return;
     }
-    setRunning(true);
+    const run = ++runSeqRef.current;
+    const assignments = buildAssignments();
+    const title = assignments.map((a) => a.shoot_name).join(', ');
+    let summaryScan = scanSeqRef.current;
+    const finishCard = (ejected: boolean) => {
+      void refreshVolumes();
+      if (runSeqRef.current !== run || scanSeqRef.current !== summaryScan) return;
+      const { pendingAutoImportPath, volumes } = useSyncStore.getState();
+      const stillMounted =
+        !scan.volume_uuid ||
+        volumes.some((v) => v.mount_path === sourceRoot && v.volume_uuid === scan.volume_uuid);
+      if (ejected || !stillMounted || pendingAutoImportPath) {
+        setScan(null);
+        setSourceRoot('');
+        setPreflight(null);
+        setPlanPreview(null);
+        setGpxFiles([]);
+        setGpxSuggestions([]);
+      } else if (transferMode === 'move') {
+        void handleScanSource(sourceRoot, {
+          preserveSummary: true,
+          force: true,
+          silentIfMissing: true,
+        });
+        summaryScan = scanSeqRef.current;
+      }
+    };
     setLastSummary(null);
-    try {
-      const summary = await api.runImportPipeline({
+    await queue.submit({
+      title,
+      label: volumes.find((v) => v.mount_path === sourceRoot)?.label || sourceRoot,
+      volumeUuid: scan.volume_uuid ?? null,
+      fileCount: totalCount,
+      request: {
         scan_id: scan.scan_id,
         source_root: sourceRoot,
         dest_root: destRoot,
@@ -691,7 +760,7 @@ export const ImportView: React.FC = () => {
         raw_folder: rawFolder,
         jpeg_folder: jpegFolder,
         video_folder: videoFolder,
-        assignments: buildAssignments(),
+        assignments,
         is_move: transferMode === 'move',
         eject_after: ejectAfter,
         geotag_enabled: geotagEnabled,
@@ -702,47 +771,13 @@ export const ImportView: React.FC = () => {
         cloud_profile_ids: selectedCloudIds,
         external_profile_ids: selectedExternalIds,
         convert_coolpix_raw_to_dng: convertCoolpixToDng,
-      });
-      setLastSummary(summary);
-      const stageErrs = summary.stage_errors ?? 0;
-      if (summary.cancelled) {
-        notifyInfo(
-          `Import cancelled (${summary.import.files_moved} transferred before cancellation).`,
-        );
-      } else if (summary.import.files_failed === 0 && stageErrs === 0) {
-        notifySuccess(
-          `Imported ${summary.import.files_moved} files in ${formatDuration(summary.import.duration_ms)}`,
-        );
-      } else if (summary.import.files_failed > 0) {
-        notifyError(
-          `${summary.import.files_failed} file(s) failed and remain safely on the SD card.`,
-        );
-      } else {
-        notifyError(
-          `Imported ${summary.import.files_moved} files. ${stageErrs} post-import issue(s) need attention. See Activity for details.`,
-        );
-      }
-      await refreshVolumes();
-      await refreshJobs();
-      if (summary.ejected) {
-        setScan(null);
-        setSourceRoot('');
-        setPreflight(null);
-        setPlanPreview(null);
-        setGpxFiles([]);
-        setGpxSuggestions([]);
-      } else if (transferMode === 'move') {
-        await handleScanSource(sourceRoot, {
-          preserveSummary: true,
-          force: true,
-          silentIfMissing: true,
-        });
-      }
-    } catch (err) {
-      notifyError(err, 'Import failed');
-    } finally {
-      setRunning(false);
-    }
+      },
+      onLocalComplete: finishCard,
+      onSummary: (summary) => {
+        if (runSeqRef.current === run && scanSeqRef.current === summaryScan)
+          setLastSummary(summary);
+      },
+    });
   };
 
   const isMultiDaySplit = Boolean(splitByDate && scan && scan.date_groups.length > 1);
@@ -779,7 +814,7 @@ export const ImportView: React.FC = () => {
             <button
               type="button"
               className="button"
-              disabled={running}
+              disabled={queue.pinning}
               onClick={async () => {
                 const picked = await pickDirectory('Choose SD Card or Source Folder');
                 if (picked) void handleScanSource(picked);
@@ -792,7 +827,9 @@ export const ImportView: React.FC = () => {
       />
 
       {/* First-Run Quick Setup */}
-      {!running && <QuickSetupCard onRootPicked={(dir) => setDestRoot(dir)} />}
+      {!formLocked && <QuickSetupCard onRootPicked={(dir) => setDestRoot(dir)} />}
+      <BackgroundBackups importing={Boolean(queue.active)} />
+      <ImportQueue items={queue.items} onRemove={queue.remove} />
 
       {/* Detected Cards / Drives */}
       <SectionTitle>Cards &amp; Drives</SectionTitle>
@@ -805,7 +842,7 @@ export const ImportView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
-              disabled={running}
+              disabled={queue.pinning}
               onClick={async () => {
                 const picked = await pickDirectory('Choose Source Media Folder');
                 if (picked) void handleScanSource(picked);
@@ -820,14 +857,15 @@ export const ImportView: React.FC = () => {
           {volumes.map((v) => {
             const active = sourceRoot === v.mount_path;
             const isEjecting = ejectingPath === v.mount_path;
-            const cardDisabled = running || isEjecting;
+            const reserved = reservedCard(v.mount_path);
+            const cardDisabled = queue.pinning || Boolean(reserved) || isEjecting;
             return (
               <div
                 key={v.mount_path}
                 role="button"
                 tabIndex={cardDisabled ? -1 : 0}
                 aria-disabled={cardDisabled}
-                data-context-volume-path={v.mount_path}
+                data-context-volume-path={cardDisabled ? undefined : v.mount_path}
                 data-context-volume-label={v.label}
                 className={`volume-card ${active ? 'is-selected' : ''} ${cardDisabled ? 'is-disabled' : ''}`}
                 onClick={() => {
@@ -844,13 +882,16 @@ export const ImportView: React.FC = () => {
                 <div className="row-between">
                   <strong style={{ fontSize: 13 }}>{v.label}</strong>
                   <div className="row" style={{ gap: 4 }}>
+                    {reserved && (
+                      <Badge>{reserved === queue.active ? 'Importing' : 'Queued'}</Badge>
+                    )}
                     {!v.writable && <Badge tone="danger">Read-only</Badge>}
                     <button
                       type="button"
                       className="volume-eject-btn"
                       title={`Safely eject ${v.label}`}
                       aria-label={`Eject ${v.label}`}
-                      disabled={running || Boolean(ejectingPath)}
+                      disabled={cardDisabled || Boolean(ejectingPath)}
                       onClick={(e) => {
                         e.stopPropagation();
                         void handleEjectVolume(v.mount_path, v.label);
@@ -968,7 +1009,7 @@ export const ImportView: React.FC = () => {
 
           {/* Destination & Naming */}
           <SectionTitle>Where to Save</SectionTitle>
-          <fieldset className="card" disabled={running} inert={running}>
+          <fieldset className="card" disabled={formLocked} inert={formLocked}>
             <div className="card-body stack-md">
               <div className="grid-2">
                 <div className="settings-field" style={{ marginBottom: 0 }}>
@@ -1183,7 +1224,7 @@ export const ImportView: React.FC = () => {
 
           {/* Pipeline Options */}
           <SectionTitle>Options</SectionTitle>
-          <fieldset className="card" disabled={running} inert={running}>
+          <fieldset className="card" disabled={formLocked} inert={formLocked}>
             <div className="card-body stack-md">
               <div className="row-between">
                 <div style={{ fontWeight: 500 }}>Move or Copy</div>
@@ -1372,7 +1413,7 @@ export const ImportView: React.FC = () => {
                 </div>
               )}
 
-              {!running && driveWarnings.length > 0 && (
+              {!formLocked && driveWarnings.length > 0 && (
                 <div
                   role="alert"
                   className={`preflight-strip ${blockedMove ? 'has-blockers' : 'has-warnings'}`}
@@ -1391,78 +1432,12 @@ export const ImportView: React.FC = () => {
             </div>
           </fieldset>
 
-          {/* Live Progress Bar */}
-          {running &&
-            importProgress &&
-            (() => {
-              const isIndeterminate =
-                importProgress.files_total === 0 && importProgress.bytes_total === 0;
-              const pct =
-                importProgress.bytes_total > 0
-                  ? Math.min(100, (importProgress.bytes_done / importProgress.bytes_total) * 100)
-                  : importProgress.files_total > 0
-                    ? Math.min(100, (importProgress.files_done / importProgress.files_total) * 100)
-                    : 0;
-              const stageLabel =
-                importProgress.stage === 'import'
-                  ? 'SD Import'
-                  : importProgress.stage === 'geotag'
-                    ? 'GPS Tagging'
-                    : importProgress.stage === 'cloud'
-                      ? 'Cloud Backup'
-                      : importProgress.stage === 'external'
-                        ? 'Drive Backup'
-                        : importProgress.stage.toUpperCase();
-              const sdDone = importProgress.stage !== 'import';
-              return (
-                <div className="card" style={{ marginTop: 14 }}>
-                  <div className="card-body stack">
-                    <div className="row-between">
-                      <div className="row-wrap">
-                        {sdDone && <Badge>✓ Imported</Badge>}
-                        <Badge>{stageLabel}</Badge>
-                        <strong>{importProgress.message}</strong>
-                      </div>
-                      <span className="mono muted tabular">
-                        {importProgress.speed_bps > 0
-                          ? `${formatBytes(importProgress.speed_bps)}/s`
-                          : ''}
-                      </span>
-                    </div>
-                    <div
-                      className={`upload-progress-bar ${isIndeterminate ? 'is-indeterminate' : ''}`}
-                    >
-                      <div style={{ width: isIndeterminate ? undefined : `${pct}%` }} />
-                    </div>
-                    <div className="row-between">
-                      <span className="muted tabular">
-                        {isIndeterminate
-                          ? 'Checking…'
-                          : `${importProgress.files_done} / ${importProgress.files_total} files${
-                              importProgress.bytes_total > 0
-                                ? ` · ${formatBytes(importProgress.bytes_done)} / ${formatBytes(importProgress.bytes_total)}`
-                                : ''
-                            }`}
-                      </span>
-                      <button
-                        type="button"
-                        className="button button-danger"
-                        onClick={() => void api.cancelActiveJob(importProgress.job_id)}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-
           {/* Action Bar */}
           <div className="row-between" style={{ marginTop: 18 }}>
             <button
               type="button"
               className="button"
-              disabled={running || totalCount === 0}
+              disabled={formLocked || totalCount === 0}
               onClick={() => void handlePreviewPlan()}
             >
               Preview ({totalCount})
@@ -1470,19 +1445,17 @@ export const ImportView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
-              disabled={running || totalCount === 0 || hasBlockers || blockedMove}
+              disabled={formLocked || totalCount === 0 || hasBlockers || blockedMove}
               onClick={() => void handleRunPipeline()}
             >
               <HardDriveDownload size={14} />
-              {running
-                ? importProgress?.stage === 'cloud'
-                  ? 'Uploading to Cloud…'
-                  : importProgress?.stage === 'external'
-                    ? 'Backing Up to Drive…'
-                    : importProgress?.stage === 'geotag'
-                      ? 'Adding GPS Tags…'
-                      : 'Importing from SD Card…'
-                : `${transferMode === 'move' ? 'Import & Move' : 'Copy'} ${totalCount} Files (${formatBytes(preflight?.required_bytes ?? selectedTotals.bytes)})`}
+              {queue.pinning
+                ? 'Preparing…'
+                : submitted
+                  ? submitted === queue.active
+                    ? 'Importing from SD Card…'
+                    : 'In Queue'
+                  : `${queue.active ? 'Queue ' : ''}${transferMode === 'move' ? 'Import & Move' : 'Copy'} ${totalCount} Files (${formatBytes(preflight?.required_bytes ?? selectedTotals.bytes)})`}
             </button>
           </div>
 

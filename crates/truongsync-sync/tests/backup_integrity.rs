@@ -435,6 +435,89 @@ fn drive_never_replaces_originals_or_independently_edited_sidecars() {
 }
 
 #[test]
+fn cloud_upload_leaves_a_new_card_import_for_the_next_pass() {
+    use truongsync_ingest::transfer::{
+        build_import_plan, execute_import_plan, scan_media_source, ShootAssignment,
+    };
+
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../src-tauri/resources/rclone")
+        .join(format!("rclone{}", std::env::consts::EXE_SUFFIX));
+    if resolve_rclone_binary(bundled.to_str()).is_none() {
+        return;
+    }
+    let settings = AppSettings {
+        rclone_path_override: bundled.to_str().map(str::to_owned),
+        ..AppSettings::default()
+    };
+    let lib = Library::new();
+    let sync = |progress: &(dyn Fn(CloudProgressUpdate) + Sync)| {
+        sync_cloud_profile_with_progress(
+            &lib.cloud,
+            &lib.db,
+            &settings,
+            &lib.conf,
+            false,
+            &CancellationToken::new(),
+            progress,
+        )
+        .unwrap()
+    };
+
+    // Establish history so the two-way profile downloads new remote files.
+    lib.write("known.jpg", "previous shoot", 1_700_000_000);
+    assert_eq!(sync(&|_| {}).uploaded_count, 1);
+    fs::write(lib.backup.join("remote.jpg"), "from drive").unwrap();
+    lib.write("first.jpg", "first card", 1_700_000_001);
+
+    let card = lib.dir.path().join("card");
+    fs::create_dir_all(card.join("DCIM")).unwrap();
+    let photo = include_bytes!("../../truongsync-ingest/tests/fixtures/companion.jpg");
+    fs::write(card.join("DCIM/second.jpg"), photo).unwrap();
+    let second = "Evening/JPEG/second.jpg";
+    let phases = std::sync::Mutex::new(Vec::new());
+    let result = sync(&|update| {
+        let mut phases = phases.lock().unwrap();
+        assert_eq!(update.uploading, lib.local.join("remote.jpg").exists());
+        if update.uploading && !lib.local.join(second).exists() {
+            let scan = scan_media_source(&card, &settings).unwrap();
+            let plan = build_import_plan(
+                &scan,
+                &lib.local,
+                "{ShootName}/{Type}",
+                "yyyy-MM-dd",
+                "RAW",
+                "JPEG",
+                "VID",
+                &[ShootAssignment {
+                    dates: vec![],
+                    shoot_name: "Evening".into(),
+                    category: "Travel".into(),
+                    folder_date: "2026-12-01".into(),
+                }],
+            )
+            .unwrap();
+            let imported =
+                execute_import_plan(&plan, false, 1, true, &CancellationToken::new(), |_| {})
+                    .unwrap();
+            assert_eq!((imported.files_moved, imported.files_failed), (1, 0));
+            assert_eq!(fs::read(lib.local.join(second)).unwrap(), photo);
+        }
+        phases.push((update.uploading, update.files_total));
+    });
+    let phases = phases.into_inner().unwrap();
+    assert!(phases.contains(&(false, 0))); // Scan
+    assert!(phases.contains(&(false, 1))); // Download
+    assert!(phases.contains(&(true, 1))); // Upload
+    assert_eq!((result.downloaded_count, result.uploaded_count), (1, 1));
+    lib.assert_backup("first.jpg", "first card");
+    assert!(!lib.backup.join(second).exists());
+
+    assert_eq!(sync(&|_| {}).uploaded_count, 1);
+    assert_eq!(fs::read(lib.backup.join(second)).unwrap(), photo);
+}
+
+#[test]
 fn cloud_never_replaces_originals_or_independently_edited_sidecars() {
     if resolve_rclone_binary(None).is_none() {
         return;

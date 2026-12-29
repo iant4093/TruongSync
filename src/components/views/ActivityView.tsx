@@ -76,6 +76,7 @@ export const ActivityView: React.FC = () => {
       />
 
       {shownJobs.map(({ item: prog, leaving }) => {
+        const title = jobs.find((job) => job.id === prog.job_id)?.title;
         const isIndeterminate = prog.files_total === 0 && prog.bytes_total === 0;
         const pct =
           prog.bytes_total > 0
@@ -91,6 +92,7 @@ export const ActivityView: React.FC = () => {
             style={{ marginBottom: 16 }}
           >
             <div className="card-body stack">
+              {title && shownJobs.length > 1 && <strong>{title}</strong>}
               <div className="row-between">
                 <div className="row-wrap">
                   {sdDoneInPipeline && <Badge>✓ Imported</Badge>}
@@ -107,7 +109,7 @@ export const ActivityView: React.FC = () => {
               <div className="row-between">
                 <span className="muted tabular">
                   {isIndeterminate
-                    ? 'Checking differences…'
+                    ? 'In progress…'
                     : `${prog.files_done} / ${prog.files_total} files${
                         prog.bytes_total > 0
                           ? ` · ${formatBytes(prog.bytes_done)} / ${formatBytes(prog.bytes_total)}`
@@ -117,6 +119,7 @@ export const ActivityView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-danger"
+                  aria-label={title ? `Cancel ${title}` : undefined}
                   onClick={() => void api.cancelActiveJob(prog.job_id)}
                 >
                   Cancel Job

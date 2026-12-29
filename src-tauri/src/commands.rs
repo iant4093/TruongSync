@@ -1,7 +1,7 @@
 //! Tauri IPC commands for TruongSync (Import, Geotag, Cloud Sync, External Backup, Activity, Settings).
 
 use chrono::DateTime;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -72,47 +72,237 @@ enum LockKind {
     External,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfilePhase {
+    Exclusive,
+    CloudScan,
+    Uploading,
+    DriveBackup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileRole {
+    Running,
+    Importing,
+    Queued,
+}
+
+// A profile stays pinned from import preflight through its requested backup.
+// Only an upload with a fixed file list may overlap additive local writes.
+#[derive(Default)]
+struct ProfileUse {
+    running: Option<ProfilePhase>,
+    importing: bool,
+    queued: usize,
+    changed_during_upload: bool,
+    followup: Option<FollowupSpec>,
+}
+
 #[derive(Default)]
 struct ProfileLockTable {
-    active: HashSet<String>,
-    followup: HashMap<String, FollowupSpec>,
+    active: Mutex<HashMap<String, ProfileUse>>,
+    changed: Condvar,
 }
 
 /// RAII guard that guarantees per-profile locks are NEVER leaked on early error or panic,
 /// and automatically triggers coalesced follow-up passes (running Restore and Normal Sync
 /// sequentially when both were requested) unless the user explicitly cancelled the run.
 pub struct ProfileLockGuard {
-    table: Arc<Mutex<ProfileLockTable>>,
+    table: Arc<ProfileLockTable>,
     kind: LockKind,
     key: String,
+    role: ProfileRole,
     followup_app: Option<AppHandle>,
-    suppress_followup: Arc<AtomicBool>,
+    suppress_followup: AtomicBool,
 }
 
 impl ProfileLockGuard {
-    pub fn suppress_followup_on_cancel(&self) {
-        self.suppress_followup.store(true, Ordering::SeqCst);
+    fn acquire(
+        table: &Arc<ProfileLockTable>,
+        kind: LockKind,
+        key: &str,
+        app: Option<AppHandle>,
+        followup: Option<FollowupSpec>,
+        role: ProfileRole,
+    ) -> Option<Self> {
+        let mut active = table.active.lock();
+        if let Some(usage) = active.get_mut(key) {
+            if role != ProfileRole::Importing
+                || usage.importing
+                || usage.running == Some(ProfilePhase::Exclusive)
+            {
+                if let Some(spec) = followup {
+                    usage
+                        .followup
+                        .get_or_insert_with(Default::default)
+                        .merge(spec);
+                }
+                return None;
+            }
+            usage.importing = true;
+        } else {
+            let mut usage = ProfileUse::default();
+            if role == ProfileRole::Importing {
+                usage.importing = true;
+            } else {
+                usage.running = Some(
+                    if matches!(kind, LockKind::Cloud) && followup.is_some_and(|s| s.normal_sync) {
+                        ProfilePhase::CloudScan
+                    } else {
+                        ProfilePhase::Exclusive
+                    },
+                );
+            }
+            active.insert(key.into(), usage);
+        }
+        Some(Self {
+            table: Arc::clone(table),
+            kind,
+            key: key.into(),
+            role,
+            followup_app: app,
+            suppress_followup: AtomicBool::new(false),
+        })
     }
 
-    /// Clears a queued `normal_sync` follow-up flag when the caller is about to run a normal
-    /// sync immediately under this handed-off lock (preserving `restore_mode` if queued).
-    pub fn clear_pending_normal_sync(&self) {
-        let mut guard = self.table.lock();
-        if let Some(spec) = guard.followup.get_mut(&self.key) {
-            spec.normal_sync = false;
-            if !spec.restore_mode {
-                guard.followup.remove(&self.key);
+    fn mark_uploading(&self) {
+        let mut active = self.table.active.lock();
+        if let Some(usage) = active.get_mut(&self.key) {
+            if usage.running == Some(ProfilePhase::CloudScan) {
+                usage.running = Some(ProfilePhase::Uploading);
+                self.table.changed.notify_all();
             }
         }
+    }
+
+    // Either the import or the old upload can finish first. Invalidate the
+    // old snapshot on both paths, until the next backup takes a fresh scan.
+    fn invalidate_cloud_snapshot(&self, db: &DbHandle) {
+        {
+            let mut active = self.table.active.lock();
+            let usage = active.get_mut(&self.key).expect("profile guard is live");
+            if self.role == ProfileRole::Importing {
+                usage.changed_during_upload = usage.running == Some(ProfilePhase::Uploading);
+            } else if !usage.changed_during_upload {
+                return;
+            }
+        }
+        if let Err(e) = db.mark_cloud_changes_pending(&self.key) {
+            tracing::warn!("Could not mark the new import pending: {e}");
+        }
+    }
+
+    // Called only on blocking workers. Wake on handoff, with a bounded wait to
+    // observe cancellation even if the other job is stuck on the network.
+    fn wait_until(
+        &self,
+        cancel: &CancellationToken,
+        ready: impl Fn(&mut ProfileUse) -> bool,
+        on_wait: impl FnOnce(),
+    ) -> bool {
+        let mut notify = Some(on_wait);
+        let mut active = self.table.active.lock();
+        while !cancel.is_cancelled() {
+            let usage = active.get_mut(&self.key).expect("profile guard is live");
+            if ready(usage) {
+                return true;
+            }
+            if let Some(notify) = notify.take() {
+                drop(active);
+                notify();
+                active = self.table.active.lock();
+            } else {
+                self.table
+                    .changed
+                    .wait_for(&mut active, std::time::Duration::from_millis(250));
+            }
+        }
+        false
+    }
+
+    fn wait_for_import(
+        &self,
+        additive: bool,
+        cancel: &CancellationToken,
+        on_wait: impl FnOnce(),
+    ) -> bool {
+        debug_assert_eq!(self.role, ProfileRole::Importing);
+        self.wait_until(
+            cancel,
+            |usage| {
+                usage.running.is_none()
+                    || (additive && usage.running == Some(ProfilePhase::Uploading))
+            },
+            on_wait,
+        )
+    }
+
+    fn queue_backup(&mut self) {
+        debug_assert_eq!(self.role, ProfileRole::Importing);
+        let mut active = self.table.active.lock();
+        let usage = active.get_mut(&self.key).expect("profile guard is live");
+        usage.importing = false;
+        usage.queued += 1;
+        self.role = ProfileRole::Queued;
+        self.table.changed.notify_all();
+    }
+
+    fn start_backup(&mut self, cancel: &CancellationToken, on_wait: impl FnOnce()) -> bool {
+        debug_assert_eq!(self.role, ProfileRole::Queued);
+        let ready = self.wait_until(
+            cancel,
+            |usage| {
+                if usage.importing || usage.running.is_some() {
+                    return false;
+                }
+                usage.queued -= 1;
+                usage.changed_during_upload = false;
+                // This pass covers queued normal syncs, but never replaces a restore.
+                if let Some(spec) = &mut usage.followup {
+                    spec.normal_sync = false;
+                    if !spec.restore_mode {
+                        usage.followup = None;
+                    }
+                }
+                usage.running = Some(match self.kind {
+                    LockKind::Cloud => ProfilePhase::CloudScan,
+                    LockKind::External => ProfilePhase::DriveBackup,
+                });
+                true
+            },
+            on_wait,
+        );
+        if ready {
+            self.role = ProfileRole::Running;
+        }
+        ready
+    }
+
+    pub fn suppress_followup_on_cancel(&self) {
+        self.suppress_followup.store(true, Ordering::SeqCst);
     }
 }
 
 impl Drop for ProfileLockGuard {
     fn drop(&mut self) {
         let maybe_spec = {
-            let mut guard = self.table.lock();
-            guard.active.remove(&self.key);
-            guard.followup.remove(&self.key)
+            let mut active = self.table.active.lock();
+            let usage = active.get_mut(&self.key).expect("profile guard is live");
+            match self.role {
+                ProfileRole::Running => usage.running = None,
+                ProfileRole::Importing => usage.importing = false,
+                ProfileRole::Queued => usage.queued -= 1,
+            }
+            // A cancelled sync must not resurrect its automatic follow-up when
+            // a later card releases the last guard. Card backups have their own guards.
+            if self.role == ProfileRole::Running && self.suppress_followup.load(Ordering::SeqCst) {
+                usage.followup = None;
+            }
+            self.table.changed.notify_all();
+            if usage.running.is_some() || usage.importing || usage.queued > 0 {
+                return;
+            }
+            active.remove(&self.key).and_then(|usage| usage.followup)
         };
         if self.suppress_followup.load(Ordering::SeqCst) {
             return;
@@ -197,13 +387,31 @@ impl Drop for CancelRegistration {
     }
 }
 
+/// Scanning another card replaces the draft. Only queued imports retain older
+/// scans, and a running worker owns its own reference until local work ends.
+#[derive(Default)]
+struct ImportScans {
+    latest: Option<Arc<CardScanResult>>,
+    pinned: HashMap<String, Arc<CardScanResult>>,
+}
+
+impl ImportScans {
+    fn current(&self, id: &str) -> Result<Arc<CardScanResult>, String> {
+        self.latest
+            .as_ref()
+            .filter(|s| s.scan_id == id)
+            .cloned()
+            .ok_or_else(|| "The card scan expired. Scan the card again.".into())
+    }
+}
+
 pub struct AppState {
     pub db: DbHandle,
     pub paths: StoragePaths,
     /// The TruongSync folder (`data_home.rs`), where the update relaunch marker goes.
     home_root: PathBuf,
     pub initial_import_volume: Mutex<Option<String>>,
-    import_scan: Mutex<Option<Arc<CardScanResult>>>,
+    import_scans: Mutex<ImportScans>,
     bootstrapped: AtomicBool,
     shutting_down: AtomicBool,
     update_quiescing: Arc<AtomicBool>,
@@ -213,8 +421,8 @@ pub struct AppState {
     active_write_roots: Arc<Mutex<Vec<(u64, PathBuf)>>>,
     pub deferred_on_connect: Mutex<HashSet<String>>,
     active_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    cloud_locks: Arc<Mutex<ProfileLockTable>>,
-    external_locks: Arc<Mutex<ProfileLockTable>>,
+    cloud_locks: Arc<ProfileLockTable>,
+    external_locks: Arc<ProfileLockTable>,
 }
 
 impl AppState {
@@ -229,7 +437,7 @@ impl AppState {
             paths,
             home_root,
             initial_import_volume: Mutex::new(initial_import_volume),
-            import_scan: Mutex::new(None),
+            import_scans: Mutex::default(),
             bootstrapped: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             update_quiescing: Arc::new(AtomicBool::new(false)),
@@ -239,18 +447,41 @@ impl AppState {
             active_write_roots: Arc::new(Mutex::new(Vec::new())),
             deferred_on_connect: Mutex::new(HashSet::new()),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
-            cloud_locks: Arc::new(Mutex::new(ProfileLockTable::default())),
-            external_locks: Arc::new(Mutex::new(ProfileLockTable::default())),
+            cloud_locks: Arc::default(),
+            external_locks: Arc::default(),
         }
     }
 
     fn import_scan(&self, id: &str) -> Result<Arc<CardScanResult>, String> {
-        self.import_scan
-            .lock()
-            .as_ref()
-            .filter(|s| s.scan_id == id)
-            .cloned()
-            .ok_or_else(|| "The card scan expired. Scan the card again.".into())
+        let scans = self.import_scans.lock();
+        if let Some(scan) = scans.pinned.get(id) {
+            return Ok(Arc::clone(scan));
+        }
+        scans.current(id)
+    }
+
+    fn pin_import_scan(&self, id: String) -> Result<(), String> {
+        let mut scans = self.import_scans.lock();
+        if self.is_quiescing() {
+            return Err("TruongSync is updating or shutting down.".into());
+        }
+        let scan = scans.current(&id)?;
+        scans.pinned.insert(id, scan);
+        Ok(())
+    }
+
+    fn release_import_scan(&self, id: &str) {
+        self.import_scans.lock().pinned.remove(id);
+    }
+
+    fn bootstrap_imports(&self) -> Option<String> {
+        if self.bootstrapped.swap(true, Ordering::SeqCst) {
+            // The reloaded window has lost its queue. Invalidate the previous
+            // window's requests without cancelling any running import.
+            self.cancel_by_prefix("card-scan#");
+            *self.import_scans.lock() = ImportScans::default();
+        }
+        self.initial_import_volume.lock().take()
     }
 
     pub fn is_quiescing(&self) -> bool {
@@ -351,13 +582,16 @@ impl AppState {
         if self.is_import_running() {
             return Some("Photos are being imported".into());
         }
+        if !self.import_scans.lock().pinned.is_empty() {
+            return Some("A card import is queued".into());
+        }
         if self.is_geotag_running() {
             return Some("Photos are being geotagged".into());
         }
-        if !self.cloud_locks.lock().active.is_empty() {
+        if !self.cloud_locks.active.lock().is_empty() {
             return Some("A cloud sync is running".into());
         }
-        if !self.external_locks.lock().active.is_empty() {
+        if !self.external_locks.active.lock().is_empty() {
             return Some("A drive backup is running".into());
         }
         if !self.active_cancels.lock().is_empty() || !self.active_write_roots.lock().is_empty() {
@@ -378,11 +612,11 @@ impl AppState {
     }
 
     pub fn is_cloud_locked(&self, profile_id: &str) -> bool {
-        self.cloud_locks.lock().active.contains(profile_id)
+        self.cloud_locks.active.lock().contains_key(profile_id)
     }
 
     pub fn is_external_locked(&self, profile_id: &str) -> bool {
-        self.external_locks.lock().active.contains(profile_id)
+        self.external_locks.active.lock().contains_key(profile_id)
     }
 
     /// Cancels all active jobs and waits up to `timeout` for child processes (`rclone`/`exiftool`)
@@ -479,25 +713,14 @@ impl AppState {
         app_for_followup: Option<AppHandle>,
         followup_if_busy: Option<FollowupSpec>,
     ) -> Option<ProfileLockGuard> {
-        let mut guard = self.cloud_locks.lock();
-        if guard.active.contains(profile_id) {
-            if let Some(spec) = followup_if_busy {
-                guard
-                    .followup
-                    .entry(profile_id.to_string())
-                    .and_modify(|cur| cur.merge(spec))
-                    .or_insert(spec);
-            }
-            return None;
-        }
-        guard.active.insert(profile_id.to_string());
-        Some(ProfileLockGuard {
-            table: Arc::clone(&self.cloud_locks),
-            kind: LockKind::Cloud,
-            key: profile_id.to_string(),
-            followup_app: app_for_followup,
-            suppress_followup: Arc::new(AtomicBool::new(false)),
-        })
+        ProfileLockGuard::acquire(
+            &self.cloud_locks,
+            LockKind::Cloud,
+            profile_id,
+            app_for_followup,
+            followup_if_busy,
+            ProfileRole::Running,
+        )
     }
 
     pub fn try_lock_external(
@@ -506,25 +729,14 @@ impl AppState {
         app_for_followup: Option<AppHandle>,
         followup_if_busy: Option<FollowupSpec>,
     ) -> Option<ProfileLockGuard> {
-        let mut guard = self.external_locks.lock();
-        if guard.active.contains(profile_id) {
-            if let Some(spec) = followup_if_busy {
-                guard
-                    .followup
-                    .entry(profile_id.to_string())
-                    .and_modify(|cur| cur.merge(spec))
-                    .or_insert(spec);
-            }
-            return None;
-        }
-        guard.active.insert(profile_id.to_string());
-        Some(ProfileLockGuard {
-            table: Arc::clone(&self.external_locks),
-            kind: LockKind::External,
-            key: profile_id.to_string(),
-            followup_app: app_for_followup,
-            suppress_followup: Arc::new(AtomicBool::new(false)),
-        })
+        ProfileLockGuard::acquire(
+            &self.external_locks,
+            LockKind::External,
+            profile_id,
+            app_for_followup,
+            followup_if_busy,
+            ProfileRole::Running,
+        )
     }
 }
 
@@ -588,6 +800,8 @@ async fn run_locked_cloud_sync_background_inner(
     let Some(lock_guard) = state.try_lock_cloud(profile_id, Some(app.clone()), followup) else {
         return (false, false);
     };
+    let lock_guard = Arc::new(lock_guard);
+    let progress_lock = Arc::clone(&lock_guard);
     let cancel = cancel_reg.token.clone();
     let db = state.db.clone();
     let paths = state.paths.clone();
@@ -632,7 +846,10 @@ async fn run_locked_cloud_sync_background_inner(
                 &paths.rclone_config_path,
                 restore_mode,
                 &cancel,
-                move |u| {
+                |u| {
+                    if u.uploading {
+                        progress_lock.mark_uploading();
+                    }
                     let _ = app_p.emit(
                         "job-progress",
                         JobProgressEvent {
@@ -649,6 +866,7 @@ async fn run_locked_cloud_sync_background_inner(
                     );
                 },
             );
+            progress_lock.invalidate_cloud_snapshot(&db);
             let succeeded = match res {
                 Ok(s) => {
                     if let Some(ref jid) = job_id {
@@ -697,7 +915,10 @@ async fn run_locked_cloud_sync_background_inner(
                 }
             };
             let _ = app_clone.emit("profiles-updated", ());
-            let _ = app_clone.emit("jobs-updated", job_id);
+            let _ = app_clone.emit(
+                "jobs-updated",
+                job_id.unwrap_or_else(|| format!("bg-cloud:{pid}")),
+            );
             succeeded
         } else {
             let ok = verify_cloud_profile_cancellable(
@@ -873,7 +1094,10 @@ async fn run_locked_external_sync_background_inner(
                 }
             };
             let _ = app_clone.emit("profiles-updated", ());
-            let _ = app_clone.emit("jobs-updated", job_id);
+            let _ = app_clone.emit(
+                "jobs-updated",
+                job_id.unwrap_or_else(|| format!("bg-ext:{pid}")),
+            );
             succeeded
         } else {
             let result = verify_external_profile_cancellable(&profile, &db, false, &cancel);
@@ -1011,15 +1235,19 @@ type OverlappingProfileLocks = (
     HashMap<String, ProfileLockGuard>,
 );
 
-/// Acquires per-profile RAII locks for all Cloud and External profiles whose `local_root`
-/// overlaps any target path being mutated by Import or Geotag, preventing concurrent syncs
-/// from uploading un-geotagged files, reading `_exiftool_tmp`, or racing `intentional_updates`.
+/// Pin every overlapping profile, even when the user didn't select it for backup.
+/// An import must also wait for any existing cloud scan before touching the library.
 fn lock_overlapping_profiles(
     state: &AppState,
     app: &AppHandle,
     targets: &[PathBuf],
-    action_label: &str,
+    role: ProfileRole,
 ) -> Result<OverlappingProfileLocks, String> {
+    let action_label = if role == ProfileRole::Importing {
+        "start SD card import"
+    } else {
+        "write GPS EXIF"
+    };
     let mut cloud_profiles = state.db.list_cloud_profiles().map_err(map_err)?;
     cloud_profiles.sort_by(|a, b| a.id.cmp(&b.id));
     let mut ext_profiles = state.db.list_external_profiles().map_err(map_err)?;
@@ -1029,7 +1257,14 @@ fn lock_overlapping_profiles(
     for p in cloud_profiles {
         let p_root = Path::new(p.local_root.trim());
         if !p.local_root.trim().is_empty() && targets.iter().any(|t| paths_overlap(p_root, t)) {
-            let Some(g) = state.try_lock_cloud(&p.id, Some(app.clone()), None) else {
+            let Some(g) = ProfileLockGuard::acquire(
+                &state.cloud_locks,
+                LockKind::Cloud,
+                &p.id,
+                Some(app.clone()),
+                None,
+                role,
+            ) else {
                 return Err(format!(
                     "Cannot {action_label} while cloud profile '{}' is actively syncing or verifying this folder.",
                     p.name
@@ -1043,7 +1278,14 @@ fn lock_overlapping_profiles(
     for p in ext_profiles {
         let p_root = Path::new(p.local_root.trim());
         if !p.local_root.trim().is_empty() && targets.iter().any(|t| paths_overlap(p_root, t)) {
-            let Some(g) = state.try_lock_external(&p.id, Some(app.clone()), None) else {
+            let Some(g) = ProfileLockGuard::acquire(
+                &state.external_locks,
+                LockKind::External,
+                &p.id,
+                Some(app.clone()),
+                None,
+                role,
+            ) else {
                 return Err(format!(
                     "Cannot {action_label} while external backup profile '{}' is actively syncing or verifying this folder.",
                     p.name
@@ -1065,9 +1307,7 @@ pub async fn get_bootstrap_info(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BootstrapInfo, String> {
-    state.bootstrapped.store(true, Ordering::SeqCst);
-    // Take once so React StrictMode / reload never re-triggers initial auto-import forever
-    let initial_vol = state.initial_import_volume.lock().take();
+    let initial_vol = state.bootstrap_imports();
     let version = app.package_info().version.to_string();
     let data_dir = state.paths.data_dir.to_string_lossy().to_string();
     let on_battery = tokio::task::spawn_blocking(is_on_battery)
@@ -1314,14 +1554,24 @@ pub async fn scan_card(
     .map_err(|e| e.to_string())?
     .map_err(map_err)?;
     if for_import {
-        let mut cache = state.import_scan.lock();
+        let mut cache = state.import_scans.lock();
         if cancel_reg.token.is_cancelled() {
             return Err("Card scan cancelled.".into());
         }
         scan.scan_id = cancel_reg.id.clone();
-        *cache = Some(Arc::new(scan.clone()));
+        cache.latest = Some(Arc::new(scan.clone()));
     }
     Ok(scan)
+}
+
+#[tauri::command]
+pub fn pin_import_scan(state: State<'_, AppState>, scan_id: String) -> Result<(), String> {
+    state.pin_import_scan(scan_id)
+}
+
+#[tauri::command]
+pub fn release_import_scan(state: State<'_, AppState>, scan_id: String) {
+    state.release_import_scan(&scan_id);
 }
 
 #[tauri::command]
@@ -1409,8 +1659,10 @@ pub async fn run_import_pipeline(
     let Some(cancel_reg) = state.try_register_cancel("import-pipeline") else {
         return Err("TruongSync is updating or shutting down.".into());
     };
-    let Some(_import_guard) = state.try_lock_import() else {
-        return Err("An SD card import pipeline is already running.".into());
+    let Some(import_guard) = state.try_lock_import() else {
+        return Err(
+            "Another card is being imported. Wait for its local transfer to finish.".into(),
+        );
     };
     if state.is_geotag_running() {
         return Err(
@@ -1423,21 +1675,21 @@ pub async fn run_import_pipeline(
     if scan.source_root != req.source_root {
         return Err("The import source changed. Scan the card again.".into());
     }
-    let _write_roots_guard = state.register_write_roots(std::slice::from_ref(&dest_target));
+    let mut targets = vec![dest_target];
+    if req.is_move || req.eject_after {
+        targets.push(PathBuf::from(&req.source_root));
+    }
+    let write_roots_guard = state.register_write_roots(&targets);
     let (mut held_cloud_locks, mut held_ext_locks) =
-        lock_overlapping_profiles(&state, &app, &[dest_target], "start SD card import")?;
+        lock_overlapping_profiles(&state, &app, &targets, ProfileRole::Importing)?;
 
     let db = state.db.clone();
     let paths = state.paths.clone();
     let cancel = cancel_reg.token.clone();
 
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PipelineSummary> {
-        let _write_roots_guard = Some(_write_roots_guard);
         let _sleep_guard = SleepGuard::acquire(settings.prevent_sleep_during_transfers);
 
-        if scan.volume_uuid != source_volume(&req.source_root) {
-            anyhow::bail!("The card changed or was removed. Scan the card again.");
-        }
         // Validate and pin the selected profiles before moving any originals.
         let dest = truongsync_sync::canonical_or_norm(Path::new(req.dest_root.trim()));
         let check_profile = |name: &str, root: &str, locked: bool| -> anyhow::Result<()> {
@@ -1457,19 +1709,8 @@ pub async fn run_import_pipeline(
         for id in &req.external_profile_ids {
             let p = db.get_external_profile(id)?.ok_or_else(|| anyhow::anyhow!("The selected drive profile no longer exists."))?;
             check_profile(&p.name, &p.local_root, held_ext_locks.contains_key(id))?;
-            if req.is_move {
-                let target = truongsync_sync::external::resolve_external_target(&p);
-                require_move_backup(&p.name, target.map(|(vol, _)| vol.writable))?;
-            }
             drive_targets.push(p);
         }
-        let dates = req.assignments.iter().all(|a| !a.dates.is_empty())
-            .then(|| req.assignments.iter().flat_map(|a| a.dates.iter().cloned()).collect());
-        let preflight = run_selected_preflight(&scan, Path::new(&req.dest_root), req.is_move, dates.as_ref(), req.convert_coolpix_raw_to_dng);
-        if !preflight.blockers.is_empty() {
-            anyhow::bail!("Pre-flight blocked: {}", preflight.blockers.join(" | "));
-        }
-
         let plan = build_import_plan_with_options(
             &scan,
             Path::new(&req.dest_root),
@@ -1497,24 +1738,82 @@ pub async fn run_import_pipeline(
         let _exact_cancel = app
             .try_state::<AppState>()
             .map(|st| st.register_cancel_exact(job_id.clone(), cancel.clone()));
-        let _ = app.emit(
-            "job-progress",
-            JobProgressEvent {
+        let stage_message = |stage: &str, message: String| {
+            let _ = app.emit("job-progress", JobProgressEvent {
                 job_id: job_id.clone(),
                 job_kind: "pipeline".into(),
-                stage: "import".into(),
-                message: format!("Importing 0 / {} files…", plan.len()),
+                stage: stage.into(),
+                message,
                 files_done: 0,
-                files_total: plan.len(),
+                files_total: 0,
                 bytes_done: 0,
-                bytes_total,
+                bytes_total: 0,
                 speed_bps: 0,
-            },
-        );
+            });
+        };
+
+        let prepare = || -> anyhow::Result<()> {
+            for (id, lock) in &held_cloud_locks {
+                // A Move or eject affecting the upload source is never additive.
+                let additive = !(req.is_move || req.eject_after) || db.get_cloud_profile(id)?
+                    .is_some_and(|p| !paths_overlap(Path::new(p.local_root.trim()), Path::new(&req.source_root)));
+                if !lock.wait_for_import(additive, &cancel, || {
+                    stage_message("import", if additive {
+                        "Waiting for the cloud scan and downloads to finish…".into()
+                    } else {
+                        "Waiting for cloud sync to finish using the source…".into()
+                    });
+                }) {
+                    anyhow::bail!("Import cancelled.");
+                }
+            }
+
+            for lock in held_ext_locks.values() {
+                if !lock.wait_for_import(false, &cancel, || {
+                    stage_message("import", "Waiting for the drive backup to finish…".into());
+                }) {
+                    anyhow::bail!("Import cancelled.");
+                }
+            }
+
+            // The user may have swapped cards or disconnected a backup while waiting.
+            if scan.volume_uuid != source_volume(&req.source_root) {
+                anyhow::bail!("The card changed or was removed. Scan the card again.");
+            }
+            if req.is_move {
+                for p in &drive_targets {
+                    let target = truongsync_sync::external::resolve_external_target(p);
+                    require_move_backup(&p.name, target.map(|(vol, _)| vol.writable))?;
+                }
+            }
+            let dates = req.assignments.iter().all(|a| !a.dates.is_empty())
+                .then(|| req.assignments.iter().flat_map(|a| a.dates.iter().cloned()).collect());
+            let preflight = run_selected_preflight(&scan, Path::new(&req.dest_root), req.is_move, dates.as_ref(), req.convert_coolpix_raw_to_dng);
+            if !preflight.blockers.is_empty() {
+                anyhow::bail!("Pre-flight blocked: {}", preflight.blockers.join(" | "));
+            }
+
+            let _ = app.emit(
+                "job-progress",
+                JobProgressEvent {
+                    job_id: job_id.clone(),
+                    job_kind: "pipeline".into(),
+                    stage: "import".into(),
+                    message: format!("Importing 0 / {} files…", plan.len()),
+                    files_done: 0,
+                    files_total: plan.len(),
+                    bytes_done: 0,
+                    bytes_total,
+                    speed_bps: 0,
+                },
+            );
+
+            Ok(())
+        };
 
         let app_prog = app.clone();
         let jid_prog = job_id.clone();
-        let import_res = match execute_import_with_history(
+        let import_res = match prepare().and_then(|_| execute_import_with_history(
             &plan,
             req.is_move,
             settings.import_threads,
@@ -1538,7 +1837,7 @@ pub async fn run_import_pipeline(
                     },
                 );
             },
-        ) {
+        )) {
             Ok(r) => r,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -1562,37 +1861,6 @@ pub async fn run_import_pipeline(
 
         log_failures(&db, &job_id, "import", &import_res.failures);
 
-        // Notify the UI immediately once SD card transfer finishes if post-import stages will run,
-        // so the user knows the SD card transfer is complete before Cloud/External sync starts.
-        let has_post_stages = !cancel.is_cancelled()
-            && import_res.files_failed == 0
-            && ((req.geotag_enabled
-                && !req.gpx_files.is_empty()
-                && !import_res.dest_photo_paths.is_empty())
-                || !req.cloud_profile_ids.is_empty()
-                || !req.external_profile_ids.is_empty());
-        if has_post_stages {
-            let next_stage = if req.geotag_enabled
-                && !req.gpx_files.is_empty()
-                && !import_res.dest_photo_paths.is_empty()
-            {
-                "GPS tagging"
-            } else if !req.cloud_profile_ids.is_empty() {
-                "Cloud Backup"
-            } else {
-                "External Drive Backup"
-            };
-            let _ = app.emit(
-                "import-stage-complete",
-                serde_json::json!({
-                    "files_transferred": import_res.files_moved,
-                    "files_skipped": import_res.files_skipped,
-                    "is_move": req.is_move,
-                    "next_stage": next_stage,
-                }),
-            );
-        }
-
         let mut notes = Vec::new();
         if plan.iter().any(|item| item.convert_coolpix_to_dng && item.companion_source_path.is_none()) {
             notes.push("COOLPIX RAWs without a companion JPEG were kept at the source. Their DNGs use estimated white balance and lack capture time for GPS.".into());
@@ -1601,11 +1869,21 @@ pub async fn run_import_pipeline(
         let mut geotag_res: Option<GeotagExecutionResult> = None;
 
         // Stage 2: Inline EXIF GPS Geotagging (Photos only, BEFORE Google Drive / External sync!)
-        if req.geotag_enabled
+        let should_geotag = req.geotag_enabled
             && !req.gpx_files.is_empty()
-            && !import_res.dest_photo_paths.is_empty()
-            && !cancel.is_cancelled()
-        {
+            && !import_res.dest_photo_paths.is_empty();
+        // Freshly created files cannot be in an earlier upload manifest. A
+        // duplicate can be, so wait before letting ExifTool change it in place.
+        if should_geotag && !import_res.skipped_duplicate_photo_paths.is_empty() {
+            for lock in held_cloud_locks.values() {
+                if !lock.wait_for_import(false, &cancel, || {
+                    stage_message("geotag", "Waiting for the upload before tagging existing photos…".into());
+                }) {
+                    break;
+                }
+            }
+        }
+        if should_geotag && !cancel.is_cancelled() {
             let _ = app.emit(
                 "job-progress",
                 JobProgressEvent {
@@ -1681,9 +1959,37 @@ pub async fn run_import_pipeline(
             }
         }
 
-        // Stages 1 & 2 (local file writes & in-place ExifTool geotagging) are finished:
-        // release the active write-roots registration before Stage 3/4 syncs begin.
-        drop(_write_roots_guard);
+        // Optional safe eject only if plan was non-empty, zero import failures, and dest_root is on a different volume
+        let mut ejected = false;
+        let same_mount =
+            same_volume_mount(Path::new(req.source_root.trim()), Path::new(req.dest_root.trim()));
+        if req.eject_after
+            && !plan.is_empty()
+            && !same_mount
+            && import_res.files_failed == 0
+            && !cancel.is_cancelled()
+            && scan.volume_uuid.is_some()
+            && scan.volume_uuid == source_volume(&req.source_root)
+        {
+            match eject_volume(Path::new(&req.source_root)) {
+                Ok(()) => {
+                    ejected = true;
+                    notes.push("SD card safely ejected.".into());
+                }
+                Err(e) => notes.push(format!("Safe eject skipped: {e}")),
+            }
+        }
+
+        // Don't keep earlier cards' scans and plans alive throughout long uploads.
+        drop(plan);
+        drop(scan);
+        if import_res.files_moved > 0 || geotag_res.as_ref().is_some_and(|g| g.tagged_count > 0) {
+            for lock in held_cloud_locks.values() {
+                lock.invalidate_cloud_snapshot(&db);
+            }
+            let _ = app.emit("profiles-updated", ());
+        }
+        drop(write_roots_guard);
 
         // Release overlapping locks for profiles NOT explicitly selected for Stage 3/4 so any
         // queued scheduled syncs on other profiles can now proceed safely after Stage 2 finishes.
@@ -1708,29 +2014,24 @@ pub async fn run_import_pipeline(
             held_ext_locks.retain(|id, _| selected_ext.contains(id.as_str()));
         }
 
-        // Optional safe eject only if plan was non-empty, zero import failures, and dest_root is on a different volume
-        let mut ejected = false;
-        let same_mount =
-            same_volume_mount(Path::new(req.source_root.trim()), Path::new(req.dest_root.trim()));
-        if req.eject_after
-            && !plan.is_empty()
-            && !same_mount
-            && import_res.files_failed == 0
-            && !cancel.is_cancelled()
-            && scan.volume_uuid.is_some()
-            && scan.volume_uuid == source_volume(&req.source_root)
-        {
-            match eject_volume(Path::new(&req.source_root)) {
-                Ok(()) => {
-                    ejected = true;
-                    notes.push("SD card safely ejected.".into());
-                }
-                Err(e) => notes.push(format!("Safe eject skipped: {e}")),
-            }
+        // Release *all* local reservations before waiting on any backup.
+        // Another card may need these same profiles while this job uploads.
+        for lock in held_cloud_locks.values_mut().chain(held_ext_locks.values_mut()) {
+            lock.queue_backup();
+        }
+        drop(import_guard);
+        let run_backups = import_res.should_run_backups();
+        if run_backups && !cancel.is_cancelled() && (!cloud_targets.is_empty() || !drive_targets.is_empty()) {
+            let _ = app.emit("import-stage-complete", serde_json::json!({
+                "scan_id": req.scan_id,
+                "job_id": job_id,
+                "files_transferred": import_res.files_moved,
+                "files_failed": import_res.files_failed,
+                "ejected": ejected,
+            }));
         }
 
-        // Stage 3: Sync the selected cloud profiles using the locks held since preflight.
-        let run_backups = import_res.should_run_backups();
+        // Stage 3: Sync the selected cloud profiles using the reservations from preflight.
         if !cancel.is_cancelled() && import_res.files_failed > 0
             && (!cloud_targets.is_empty() || !drive_targets.is_empty()) {
             notes.push(if run_backups {
@@ -1745,94 +2046,99 @@ pub async fn run_import_pipeline(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let Some(lock) = held_cloud_locks.remove(&profile.id) else { continue };
-                lock.clear_pending_normal_sync();
-                        let _ = app.emit(
+                let Some(mut lock) = held_cloud_locks.remove(&profile.id) else { continue };
+                if !lock.start_backup(&cancel, || {
+                    stage_message("cloud", format!("Cloud backup queued for '{}'…", profile.name));
+                }) {
+                    lock.suppress_followup_on_cancel();
+                    break;
+                }
+                stage_message("cloud", format!("Syncing cloud profile '{}'…", profile.name));
+                let app_c = app.clone();
+                let jid_c = job_id.clone();
+                match sync_cloud_profile_with_progress(
+                    &profile,
+                    &db,
+                    &settings,
+                    &paths.rclone_config_path,
+                    false,
+                    &cancel,
+                    |u| {
+                        if u.uploading {
+                            lock.mark_uploading();
+                        }
+                        let _ = app_c.emit(
                             "job-progress",
                             JobProgressEvent {
-                                job_id: job_id.clone(),
+                                job_id: jid_c.clone(),
                                 job_kind: "pipeline".into(),
                                 stage: "cloud".into(),
-                                message: format!("Syncing cloud profile '{}'…", profile.name),
-                                files_done: 0,
-                                files_total: 0,
-                                bytes_done: 0,
-                                bytes_total: 0,
-                                speed_bps: 0,
+                                message: u.message,
+                                files_done: u.files_done,
+                                files_total: u.files_total,
+                                bytes_done: u.bytes_done,
+                                bytes_total: u.bytes_total,
+                                speed_bps: u.speed_bps,
                             },
                         );
-                        let app_c = app.clone();
-                        let jid_c = job_id.clone();
-                        match sync_cloud_profile_with_progress(
-                            &profile,
-                            &db,
-                            &settings,
-                            &paths.rclone_config_path,
-                            false,
-                            &cancel,
-                            move |u| {
-                                let _ = app_c.emit(
-                                    "job-progress",
-                                    JobProgressEvent {
-                                        job_id: jid_c.clone(),
-                                        job_kind: "pipeline".into(),
-                                        stage: "cloud".into(),
-                                        message: u.message,
-                                        files_done: u.files_done,
-                                        files_total: u.files_total,
-                                        bytes_done: u.bytes_done,
-                                        bytes_total: u.bytes_total,
-                                        speed_bps: u.speed_bps,
-                                    },
-                                );
-                            },
-                        ) {
-                            Ok(c) => {
-                                cloud_synced += 1;
+                    },
+                ) {
+                    Ok(c) => {
+                        cloud_synced += 1;
                         log_cloud_issues(&db, &job_id, &profile.name, &c);
-                        stage_errors += c.failed_count + c.conflicts_count + usize::from(c.unverified_count > 0);
-                                let mut suffix = String::new();
+                        stage_errors +=
+                            c.failed_count + c.conflicts_count + usize::from(c.unverified_count > 0);
+                        let mut suffix = String::new();
                         if c.unverified_count > 0 {
-                            suffix.push_str(&format!(", {} unverified. Run Full Check", c.unverified_count));
+                            suffix.push_str(&format!(
+                                ", {} unverified. Run Full Check",
+                                c.unverified_count
+                            ));
                         }
-                                if c.failed_count > 0 {
-                                    suffix.push_str(&format!(", {} failed", c.failed_count));
-                                }
-                                if c.conflicts_count > 0 {
-                                    suffix.push_str(&format!(
-                                        ", {} conflict(s) skipped",
-                                        c.conflicts_count
-                                    ));
-                                }
-                                if c.skipped_duplicates > 0 {
-                                    suffix.push_str(&format!(
-                                        ", {} duplicate(s) already backed up",
-                                        c.skipped_duplicates
-                                    ));
-                                }
-                                notes.push(format!(
-                                    "Cloud '{}': ↑{} uploaded, ↓{} downloaded{suffix}.",
-                                    profile.name, c.uploaded_count, c.downloaded_count
-                                ));
-                            }
-                            Err(e) => {
-                                if !cancel.is_cancelled() {
-                                    let _ = db.update_cloud_freshness(
-                                        &profile.id,
-                                        false,
-                                        false,
-                                        "failed",
-                                        Some(&e.to_string()),
-                                        profile.pending_upload_count,
-                                        profile.pending_download_count,
-                                        profile.pending_bytes,
-                                    );
-                                    stage_errors += 1;
-                            let _ = db.add_job_item(&job_id, "cloud", &profile.name, None, "failed", 0, Some(&e.to_string()));
+                        if c.failed_count > 0 {
+                            suffix.push_str(&format!(", {} failed", c.failed_count));
+                        }
+                        if c.conflicts_count > 0 {
+                            suffix.push_str(&format!(", {} conflict(s) skipped", c.conflicts_count));
+                        }
+                        if c.skipped_duplicates > 0 {
+                            suffix.push_str(&format!(
+                                ", {} duplicate(s) already backed up",
+                                c.skipped_duplicates
+                            ));
+                        }
+                        notes.push(format!(
+                            "Cloud '{}': ↑{} uploaded, ↓{} downloaded{suffix}.",
+                            profile.name, c.uploaded_count, c.downloaded_count
+                        ));
+                    }
+                    Err(e) => {
+                        if !cancel.is_cancelled() {
+                            let _ = db.update_cloud_freshness(
+                                &profile.id,
+                                false,
+                                false,
+                                "failed",
+                                Some(&e.to_string()),
+                                profile.pending_upload_count,
+                                profile.pending_download_count,
+                                profile.pending_bytes,
+                            );
+                            stage_errors += 1;
+                            let _ = db.add_job_item(
+                                &job_id,
+                                "cloud",
+                                &profile.name,
+                                None,
+                                "failed",
+                                0,
+                                Some(&e.to_string()),
+                            );
                             notes.push(format!("Cloud '{}' error: {e}", profile.name));
-                                }
-                            }
                         }
+                    }
+                }
+                lock.invalidate_cloud_snapshot(&db);
                 if cancel.is_cancelled() {
                     lock.suppress_followup_on_cancel();
                     break;
@@ -1848,8 +2154,13 @@ pub async fn run_import_pipeline(
                     break;
                 }
                 let pid = &profile.id;
-                let Some(lock) = held_ext_locks.remove(pid) else { continue };
-                lock.clear_pending_normal_sync();
+                let Some(mut lock) = held_ext_locks.remove(pid) else { continue };
+                if !lock.start_backup(&cancel, || {
+                    stage_message("external", format!("Drive backup queued for '{}'…", profile.name));
+                }) {
+                    lock.suppress_followup_on_cancel();
+                    break;
+                }
                 if truongsync_sync::external::resolve_external_target(&profile).is_none() {
                     stage_errors += 1;
                     let msg = "Drive disconnected. Backup skipped.";
@@ -1857,86 +2168,81 @@ pub async fn run_import_pipeline(
                         profile.pending_push_count, profile.pending_pull_count, profile.pending_bytes);
                     let _ = db.add_job_item(&job_id, "external", &profile.name, None, "failed", 0, Some(msg));
                     notes.push(format!("External '{}': {msg}", profile.name));
-                            continue;
-                        }
-                        let _ = app.emit(
+                    continue;
+                }
+                stage_message("external", format!("Scanning external drive '{}'…", profile.name));
+                let app_e = app.clone();
+                let jid_e = job_id.clone();
+                match sync_external_profile(
+                    &profile,
+                    &db,
+                    &settings,
+                    false,
+                    &cancel,
+                    move |msg, done, total, bytes| {
+                        let _ = app_e.emit(
                             "job-progress",
                             JobProgressEvent {
-                                job_id: job_id.clone(),
+                                job_id: jid_e.clone(),
                                 job_kind: "pipeline".into(),
                                 stage: "external".into(),
-                                message: format!("Scanning external drive '{}'…", profile.name),
-                                files_done: 0,
-                                files_total: 0,
-                                bytes_done: 0,
+                                message: msg.to_string(),
+                                files_done: done,
+                                files_total: total,
+                                bytes_done: bytes,
                                 bytes_total: 0,
                                 speed_bps: 0,
                             },
                         );
-                        let app_e = app.clone();
-                        let jid_e = job_id.clone();
-                        match sync_external_profile(
-                            &profile,
-                            &db,
-                            &settings,
-                            false,
-                            &cancel,
-                            move |msg, done, total, bytes| {
-                                let _ = app_e.emit(
-                                    "job-progress",
-                                    JobProgressEvent {
-                                        job_id: jid_e.clone(),
-                                        job_kind: "pipeline".into(),
-                                        stage: "external".into(),
-                                        message: msg.to_string(),
-                                        files_done: done,
-                                        files_total: total,
-                                        bytes_done: bytes,
-                                        bytes_total: 0,
-                                        speed_bps: 0,
-                                    },
-                                );
-                            },
-                        ) {
-                            Ok(e) => {
-                                external_synced += 1;
+                    },
+                ) {
+                    Ok(e) => {
+                        external_synced += 1;
                         log_external_issues(&db, &job_id, &profile.name, &e);
-                                if e.failed_count == 0 {
-                                    if let Some(st) = app.try_state::<AppState>() {
-                                        st.deferred_on_connect.lock().remove(pid);
-                                    }
-                                }
-                                stage_errors += e.failed_count + e.conflicts_count;
-                                let mut suffix = String::new();
-                                if e.failed_count > 0 {
-                                    suffix.push_str(&format!(", {} failed", e.failed_count));
-                                }
-                                if e.conflicts_count > 0 {
-                                    suffix.push_str(&format!(", {} conflict(s) skipped", e.conflicts_count));
-                                }
-                                notes.push(format!(
-                                    "External '{}': ↑{} copied, ↓{} pulled{suffix}.",
-                                    profile.name, e.pushed_count, e.pulled_count
-                                ));
-                            }
-                            Err(e) => {
-                                if !cancel.is_cancelled() {
-                                    let _ = db.update_external_freshness(
-                                        &profile.id,
-                                        false,
-                                        false,
-                                        "failed",
-                                        Some(&e.to_string()),
-                                        profile.pending_push_count,
-                                        profile.pending_pull_count,
-                                        profile.pending_bytes,
-                                    );
-                                    stage_errors += 1;
-                            let _ = db.add_job_item(&job_id, "external", &profile.name, None, "failed", 0, Some(&e.to_string()));
-                            notes.push(format!("External '{}' error: {e}", profile.name));
-                                }
+                        if e.failed_count == 0 {
+                            if let Some(st) = app.try_state::<AppState>() {
+                                st.deferred_on_connect.lock().remove(pid);
                             }
                         }
+                        stage_errors += e.failed_count + e.conflicts_count;
+                        let mut suffix = String::new();
+                        if e.failed_count > 0 {
+                            suffix.push_str(&format!(", {} failed", e.failed_count));
+                        }
+                        if e.conflicts_count > 0 {
+                            suffix.push_str(&format!(", {} conflict(s) skipped", e.conflicts_count));
+                        }
+                        notes.push(format!(
+                            "External '{}': ↑{} copied, ↓{} pulled{suffix}.",
+                            profile.name, e.pushed_count, e.pulled_count
+                        ));
+                    }
+                    Err(e) => {
+                        if !cancel.is_cancelled() {
+                            let _ = db.update_external_freshness(
+                                &profile.id,
+                                false,
+                                false,
+                                "failed",
+                                Some(&e.to_string()),
+                                profile.pending_push_count,
+                                profile.pending_pull_count,
+                                profile.pending_bytes,
+                            );
+                            stage_errors += 1;
+                            let _ = db.add_job_item(
+                                &job_id,
+                                "external",
+                                &profile.name,
+                                None,
+                                "failed",
+                                0,
+                                Some(&e.to_string()),
+                            );
+                            notes.push(format!("External '{}' error: {e}", profile.name));
+                        }
+                    }
+                }
                 if cancel.is_cancelled() {
                     lock.suppress_followup_on_cancel();
                     break;
@@ -2082,7 +2388,7 @@ pub async fn run_geotag(
     let settings = state.db.load_settings().map_err(map_err)?;
     let _write_roots_guard = state.register_write_roots(&unique_dirs);
     let (held_cloud_locks, held_ext_locks) =
-        lock_overlapping_profiles(&state, &app, &unique_dirs, "write GPS EXIF")?;
+        lock_overlapping_profiles(&state, &app, &unique_dirs, ProfileRole::Running)?;
 
     let db = state.db.clone();
     let cancel = cancel_reg.token.clone();
@@ -2261,8 +2567,8 @@ pub fn import_rclone_conf(
     state: State<'_, AppState>,
     source_path: String,
 ) -> Result<Vec<String>, String> {
-    let cloud_jobs = state.cloud_locks.lock();
-    if !cloud_jobs.active.is_empty() || state.is_quiescing() {
+    let cloud_jobs = state.cloud_locks.active.lock();
+    if !cloud_jobs.is_empty() || state.is_quiescing() {
         return Err("Wait for cloud operations to finish before importing accounts.".into());
     }
     import_rclone_config(Path::new(&source_path), &state.paths.rclone_config_path).map_err(map_err)
@@ -2396,6 +2702,8 @@ pub async fn sync_cloud_cmd(
     }
     let db = state.db.clone();
     let conf = state.paths.rclone_config_path.clone();
+    let lock_guard = Arc::new(lock_guard);
+    let progress_lock = Arc::clone(&lock_guard);
     let cancel = cancel_reg.token.clone();
 
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<CloudSyncResult> {
@@ -2424,7 +2732,10 @@ pub async fn sync_cloud_cmd(
             &conf,
             restore_mode,
             &cancel,
-            move |u| {
+            |u| {
+                if u.uploading {
+                    progress_lock.mark_uploading();
+                }
                 let _ = app_p.emit(
                     "job-progress",
                     JobProgressEvent {
@@ -2441,6 +2752,7 @@ pub async fn sync_cloud_cmd(
                 );
             },
         );
+        progress_lock.invalidate_cloud_snapshot(&db);
         match out {
             Ok(s) => {
                 log_cloud_issues(&db, &job_id, &profile.name, &s);
@@ -2861,6 +3173,194 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let db = DbHandle::open(&paths.db_path).unwrap();
         AppState::new(db, paths, dir.to_path_buf(), None)
+    }
+
+    fn scan_test_card(state: &AppState, root: &Path, id: &str) {
+        let source = root.join(id);
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("clip.mp4"), id).unwrap();
+        let mut scan =
+            truongsync_ingest::transfer::scan_media_source(&source, &AppSettings::default())
+                .unwrap();
+        scan.scan_id = id.into();
+        scan.volume_uuid = Some(format!("volume-{id}"));
+        state.import_scans.lock().latest = Some(Arc::new(scan));
+    }
+
+    #[test]
+    fn queued_scans_survive_new_cards_and_release_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        scan_test_card(&state, tmp.path(), "discarded");
+        for id in ["first", "second"] {
+            scan_test_card(&state, tmp.path(), id);
+            state.pin_import_scan(id.into()).unwrap();
+        }
+        scan_test_card(&state, tmp.path(), "draft");
+        assert!(state.pin_import_scan("discarded".into()).is_err());
+        assert!(state.import_scan("discarded").is_err());
+        let running = state.import_scan("first").unwrap();
+        state.release_import_scan("first");
+        state.release_import_scan("first");
+        assert!(state.import_scan("first").is_err());
+        assert_eq!(running.volume_uuid.as_deref(), Some("volume-first"));
+        assert_eq!(running.files.len(), 1);
+        let next = state.import_scan("second").unwrap();
+        assert_eq!(next.volume_uuid.as_deref(), Some("volume-second"));
+        assert!(state.busy_reason().unwrap().contains("queued"));
+        assert!(state.try_enter_update_quiesce(true).is_err());
+        state.release_import_scan("second");
+        assert!(state.busy_reason().is_none());
+        assert!(state.import_scan("draft").is_ok());
+        let _install = state.try_enter_update_quiesce(false).unwrap();
+        assert!(state.pin_import_scan("draft".into()).is_err());
+    }
+
+    #[test]
+    fn reloading_clears_queued_scans_without_interrupting_a_running_import() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        state.bootstrap_imports();
+        scan_test_card(&state, tmp.path(), "first");
+        state.pin_import_scan("first".into()).unwrap();
+        let running = state.import_scan("first").unwrap();
+        let import = state.try_register_cancel("import-pipeline").unwrap();
+        scan_test_card(&state, tmp.path(), "second");
+        state.pin_import_scan("second".into()).unwrap();
+        let scanning = state.try_register_cancel("card-scan").unwrap();
+        state.bootstrap_imports();
+        assert!(scanning.token.is_cancelled());
+        assert!(!import.token.is_cancelled());
+        assert_eq!(running.scan_id, "first");
+        assert!(state.import_scan("first").is_err());
+        assert!(state.import_scan("second").is_err());
+        drop(scanning);
+        drop(import);
+        assert!(state.busy_reason().is_none());
+    }
+
+    fn reserve_for_card(state: &AppState, kind: LockKind) -> Option<ProfileLockGuard> {
+        let table = match kind {
+            LockKind::Cloud => &state.cloud_locks,
+            LockKind::External => &state.external_locks,
+        };
+        ProfileLockGuard::acquire(table, kind, "photos", None, None, ProfileRole::Importing)
+    }
+
+    #[test]
+    fn card_can_copy_during_upload_but_its_own_backup_waits_for_a_fresh_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let first = state.try_lock_import().unwrap();
+        let mut upload = reserve_for_card(&state, LockKind::Cloud).unwrap();
+        let mut drive = reserve_for_card(&state, LockKind::External).unwrap();
+        assert!(state.try_lock_import().is_none());
+        upload.queue_backup();
+        drive.queue_backup();
+        drop(first);
+        let cancel = CancellationToken::new();
+        assert!(upload.start_backup(&cancel, || panic!("first pass should start")));
+        let second = state.try_lock_import().unwrap();
+        let mut next = reserve_for_card(&state, LockKind::Cloud).unwrap();
+        let next_drive = reserve_for_card(&state, LockKind::External).unwrap();
+        let mut waited = false;
+        assert!(next.wait_for_import(true, &cancel, || {
+            waited = true;
+            upload.mark_uploading();
+        }));
+        assert!(waited, "do not copy into a scan or download");
+        next.invalidate_cloud_snapshot(&state.db);
+        assert!(state.cloud_locks.active.lock()["photos"].changed_during_upload);
+        assert!(state.try_lock_cloud("photos", None, None).is_none());
+        assert!(reserve_for_card(&state, LockKind::Cloud).is_none());
+        // The first card's future drive backup cannot read half-written files.
+        let mut drive_waited = false;
+        assert!(drive.start_backup(&cancel, || {
+            drive_waited = true;
+            drop(next_drive);
+        }));
+        assert!(drive_waited);
+        let waiting = reserve_for_card(&state, LockKind::External).unwrap();
+        let cancel_wait = CancellationToken::new();
+        assert!(!waiting.wait_for_import(false, &cancel_wait, || cancel_wait.cancel()));
+        drop(waiting);
+        assert!(state.is_external_locked("photos"));
+        let retry = reserve_for_card(&state, LockKind::External).unwrap();
+        assert!(retry.wait_for_import(false, &cancel, || drop(drive)));
+        drop(retry);
+        next.queue_backup();
+        drop(second);
+        assert!(state.try_lock_import().is_some());
+        assert!(state.check_update_idle(false).is_err());
+        let mut queued = false;
+        assert!(next.start_backup(&cancel, || {
+            queued = true;
+            drop(upload);
+        }));
+        assert!(queued, "never run two passes on a single profile");
+        assert!(!state.cloud_locks.active.lock()["photos"].changed_during_upload);
+        drop(next);
+        assert!(state.busy_reason().is_none());
+    }
+
+    #[test]
+    fn cancelling_an_upload_preserves_a_new_cards_backup_but_not_an_old_followup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let upload = state
+            .try_lock_cloud("photos", None, FollowupSpec::from_sync(true, false))
+            .unwrap();
+        upload.mark_uploading();
+        assert!(state
+            .try_lock_cloud("photos", None, FollowupSpec::from_sync(true, true))
+            .is_none());
+        let mut card = reserve_for_card(&state, LockKind::Cloud).unwrap();
+        let cancel = CancellationToken::new();
+        assert!(card.wait_for_import(true, &cancel, || panic!("safe to add new photos")));
+        let mut waited = false;
+        assert!(card.wait_for_import(false, &cancel, || {
+            waited = true;
+            upload.suppress_followup_on_cancel();
+            drop(upload);
+        }));
+        assert!(waited, "in-place edits must wait for the upload");
+        assert!(state.cloud_locks.active.lock()["photos"].followup.is_none());
+        card.queue_backup();
+        assert!(card.start_backup(&cancel, || panic!("upload already exited")));
+        drop(card);
+        assert!(!state.is_cloud_locked("photos"));
+    }
+
+    #[test]
+    fn cancelling_a_waiting_backup_does_not_release_or_cancel_the_uploader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let upload = state
+            .try_lock_cloud("photos", None, FollowupSpec::from_sync(true, false))
+            .unwrap();
+        upload.mark_uploading();
+        let first = state.register_cancel_exact("one".into(), CancellationToken::new());
+        let second = state.register_cancel_exact("two".into(), CancellationToken::new());
+        let mut card = reserve_for_card(&state, LockKind::Cloud).unwrap();
+        card.queue_backup();
+        assert!(!card.start_backup(&second.token, || assert!(state.cancel_by_id("two"))));
+        drop(card);
+        assert!(!first.token.is_cancelled());
+        assert!(state.is_cloud_locked("photos"));
+        drop(upload);
+        assert!(!state.is_cloud_locked("photos"));
+        for request in [None, FollowupSpec::from_sync(true, true)] {
+            let _verify_or_restore = state.try_lock_cloud("photos", None, request).unwrap();
+            assert!(reserve_for_card(&state, LockKind::Cloud).is_none());
+        }
+        for request in [
+            None,
+            FollowupSpec::from_sync(true, true),
+            FollowupSpec::from_sync(true, false),
+        ] {
+            let _standalone = state.try_lock_external("photos", None, request).unwrap();
+            assert!(reserve_for_card(&state, LockKind::External).is_none());
+        }
     }
 
     #[test]

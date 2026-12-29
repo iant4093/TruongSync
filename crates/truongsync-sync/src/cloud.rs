@@ -90,6 +90,9 @@ impl CloudVerifyReport {
 
 #[derive(Debug, Clone)]
 pub struct CloudProgressUpdate {
+    /// True only after local writes finish and the upload list is fixed. Imports
+    /// can now add new files, but must leave existing upload sources unchanged.
+    pub uploading: bool,
     pub message: String,
     pub files_done: usize,
     pub files_total: usize,
@@ -2145,6 +2148,7 @@ where
 
     let two_way = profile.direction != "push_only";
     on_progress(CloudProgressUpdate {
+        uploading: false,
         message: if two_way || restore_mode {
             format!("Checking differences for '{}'…", profile.name)
         } else {
@@ -2201,6 +2205,7 @@ where
         });
 
         on_progress(CloudProgressUpdate {
+            uploading: false,
             message: format!("Updating changed photos in cloud (0 / {total_bf})…"),
             files_done: 0,
             files_total: total_bf,
@@ -2218,6 +2223,7 @@ where
                 gate.0 = Instant::now();
                 gate.1 = done_now;
                 on_progress(CloudProgressUpdate {
+                    uploading: false,
                     message: format!("Updating changed photos in cloud ({done_now} / {total_bf})…"),
                     files_done: done_now,
                     files_total: total_bf,
@@ -2420,6 +2426,7 @@ where
         let dl_total_files = download_list.len();
         let dl_total_bytes: u64 = download_list.iter().filter_map(|i| i.remote_bytes).sum();
         on_progress(CloudProgressUpdate {
+            uploading: false,
             message: format!(
                 "Downloading 0 / {dl_total_files} file(s) from '{}'…",
                 profile.name
@@ -2509,6 +2516,7 @@ where
                     st.bytes
                 };
                 on_progress(CloudProgressUpdate {
+                    uploading: false,
                     message: format!(
                         "Downloading {done_f} / {total_f} file(s) from '{}'…",
                         profile.name
@@ -2669,6 +2677,7 @@ where
             .filter_map(|i| i.local_bytes)
             .sum();
         on_progress(CloudProgressUpdate {
+            uploading: true,
             message: format!(
                 "Uploading 0 / {ul_total_files} file(s) to '{}'…",
                 profile.name
@@ -2789,6 +2798,7 @@ where
                     st.bytes
                 };
                 on_progress(CloudProgressUpdate {
+                    uploading: true,
                     message: format!(
                         "Uploading {done_f} / {total_f} file(s) to '{}'…",
                         profile.name
