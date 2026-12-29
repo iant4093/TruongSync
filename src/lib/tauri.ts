@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import type {
   AppSettings,
@@ -64,6 +65,14 @@ export async function openExternalUrl(url: string): Promise<void> {
   }
 }
 
+interface ImportStageComplete {
+  scan_id: string;
+  job_id: string;
+  files_transferred: number;
+  files_failed: number;
+  ejected: boolean;
+}
+
 export const api = {
   getBootstrapInfo: () => invoke<BootstrapInfo>('get_bootstrap_info'),
   checkTools: () => invoke<ToolsStatus>('check_tools'),
@@ -87,6 +96,8 @@ export const api = {
 
   scanCard: (sourceRoot: string, forImport = false) =>
     invoke<CardScanResult>('scan_card', { sourceRoot, forImport }),
+  pinImportScan: (scanId: string) => invoke<void>('pin_import_scan', { scanId }),
+  releaseImportScan: (scanId: string) => invoke<void>('release_import_scan', { scanId }),
   preflightImport: (
     scanId: string,
     destRoot: string,
@@ -112,8 +123,20 @@ export const api = {
     assignments: ShootAssignment[];
     convertCoolpixRawToDng?: boolean;
   }) => invoke<ImportPlanItem[]>('preview_import_plan', params),
-  runImportPipeline: (req: ImportPipelineRequest) =>
-    invoke<PipelineSummary>('run_import_pipeline', { req }),
+  runImportPipeline: async (
+    req: ImportPipelineRequest,
+    onLocalComplete: (stage: ImportStageComplete) => void,
+  ) => {
+    // Register before invoking so even a small card can hand off to background backups.
+    const unlisten = await listen<ImportStageComplete>('import-stage-complete', ({ payload }) => {
+      if (payload.scan_id === req.scan_id) onLocalComplete(payload);
+    });
+    try {
+      return await invoke<PipelineSummary>('run_import_pipeline', { req });
+    } finally {
+      unlisten();
+    }
+  },
   cancelActiveJob: (jobId?: string) =>
     invoke<boolean>('cancel_active_job', { jobId: jobId ?? null }),
   cancelOAuth: () => invoke<boolean>('cancel_oauth'),

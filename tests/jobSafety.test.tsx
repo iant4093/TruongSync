@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { emit } from '@tauri-apps/api/event';
+import { App } from '../src/App';
 import { GeotagView } from '../src/components/views/GeotagView';
 import { TrayApp } from '../src/tray/TrayApp';
 import { useSyncStore } from '../src/store/useSyncStore';
@@ -8,8 +9,10 @@ import { useFeedback } from '../src/store/feedback';
 import { mockCommands, resetTauriMock } from './tauriMock';
 
 vi.mock('../src/components/GpxMapPreview', () => ({ GpxMapPreview: () => null }));
-afterEach(resetTauriMock);
-afterEach(() => useFeedback.getState().clearAll());
+afterEach(async () => {
+  await resetTauriMock();
+  useFeedback.getState().clearAll();
+});
 
 it('discards the previous GPS plan if the same GPX file now fails to parse', async () => {
   let valid = true;
@@ -106,4 +109,72 @@ it('shows a new job and its cancel button in the open tray without polling on ev
   await act(async () => emit('jobs-updated', job.id));
   expect(await screen.findByText('Nothing running')).toBeTruthy();
   expect(sync.disabled).toBe(false);
+});
+
+const cloud = {
+  job_id: 'first',
+  job_kind: 'pipeline',
+  stage: 'cloud',
+  message: 'Uploading',
+  files_done: 7,
+  files_total: 30,
+  bytes_done: 70,
+  bytes_total: 300,
+  speed_bps: 1,
+};
+const card = {
+  ...cloud,
+  job_id: 'second',
+  stage: 'import',
+  message: 'Importing',
+  files_done: 2,
+  files_total: 10,
+};
+
+it('keeps progress and cancellation separate as two card jobs run in the tray', async () => {
+  const upload = { id: cloud.job_id, title: 'Import: Day one', status: 'running' };
+  const transfer = { id: card.job_id, title: 'Import: Day two', status: 'running' };
+  const calls = mockCommands({
+    list_jobs: () => [transfer, upload],
+    list_cloud_profiles: () => [],
+    list_volumes: () => [],
+    cancel_active_job: () => true,
+  });
+  render(<TrayApp />);
+  expect(await screen.findByText('2 jobs running')).toBeTruthy();
+  await act(async () => {
+    await emit('job-progress', cloud);
+    await emit('job-progress', card);
+    await emit('job-progress', { ...cloud, files_done: 8 });
+  });
+  expect(screen.getByText('8 of 30')).toBeTruthy();
+  expect(screen.getByText('2 of 10')).toBeTruthy();
+  await act(async () =>
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel Import: Day two' })),
+  );
+  expect(calls.filter(([cmd]) => cmd === 'cancel_active_job')).toEqual([
+    ['cancel_active_job', { jobId: card.job_id }],
+  ]);
+  transfer.status = 'cancelled';
+  await act(async () => emit('jobs-updated', card.job_id));
+  expect(screen.queryByText('2 of 10')).toBeNull();
+  expect(screen.getByText('8 of 30')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Cancel Import: Day one' })).toBeTruthy();
+});
+
+it('links to Activity with a stable job count as the import and upload report progress', () => {
+  useSyncStore.setState({
+    ...useSyncStore.getInitialState(),
+    bootstrapped: true,
+    activeJobs: { first: cloud, second: card },
+    activeProgress: card,
+  });
+  render(<App />);
+  const count = screen.getByRole('button', { name: '2 jobs running' });
+  act(() => useSyncStore.getState().setActiveProgress(cloud));
+  expect(count.textContent).toBe('2 jobs running');
+  fireEvent.click(count);
+  expect(useSyncStore.getState().activeNav).toBe('activity');
+  act(() => useSyncStore.setState({ activeJobs: { first: cloud } }));
+  expect(screen.getByRole('button', { name: cloud.message })).toBeTruthy();
 });

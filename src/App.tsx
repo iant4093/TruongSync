@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
-import { BatteryCharging } from 'lucide-react';
+import { BatteryCharging, ChevronRight } from 'lucide-react';
 import { api, isTauri } from './lib/tauri';
 import { useSyncStore } from './store/useSyncStore';
 import type { NavTab } from './types/api';
@@ -42,9 +42,24 @@ const MemoActivityView = React.memo(ActivityView);
 const MemoSettingsView = React.memo(SettingsView);
 
 const HeaderProgressBadge: React.FC = () => {
-  const message = useSyncStore((s) => s.activeProgress?.message ?? null);
+  const message = useSyncStore((s) => {
+    const count = Object.keys(s.activeJobs).length;
+    return count > 1 ? `${count} jobs running` : s.activeProgress?.message;
+  });
+  const setActiveNav = useSyncStore((s) => s.setActiveNav);
   if (!message) return null;
-  return <Badge tone="info">{message}</Badge>;
+  return (
+    <button
+      type="button"
+      className="badge badge-info"
+      style={{ border: 0, minWidth: 0 }}
+      title="View in Activity"
+      onClick={() => setActiveNav('activity')}
+    >
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{message}</span>
+      <ChevronRight size={12} />
+    </button>
+  );
 };
 
 export const App: React.FC = () => {

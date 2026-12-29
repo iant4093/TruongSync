@@ -8,6 +8,13 @@ import type { CloudProfile, DetectedVolume, JobProgressEvent, JobRecord } from '
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+const stageLabels: Record<string, string> = {
+  cloud: 'Cloud sync',
+  import: 'SD import',
+  geotag: 'GPS tagging',
+  external: 'Drive backup',
+};
+
 function percent(done: number, total: number): number {
   return total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
 }
@@ -28,10 +35,11 @@ function jobStatusLabel(job: JobRecord): string {
 }
 
 export const TrayApp: React.FC = () => {
-  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [running, setRunning] = useState<JobRecord[]>([]);
+  const [lastFinished, setLastFinished] = useState<JobRecord | undefined>();
   const [profiles, setProfiles] = useState<CloudProfile[]>([]);
   const [cards, setCards] = useState<DetectedVolume[]>([]);
-  const [progress, setProgress] = useState<JobProgressEvent | null>(null);
+  const [progress, setProgress] = useState<Record<string, JobProgressEvent>>({});
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const unlistens = useRef<UnlistenFn[]>([]);
@@ -41,12 +49,25 @@ export const TrayApp: React.FC = () => {
   const refreshJobs = useCallback(async () => {
     const request = ++jobRequest.current;
     try {
-      const next = await api.listJobs(5);
+      // A long upload can still be running after several newer imports have finished.
+      const next = await api.listJobs(100);
       if (request !== jobRequest.current) return;
-      const ids = new Set(next.filter((j) => j.status === 'running').map((j) => j.id));
+      const active = next.filter((j) => j.status === 'running');
+      const ids = new Set(active.map((j) => j.id));
       runningIds.current = ids;
-      setJobs(next);
-      setProgress((current) => (current && ids.has(current.job_id) ? current : null));
+      setRunning(active);
+      // Jobs are listed by start time, but concurrent jobs may finish out of order.
+      setLastFinished(
+        next
+          .filter((j) => j.status !== 'running')
+          .sort(
+            (a, b) =>
+              Date.parse(b.finished_at ?? b.started_at) - Date.parse(a.finished_at ?? a.started_at),
+          )[0],
+      );
+      setProgress((current) =>
+        Object.fromEntries(Object.entries(current).filter(([id]) => ids.has(id))),
+      );
     } catch (err) {
       if (request === jobRequest.current) {
         runningIds.current.clear();
@@ -90,7 +111,7 @@ export const TrayApp: React.FC = () => {
         setCards(ev.payload.filter((v) => v.is_removable && v.has_dcim)),
       ),
       listen<JobProgressEvent>('job-progress', ({ payload }) => {
-        setProgress(payload);
+        setProgress((current) => ({ ...current, [payload.job_id]: payload }));
         if (!runningIds.current.has(payload.job_id)) {
           runningIds.current.add(payload.job_id);
           void refreshJobs();
@@ -104,15 +125,11 @@ export const TrayApp: React.FC = () => {
     });
   }, stopListening);
 
-  const running = jobs.find((j) => j.status === 'running') ?? null;
-  const lastFinished = jobs.find((j) => j.status !== 'running') ?? null;
   const enabledProfiles = profiles.filter((p) => p.enabled);
-  const live = running && progress?.job_id === running.id ? progress : null;
-  const filesDone = live?.files_done ?? running?.files_done ?? 0;
-  const filesTotal = live?.files_total ?? running?.files_total ?? 0;
 
   let status: { label: string; tone: MiniTone } = { label: 'Idle', tone: 'ok' };
-  if (running) status = { label: 'Working', tone: 'info' };
+  if (running.length > 1) status = { label: `${running.length} jobs running`, tone: 'info' };
+  else if (running.length) status = { label: 'Working', tone: 'info' };
   else if (lastFinished?.status === 'failed') status = { label: 'Last job failed', tone: 'danger' };
 
   const run = async (action: () => Promise<unknown>) => {
@@ -136,62 +153,65 @@ export const TrayApp: React.FC = () => {
       onOpen={() => invoke('show_main_window_cmd')}
       onQuit={() => invoke('request_quit')}
       actions={
-        <>
-          <MiniActions>
-            <button
-              type="button"
-              className="button"
-              onClick={() => void run(() => invoke('open_main_tab', { tab: 'import' }))}
-            >
-              <HardDriveDownload size={13} />
-              <span>Import SD Card</span>
-            </button>
-            <button
-              type="button"
-              className="button"
-              disabled={busy || Boolean(running) || enabledProfiles.length === 0}
-              title={
-                enabledProfiles.length === 0
-                  ? 'No cloud sync is set up'
-                  : 'Sync all enabled cloud folders'
-              }
-              onClick={() => void run(() => invoke('sync_all_cloud_now'))}
-            >
-              <CloudUpload size={13} />
-              <span>Sync Now</span>
-            </button>
-          </MiniActions>
-          {running && (
-            <MiniActions>
-              <button
-                type="button"
-                className="button button-danger-quiet"
-                disabled={busy}
-                onClick={() => void run(() => api.cancelActiveJob(running.id))}
-              >
-                <X size={13} />
-                <span>Cancel {running.title}</span>
-              </button>
-            </MiniActions>
-          )}
-        </>
+        <MiniActions>
+          <button
+            type="button"
+            className="button"
+            onClick={() => void run(() => invoke('open_main_tab', { tab: 'import' }))}
+          >
+            <HardDriveDownload size={13} />
+            <span>Import SD Card</span>
+          </button>
+          <button
+            type="button"
+            className="button"
+            disabled={busy || running.length > 0 || enabledProfiles.length === 0}
+            title={
+              enabledProfiles.length === 0
+                ? 'No cloud sync is set up'
+                : 'Sync all enabled cloud folders'
+            }
+            onClick={() => void run(() => invoke('sync_all_cloud_now'))}
+          >
+            <CloudUpload size={13} />
+            <span>Sync Now</span>
+          </button>
+        </MiniActions>
       }
     >
-      {running ? (
-        <>
-          <MiniRow label="Now">{running.title}</MiniRow>
-          <div className="upload-progress-bar" aria-hidden="true">
-            <div style={{ width: `${percent(filesDone, filesTotal)}%` }} />
+      {running.length === 0 && <MiniRow label="Now">Nothing running</MiniRow>}
+      {running.map((job) => {
+        const live = progress[job.id];
+        const filesDone = live?.files_done ?? job.files_done;
+        const filesTotal = live?.files_total ?? job.files_total;
+        return (
+          <div className="stack" key={job.id} style={{ flexShrink: 0, gap: 4 }}>
+            <div className="mini-view-row">
+              <span className="mini-view-value" title={job.title}>
+                {job.title}
+              </span>
+              <button
+                type="button"
+                className="button button-quiet button-danger-quiet"
+                style={{ flexShrink: 0, padding: '2px 6px', minHeight: 24 }}
+                aria-label={`Cancel ${job.title}`}
+                disabled={busy}
+                onClick={() => void run(() => api.cancelActiveJob(job.id))}
+              >
+                <X size={13} /> Cancel
+              </button>
+            </div>
+            <div className="upload-progress-bar" aria-hidden="true">
+              <div style={{ width: `${percent(filesDone, filesTotal)}%` }} />
+            </div>
+            <MiniRow label={stageLabels[live?.stage] ?? 'Files'}>
+              {filesTotal > 0
+                ? `${filesDone.toLocaleString()} of ${filesTotal.toLocaleString()}`
+                : live?.message || 'Starting'}
+            </MiniRow>
           </div>
-          <MiniRow label="Files">
-            {filesTotal > 0
-              ? `${filesDone.toLocaleString()} of ${filesTotal.toLocaleString()}`
-              : live?.message || 'Starting'}
-          </MiniRow>
-        </>
-      ) : (
-        <MiniRow label="Now">Nothing running</MiniRow>
-      )}
+        );
+      })}
       {lastFinished && (
         <MiniRow label="Last job">
           {lastFinished.title} · {jobStatusLabel(lastFinished)} ·{' '}

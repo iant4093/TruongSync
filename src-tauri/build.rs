@@ -23,6 +23,8 @@ const APP_COMMANDS: &[&str] = &[
     "save_import_preset",
     "delete_import_preset",
     "scan_card",
+    "pin_import_scan",
+    "release_import_scan",
     "preflight_import",
     "preview_import_plan",
     "run_import_pipeline",

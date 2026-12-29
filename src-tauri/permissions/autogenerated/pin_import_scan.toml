@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pin-import-scan"
+description = "Enables the pin_import_scan command without any pre-configured scope."
+commands.allow = ["pin_import_scan"]
+
+[[permission]]
+identifier = "deny-pin-import-scan"
+description = "Denies the pin_import_scan command without any pre-configured scope."
+commands.deny = ["pin_import_scan"]

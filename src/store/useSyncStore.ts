@@ -13,7 +13,7 @@ import type {
   NavTab,
   ToolsStatus,
 } from '../types/api';
-import { notifyError, notifyInfo, notifySuccess } from './feedback';
+import { notifyError, notifyInfo } from './feedback';
 
 interface SyncStore {
   activeNav: NavTab;
@@ -105,10 +105,9 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
         listenersAttached = true;
         await Promise.all([
           listen<JobProgressEvent>('job-progress', (ev) => {
-            set((state) => {
-              const next = { ...state.activeJobs, [ev.payload.job_id]: ev.payload };
-              return { activeJobs: next, activeProgress: ev.payload };
-            });
+            const isNew = !get().activeJobs[ev.payload.job_id];
+            get().setActiveProgress(ev.payload);
+            if (isNew) void get().refreshJobs();
           }),
           listen<DetectedVolume[]>('volumes-changed', (ev) => {
             volumesSeq += 1;
@@ -131,18 +130,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
               `Backup drive connected: ${ev.payload.volume_label} (${ev.payload.profile_name})`,
             );
           }),
-          listen<{
-            files_transferred: number;
-            files_skipped: number;
-            is_move: boolean;
-            next_stage: string;
-          }>('import-stage-complete', (ev) => {
-            const { files_transferred, is_move, next_stage } = ev.payload;
-            const verb = is_move ? 'transferred' : 'copied';
-            notifySuccess(
-              `SD card import complete (${files_transferred} file${files_transferred === 1 ? '' : 's'} ${verb}). Starting ${next_stage}…`,
-            );
-          }),
           listen('profiles-updated', () => {
             void get().refreshProfiles();
           }),
@@ -153,9 +140,6 @@ export const useSyncStore = create<SyncStore>((set, get) => ({
                 const next = { ...state.activeJobs };
                 delete next[finishedId];
                 return { activeJobs: next, activeProgress: latestProgress(next) };
-              }
-              if (!finishedId) {
-                return { activeJobs: {}, activeProgress: null };
               }
               return state;
             });

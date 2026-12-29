@@ -30,6 +30,8 @@
     "allow-save-import-preset",
     "allow-delete-import-preset",
     "allow-scan-card",
+    "allow-pin-import-scan",
+    "allow-release-import-scan",
     "allow-preflight-import",
     "allow-preview-import-plan",
     "allow-run-import-pipeline",
