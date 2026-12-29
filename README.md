@@ -20,34 +20,33 @@ Plug in an SD card and TruongSync sorts RAW, JPEG and video into your folder lay
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/import.webp" alt="SD card import with shoot dates and folder preview"><p align="center"><sub><b>SD Card Import</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/geotag.webp" alt="GPS tagging with the track on a map"><p align="center"><sub><b>GPS Tagging</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/1-import.webp" alt="SD card import with two shoot dates and a folder for each"><p align="center"><sub><b>SD Card Import</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/2-geotag.webp" alt="Photos matched to a GPS track on a map"><p align="center"><sub><b>GPS Tagging</b></sub></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/cloud-sync.webp" alt="Cloud backup folders and their status"><p align="center"><sub><b>Cloud Backup</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/external-backup.webp" alt="External drive backups"><p align="center"><sub><b>External Drives</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/3-cloud-backup.webp" alt="Cloud backup folder checked against the local copy"><p align="center"><sub><b>Cloud Backup</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/4-external-drives.webp" alt="External backup drive, connected and up to date"><p align="center"><sub><b>External Drives</b></sub></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/activity.webp" alt="Activity history with run details"><p align="center"><sub><b>Activity</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/settings.webp" alt="Settings"><p align="center"><sub><b>Settings</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/5-activity.webp" alt="History of imports, cloud syncs and drive backups"><p align="center"><sub><b>Activity</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/6-settings.webp" alt="Startup, speed and import settings"><p align="center"><sub><b>Settings</b></sub></p></td>
   </tr>
 </table>
 
 ## Features
 
-- **Card import** finds camera cards (`DCIM`, Sony, Panasonic and Canon layouts) and checks space for the selected dates. Move requires a destination off the card and outside the source folder. It checks selected backup drives before starting, verifies transfers with `BLAKE3` and rechecks the files before removing originals.
-- **COOLPIX conversion** keeps RAW and JPEG names paired. A damaged JPEG stops conversion and keeps both originals. A missing JPEG produces a DNG with estimated white balance and no capture time for GPS. Move keeps that RAW so you can retry with the JPEG.
-- **Import backups** sync each selected profile's entire folder, including earlier imports. Select manual and check-only profiles explicitly. Partial imports still back up successfully imported files. Move removes verified originals before backups finish. Choose Copy to keep originals until you have checked the backups.
-- **Multiple cards** can use the same library. While a card is importing, select another card, set its shoot names and backup options, then choose **Queue Copy** or **Queue Import & Move**. Keep the waiting cards connected. Imports run in order after the previous card’s local transfer, GPS edits and optional eject. You can remove a waiting card from the queue. Disconnecting it or quitting the app clears its request.
-- **Background uploads** can continue while another card imports. Select the same cloud profile to queue a fresh backup for the new photos. Activity and the tray show each running job with its own Cancel button.
-- **Folder layouts:** templates with `{Year}`, `{Date}`, `{Category}`, `{ShootName}`, `{Type}`, `{Camera}` and more, plus one-click presets and one folder per shoot date.
-- **GPS tagging** matches photo times to `.gpx` tracks. Existing EXIF and embedded XMP coordinates are preserved unless you choose to replace them. Coolpix DNGs inherit the companion JPEG’s time zone offset.
-- **Cloud backup** supports Google Drive, OneDrive, Dropbox and imported `rclone.conf` accounts. If a provider supplies no MD5 checksum, Sync reads back new uploads. Files matched only by size with no verified checksum stay marked for review. Choose Check, then Full Check to compare contents. This can read backup-only files over the network. You can cancel the check.
-- **Restore** keeps verified sizes and checksums when you change the local folder. Full Check also records checksums for files kept only in the backup. A file missing from both locations is flagged for review.
-- **XMP edits** stay with their photo. A conflict or an unverified size match pauses transfers of the matching `shot.xmp` and `shot.dng.xmp` files. Try Full Check first. To recover a conflicting backup, move the local photo and its XMP files outside the library together, then choose Restore.
-- **External drives:** remembered by volume UUID, backed up when plugged in or on a schedule, with safe eject.
-- **Runs in the background:** tray / menu bar mini view, schedules, upload speed limit, no sleep during transfers, optional pause on battery, opens itself when a card is inserted (`launchd` / Windows AutoPlay).
+- **Card import:** finds Sony, Canon, Panasonic and other `DCIM` cards, checks free space, copies or moves the dates you pick, and verifies every file (`BLAKE3`) before removing an original.
+- **Several cards:** queue the next card while one imports; uploads keep running between them, each with its own Cancel.
+- **Folder layouts:** templates with `{Year}`, `{Date}`, `{Category}`, `{ShootName}`, `{Type}`, `{Camera}` and more, one-click presets, and one folder per shoot date.
+- **GPS tagging:** matches photo times to `.gpx` tracks and keeps coordinates a photo already has unless you choose to replace them.
+- **Cloud backup:** Google Drive, OneDrive, Dropbox or your own `rclone.conf`. New uploads are checked by checksum, or read back when the provider has none; **Full Check** compares everything.
+- **Restore:** brings back missing files and flags anything it can't verify. Edits in XMP files stay with their photo, and a conflict waits for you instead of overwriting either side.
+- **External drives:** remembered by volume ID, backed up when plugged in or on a schedule, with safe eject.
+- **COOLPIX RAW:** converts to DNG and keeps RAW and JPEG names paired.
+- **In the background:** menu bar / tray mini view, schedules, an upload speed limit, no sleep during transfers, optional pause on battery, and it opens itself when a card goes in.
 - **Updates:** signed updates from GitHub Releases, installed in place, optionally while you're away.
+
+With **Move**, originals leave the card once the local copy is verified, before backups finish. Choose **Copy** to keep them until you have checked the backups.
 
 ## Install
 
