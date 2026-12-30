@@ -1,6 +1,6 @@
 {
   "template": "iant4093/TruongTemplate",
-  "commit": "bae6dfe06dc715f313177ac36dd6f01bb549820d",
+  "commit": "829c6af327a1097d3b37915abf1360be11655fe4",
   "values": {
     "APP_NAME": "TruongSync",
     "PRODUCT_NAME": "TruongSync",
@@ -31,7 +31,7 @@
     },
     "src-tauri/src/main_window.rs": {
       "from": "desktop-shell/main_window.rs",
-      "sha256": "1efce0356e9051a3b9c0090ddbc58be33866d4596facb90824c18058b9fd6497"
+      "sha256": "46071e3394caf31288bc2ec7dcf12082f58b0eb05540c5347689eaee490183fe"
     },
     "src-tauri/src/quit.rs": {
       "from": "desktop-shell/quit.rs",
@@ -103,7 +103,7 @@
     },
     "src/components/UpdateSettingsCard.tsx": {
       "from": "updater/tauri/UpdateSettingsCard.tsx",
-      "sha256": "b3d9c3a746215cb079e0d63d5825c6f86d022d2905fad5a662eb8a05a073f54b"
+      "sha256": "dcafe9fbd6f24153e659b4bed04e9da4aaa9fe6771da5b3159d29d75f93e34a2"
     },
     "src/components/WhatsNewNotice.tsx": {
       "from": "updater/tauri/WhatsNewNotice.tsx",
@@ -151,11 +151,11 @@
     },
     "src/tray/MiniView.tsx": {
       "from": "desktop-shell/mini-view/MiniView.tsx",
-      "sha256": "69f6f9749645d151ea5b975c9e4b2d20aca14bc0a017740a5212764cdd30c40c"
+      "sha256": "78153bf61cad20d2976ba9419d977f64deae1cd350c28ea6f72de38e8d36e25c"
     },
     "src/styles/theme.css": {
       "from": "styling/codex-dark/theme.css",
-      "sha256": "03953698cb3921f255d37999497c8ac7134f972ed407d3a810aa99dc4f348b66"
+      "sha256": "0b4d4e7097185adad57a37c1808bf8216e4339a9722df40cbad4a36e834b4806"
     },
     "src/styles/motion.css": {
       "from": "styling/codex-dark/motion.css",
