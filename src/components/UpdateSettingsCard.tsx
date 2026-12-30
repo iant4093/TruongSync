@@ -79,13 +79,19 @@ export const UpdateSettingsCard: React.FC<UpdateSettingsCardProps> = ({
   const [progress, setProgress] = useState<UpdateProgressPayload | null>(null);
 
   useEffect(() => {
+    // The card can close before listen() resolves; then stop listening as soon as it does.
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
-    void listen<UpdateProgressPayload>('desktop-update-progress', (ev) => {
+    listen<UpdateProgressPayload>('desktop-update-progress', (ev) => {
       setProgress(ev.payload);
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);
