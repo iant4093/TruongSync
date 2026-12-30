@@ -264,9 +264,17 @@ input[type='number'].text-input { width: 110px; }
    reaches 8px into that padding and keeps 8px of its own, so classic and overlay scroll bars
    both have room. */
 .mini-view-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; margin-right: -8px; padding-right: 8px; display: flex; flex-direction: column; gap: 8px; }
-.mini-view-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 22px; color: var(--text-secondary); font-size: 12px; }
+/* Rows are always one line. Only one part of a row gives way when it is too long: the value, or
+   the label where that is a name (`longLabel`). */
+.mini-view-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; min-height: 22px; color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
+.mini-view-label { flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; }
+.mini-view-values { display: flex; min-width: 0; color: var(--text-primary); }
 .mini-view-value { color: var(--text-primary); text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.mini-view-error { color: var(--danger-text); font-size: 12px; overflow-wrap: anywhere; }
+.mini-view-tail { flex-shrink: 0; white-space: pre; font-variant-numeric: tabular-nums; }
+.has-long-label > .mini-view-label { flex-shrink: 1; min-width: 0; }
+.has-long-label > .mini-view-values { flex-shrink: 0; }
+.mini-view-note { flex-shrink: 0; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.mini-view-error { flex-shrink: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; color: var(--danger-text); font-size: 12px; overflow-wrap: anywhere; }
 .mini-view-actions { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
 .mini-view-actions-row { display: flex; align-items: center; gap: 8px; }
 /* Every button in a row is the same fixed size, whatever its label; long labels are cut short. */

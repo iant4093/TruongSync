@@ -107,7 +107,7 @@ it('shows a new job and its cancel button in the open tray without polling on ev
   expect(reads()).toBe(before);
   running = false;
   await act(async () => emit('jobs-updated', job.id));
-  expect(await screen.findByText('Nothing running')).toBeTruthy();
+  expect(await screen.findByText('Idle')).toBeTruthy();
   expect(sync.disabled).toBe(false);
 });
 
