@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: iant4093/TruongTemplate/.github/workflows/tauri-desktop.yml@e8f7ee79909e400d98a369a1e69d2c3bb8017f63 # 2026-12-19
+    uses: iant4093/TruongTemplate/.github/workflows/tauri-desktop.yml@048ebb8be79ff089bb6cb439b150c1afd9a2b4b6 # 2026-12-31
     permissions:
       actions: read
       contents: write
