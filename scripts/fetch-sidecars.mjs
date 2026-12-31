@@ -34,10 +34,10 @@ const RCLONE_SHA256 = {
   'linux-amd64': 'b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7',
 };
 
-const EXIFTOOL_VERSION = '13.64';
+const EXIFTOOL_VERSION = '13.72';
 const EXIFTOOL_SHA256 = {
-  source: '6ed24bfbe1ce38d0e7800f8e4132f9bfce2a29f4256d924d0458f59fd64b513a',
-  win64: '72c29c44d1e860eebcaefa71692d979af9858fe9a6d7d791a5e7f1dac77804af',
+  source: '03abb8ed6e6caea116839c98cdb1214c5659c958637a7edcd431f11084685a01',
+  win64: 'fdc7da1f6e26cac7bffbc3caf25dd75edb6d08c00054ea497036de585f2a9b77',
 };
 
 const cliArgs = process.argv.slice(2);
