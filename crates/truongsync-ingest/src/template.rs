@@ -279,8 +279,21 @@ pub fn resolve_shoot_root_dir(ctx: &TemplateContext<'_>) -> PathBuf {
     resolve_destination_dir(&sub)
 }
 
-/// Lists existing category subdirectories inside `{base_root}/{year}`, optionally initializing
-/// `default_categories` if the year folder does not exist yet (matching `Smart-Import.ps1`).
+/// The category folders inside one year folder.
+fn category_folders(year_dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(year_dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().nfc().collect())
+        .filter(|name: &String| !name.starts_with('.'))
+        .collect()
+}
+
+/// Lists the category folders of `{base_root}/{year}` and the year before, so a new year starts
+/// with the categories already in use. With neither, lists `default_categories`, and creates them
+/// first when asked and the year folder does not exist yet (matching `Smart-Import.ps1`).
 pub fn list_or_init_year_categories(
     base_root: &Path,
     year: i32,
@@ -288,37 +301,25 @@ pub fn list_or_init_year_categories(
     create_if_missing: bool,
 ) -> Result<Vec<String>> {
     let year_dir = base_root.join(format!("{year:04}"));
-    if !year_dir.exists() {
-        if create_if_missing && !base_root.as_os_str().is_empty() {
-            std::fs::create_dir_all(&year_dir)?;
-            for cat in default_categories {
-                let c = sanitize_segment(cat);
-                if !c.is_empty() {
-                    std::fs::create_dir_all(year_dir.join(c))?;
-                }
+    if create_if_missing && !year_dir.exists() && !base_root.as_os_str().is_empty() {
+        std::fs::create_dir_all(&year_dir)?;
+        for cat in default_categories {
+            let c = sanitize_segment(cat);
+            if !c.is_empty() {
+                std::fs::create_dir_all(year_dir.join(c))?;
             }
-        } else {
-            let mut defaults = default_categories.to_vec();
-            defaults.sort();
-            return Ok(defaults);
         }
     }
 
-    let mut categories = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&year_dir) {
-        for entry in rd.flatten() {
-            if entry.path().is_dir() {
-                let name: String = entry.file_name().to_string_lossy().nfc().collect();
-                if !name.starts_with('.') {
-                    categories.push(name);
-                }
-            }
-        }
-    }
+    let mut categories = category_folders(&year_dir);
+    categories.extend(category_folders(
+        &base_root.join(format!("{:04}", year - 1)),
+    ));
     if categories.is_empty() {
         categories = default_categories.to_vec();
     }
     categories.sort_by_key(|s| s.to_lowercase());
+    categories.dedup_by_key(|s| s.to_lowercase());
     Ok(categories)
 }
 
@@ -369,5 +370,26 @@ mod tests {
             universal,
             PathBuf::from("/Photos/Photo Dump/2026/04 - April/Canon EOS R7/15 City Walk")
         );
+    }
+
+    #[test]
+    fn a_new_year_keeps_the_categories_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let defaults = ["Travel".to_string(), "Events".to_string()];
+        let list = |year| list_or_init_year_categories(root, year, &defaults, false).unwrap();
+        assert_eq!(list(2026), ["Events", "Travel"]);
+
+        for name in ["Hikes", "Birding", "Misty", ".hidden"] {
+            std::fs::create_dir_all(root.join("2026").join(name)).unwrap();
+        }
+        assert_eq!(list(2026), ["Birding", "Hikes", "Misty"]);
+        assert_eq!(list(2027), ["Birding", "Hikes", "Misty"]);
+
+        // The first 2027 import makes that year's folder with one category in it.
+        std::fs::create_dir_all(root.join("2027/hikes/Trail 1-01/RAW")).unwrap();
+        std::fs::create_dir_all(root.join("2027/Snow")).unwrap();
+        assert_eq!(list(2027), ["Birding", "hikes", "Misty", "Snow"]);
+        assert!(!root.join("2028").exists());
     }
 }
